@@ -144,10 +144,8 @@ void ElegooCC2Status::set_total_layers(const std::string& uuid, int layers)
 
 void ElegooCC2Status::set_storage(std::optional<std::int64_t> total, std::optional<std::int64_t> used)
 {
-    if (total && used)
-        m_storage_ok = *total > *used && *used >= 0;
-    else
-        m_storage_ok.reset();
+    m_storage_total = total;
+    m_storage_used  = used;
 }
 
 void ElegooCC2Status::set_tray_now(std::optional<int> active_tray_id) { m_tray_now = active_tray_id; }
@@ -268,10 +266,10 @@ json ElegooCC2Status::push_status() const
     if (m_tray_now)
         p["ams"]["tray_now"] = *m_tray_now >= 0 ? std::to_string(*m_tray_now) : std::string("255");
 
-    // home_flag bits 8-9 carry the storage state (1 = HAS_SDCARD_NORMAL); every other bit stays 0.
-    p["home_flag"] = m_storage_ok.value_or(false) ? 1 << 8 : 0;
-    if (m_storage_ok)
-        p["sdcard"] = *m_storage_ok;
+    // The built-in storage is always there; reporting it missing would block Print and Send. home_flag bits 8-9
+    // carry it (1 = HAS_SDCARD_NORMAL), every other bit stays 0.
+    p["home_flag"] = 1 << 8;
+    p["sdcard"]    = true;
     p["support_send_to_sd"]   = true;
     p["support_timelapse"]    = true;
     p["support_bed_leveling"] = 1;

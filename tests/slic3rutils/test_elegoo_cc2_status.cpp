@@ -203,32 +203,35 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
 
     const json print = status.push_status().at("print");
     for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display", "fan_gear",
-                            "lights_report", "spd_lvl", "mc_percent", "layer_num", "subtask_name", "ams", "sdcard"}) {
+                            "lights_report", "spd_lvl", "mc_percent", "layer_num", "subtask_name", "ams"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
 }
 
-TEST_CASE("Storage and the active tray are reported as last set", "[ElegooCC2Status]")
+TEST_CASE("The built-in storage is reported whatever the capacity query answered", "[ElegooCC2Status]")
+{
+    // The CC2 stores uploads in built-in storage, so it is always there; 1048 only tells how full it is,
+    // and a failed or full answer must not read as "no SD card", which blocks Print and Send.
+    const int answer = GENERATE(0, 1, 2); // 0 no 1048 yet, 1 1048 failed, 2 storage full
+    CAPTURE(answer);
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    if (answer == 1)
+        status.set_storage(std::nullopt, std::nullopt);
+    else if (answer == 2)
+        status.set_storage(1000, 1000);
+
+    const json print = status.push_status().at("print");
+    CHECK(print.at("sdcard") == true);
+    CHECK(print.at("home_flag") == (1 << 8)); // HAS_SDCARD_NORMAL in bits 8-9, every other bit 0
+}
+
+TEST_CASE("The active tray is reported as last set", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;
     status.apply_full(result_of(IDLE_1002));
-    CHECK(status.push_status().at("print").at("home_flag") == 0);
-
-    status.set_storage(511647744, 507904); // the 1048 fixture
-    json print = status.push_status().at("print");
-    CHECK(print.at("home_flag") == (1 << 8)); // HAS_SDCARD_NORMAL in bits 8-9
-    CHECK(print.at("sdcard") == true);
-
-    status.set_storage(1000, 1000); // full
-    print = status.push_status().at("print");
-    CHECK(print.at("home_flag") == 0);
-    CHECK(print.at("sdcard") == false);
-
-    status.set_storage(std::nullopt, std::nullopt);
-    print = status.push_status().at("print");
-    CHECK(print.at("home_flag") == 0);
-    CHECK_FALSE(print.contains("sdcard"));
+    CHECK_FALSE(status.push_status().at("print").contains("ams"));
 
     status.set_tray_now(2);
     CHECK(status.push_status().at("print").at("ams").at("tray_now") == "2");

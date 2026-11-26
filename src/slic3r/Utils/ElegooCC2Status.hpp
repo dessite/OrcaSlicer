@@ -25,14 +25,15 @@ public:
     Delta apply_delta(int id, const nlohmann::json& result_6000);
     // The layer count from the file details (1046) of the job with this uuid.
     void set_total_layers(const std::string& uuid, int layers);
-    // The internal storage from 1048; nullopt when the printer did not answer it.
+    // The internal storage's capacity from 1048; nullopt when the printer did not answer it. It is kept for the
+    // free-space check before an upload and does not change push_status: the storage is built in, always present.
     void set_storage(std::optional<std::int64_t> total, std::optional<std::int64_t> used);
     // The CANVAS tray in the toolhead from 2005; -1 for none, nullopt when unknown.
     void set_tray_now(std::optional<int> active_tray_id);
 
-    GcodeState  gcode_state() const;
+    GcodeState gcode_state() const;
     // Whether a new job may be started now: Idle without a job, Complete (2077) or Stopped (2504).
-    bool        start_allowed() const;
+    bool start_allowed() const;
     std::string job_uuid() const;
     std::string job_filename() const;
     // machine_status.status, -1 when unknown.
@@ -51,18 +52,19 @@ private:
     // Follows the job the printer reports, latches FINISH and keeps the running stage.
     void track_job();
 
-    nlohmann::json     m_status = nlohmann::json::object(); // the merged 1002 and 6000 results
+    nlohmann::json m_status = nlohmann::json::object(); // the merged 1002 and 6000 results
     std::optional<int> m_last_delta_id;
     // The latest job the printer reported. The printer clears its name about 70 ms after the end
     // of a print, so FINISH shows the job from here.
-    std::string        m_job_uuid;
-    std::string        m_job_filename;
-    bool               m_finished = false; // FINISH latch: from the end of a print until the next job
-    std::optional<int> m_running_stage;    // of m_job_uuid
-    std::string        m_layers_uuid;
-    int                m_total_layers = 0;
-    std::optional<bool> m_storage_ok; // total > used >= 0; nullopt when unknown
-    std::optional<int>  m_tray_now;
+    std::string m_job_uuid;
+    std::string m_job_filename;
+    bool m_finished = false;                // FINISH latch: from the end of a print until the next job
+    std::optional<int> m_running_stage;     // of m_job_uuid
+    std::string m_layers_uuid;
+    int m_total_layers = 0;
+    std::optional<std::int64_t> m_storage_total;
+    std::optional<std::int64_t> m_storage_used;
+    std::optional<int> m_tray_now;
 };
 
 } // namespace Slic3r
