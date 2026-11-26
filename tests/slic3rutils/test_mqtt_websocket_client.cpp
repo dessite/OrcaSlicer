@@ -330,6 +330,71 @@ TEST_CASE("A malformed PINGRESP ends the session with a protocol error", "[MqttW
     CHECK(client.run([](const auto&, const auto&) {}, [] {}, 100ms, 1s) == Status::ProtocolError);
 }
 
+TEST_CASE("Stopping in a message callback skips the remaining buffered publications", "[MqttWebSocketClient]")
+{
+    const bool before_suback = GENERATE(false, true);
+    FakeMqttBroker broker([before_suback](Session& session) {
+        accept_connect(session);
+        session.read_packet();
+        if (!before_suback)
+            session.send({0x90, 3, 0, 1, 1});
+        auto frame = Mqtt::encode_publish("events", "1");
+        const auto second = Mqtt::encode_publish("events", "2");
+        frame.insert(frame.end(), second.begin(), second.end());
+        session.send(frame);
+        if (before_suback)
+            session.send({0x90, 3, 0, 1, 1});
+        session.stall();
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    std::vector<std::string> received;
+    const auto result = client.run([&](const auto&, const auto& payload) {
+        received.push_back(payload);
+        if (received.size() == 1)
+            client.stop();
+    }, [] {}, 10s, 30s);
+    CHECK(received == std::vector<std::string>{"1"});
+    CHECK(result == Status::Closed);
+}
+
+TEST_CASE("Stopping in a message callback takes precedence over a later malformed packet", "[MqttWebSocketClient]")
+{
+    FakeMqttBroker broker([](Session& session) {
+        accept_subscription(session);
+        auto frame = Mqtt::encode_publish("events", "1");
+        frame.insert(frame.end(), {0xd0, 1, 0});
+        session.send(frame);
+        session.stall();
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    int messages = 0;
+    const auto result = client.run([&](const auto&, const auto&) {
+        ++messages;
+        client.stop();
+    }, [] {}, 10s, 30s);
+    CHECK(messages == 1);
+    CHECK(result == Status::Closed);
+}
+
+TEST_CASE("Stopping on the first tick ends the session after one callback", "[MqttWebSocketClient]")
+{
+    FakeMqttBroker broker([](Session& session) {
+        accept_subscription(session);
+        session.stall();
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    int ticks = 0;
+    const auto result = client.run([](const auto&, const auto&) {}, [&] {
+        if (++ticks == 1)
+            client.stop();
+    }, 10ms, 30s);
+    CHECK(ticks == 1);
+    CHECK(result == Status::Closed);
+}
+
 TEST_CASE("Ticks run on the session thread", "[MqttWebSocketClient]")
 {
     FakeMqttBroker broker([](Session& session) {

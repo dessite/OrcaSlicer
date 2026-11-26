@@ -229,7 +229,7 @@ struct MqttWebSocketClient::Impl
     struct RunLoop;
     std::mutex loop_mutex;
     RunLoop* active_loop = nullptr;
-    bool stop_requested  = false;
+    std::atomic<bool> stop_requested{false};
 
     explicit Impl(Clock::time_point deadline) : timer(ioc, deadline)
     {
@@ -367,12 +367,16 @@ struct MqttWebSocketClient::Impl::RunLoop
     Status result          = Status::Ok;
     bool awaiting_pingresp = false;
 
+    bool running() const { return result == Status::Ok && !session.stop_requested; }
+
     void finish(Status reason)
     {
         if (result != Status::Ok)
             return;
         {
             std::lock_guard<std::mutex> lock(session.loop_mutex);
+            if (session.stop_requested)
+                reason = Status::Closed;
             session.active_loop = nullptr;
         }
         result = session.fail(reason);
@@ -389,14 +393,14 @@ struct MqttWebSocketClient::Impl::RunLoop
             writes.pop_front();
             if (ec)
                 finish(Status::Closed);
-            else if (result == Status::Ok && !writes.empty())
+            else if (running() && !writes.empty())
                 write_next();
         });
     }
 
     void enqueue(std::vector<std::uint8_t> bytes)
     {
-        if (result != Status::Ok)
+        if (!running())
             return;
         writes.push_back(std::move(bytes));
         if (writes.size() == 1)
@@ -405,7 +409,10 @@ struct MqttWebSocketClient::Impl::RunLoop
 
     void read_next()
     {
-        while (auto packet = session.decoder.next()) {
+        while (running()) {
+            auto packet = session.decoder.next();
+            if (!packet)
+                break;
             if (packet->type == 13 && packet->flags == 0 && packet->body.empty()) {
                 awaiting_pingresp = false;
                 continue;
@@ -415,15 +422,18 @@ struct MqttWebSocketClient::Impl::RunLoop
                 return finish(Status::ProtocolError);
             if (message->packet_id)
                 enqueue(Mqtt::encode_puback(*message->packet_id));
-            on_message(message->topic, message->payload);
+            if (running())
+                on_message(message->topic, message->payload);
         }
+        if (!running())
+            return;
         if (session.decoder.failed())
             return finish(Status::ProtocolError);
 
         session.ws.async_read_some(net::buffer(read_buffer), [this](beast::error_code ec, std::size_t count) {
             if (ec)
                 return finish(Status::Closed);
-            if (result != Status::Ok)
+            if (!running())
                 return;
             if (!session.ws.got_binary())
                 return finish(Status::ProtocolError);
@@ -434,9 +444,11 @@ struct MqttWebSocketClient::Impl::RunLoop
 
     void schedule_tick()
     {
+        if (!running())
+            return;
         tick_timer.expires_after(tick);
         tick_timer.async_wait([this](beast::error_code ec) {
-            if (!ec && result == Status::Ok) {
+            if (!ec && running()) {
                 on_tick();
                 schedule_tick();
             }
@@ -445,9 +457,11 @@ struct MqttWebSocketClient::Impl::RunLoop
 
     void schedule_ping()
     {
+        if (!running())
+            return;
         ping_timer.expires_at(next_ping);
         ping_timer.async_wait([this](beast::error_code ec) {
-            if (ec || result != Status::Ok)
+            if (ec || !running())
                 return;
             if (Clock::now() < next_ping)
                 return schedule_ping();
@@ -610,8 +624,11 @@ MqttWebSocketClient::Status MqttWebSocketClient::run(const std::function<void(co
         loop.schedule_tick();
         loop.schedule_ping();
         // subscribe() already acknowledged these messages. Deliver them before reading later packets.
-        for (const auto& message : session.pending)
+        for (const auto& message : session.pending) {
+            if (!loop.running())
+                break;
             on_message(message.topic, message.payload);
+        }
         session.pending.clear();
         session.pending_bytes = 0;
         loop.read_next();
