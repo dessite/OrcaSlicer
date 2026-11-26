@@ -1,0 +1,68 @@
+#pragma once
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace Slic3r {
+
+// The status of an Elegoo Centauri Carbon 2, kept from its full status (method 1002) and the
+// deltas that follow it (method 6000), and rendered as the Bambu push_status that MachineObject
+// parses. Pure: no I/O, no clock, no locking; the session that owns it calls it from one thread.
+class ElegooCC2Status
+{
+public:
+    enum class GcodeState { Idle, Running, Pause, Finish, Failed };
+    // Gap and Reset mean the deltas no longer add up to the printer's status: the caller asks for a
+    // full status (1002).
+    enum class Delta { Applied, Gap, Reset };
+
+    // Replaces the merged status with a full status.
+    void apply_full(const nlohmann::json& result_1002);
+    // Merges a delta: objects recursively, arrays (exception_status among them) replaced whole.
+    Delta apply_delta(int id, const nlohmann::json& result_6000);
+    // The layer count from the file details (1046) of the job with this uuid.
+    void set_total_layers(const std::string& uuid, int layers);
+    // The internal storage from 1048; nullopt when the printer did not answer it.
+    void set_storage(std::optional<std::int64_t> total, std::optional<std::int64_t> used);
+    // The CANVAS tray in the toolhead from 2005; -1 for none, nullopt when unknown.
+    void set_tray_now(std::optional<int> active_tray_id);
+
+    GcodeState  gcode_state() const;
+    // Whether a new job may be started now: Idle without a job, Complete (2077) or Stopped (2504).
+    bool        start_allowed() const;
+    std::string job_uuid() const;
+    std::string job_filename() const;
+    // machine_status.status, -1 when unknown.
+    int raw_status() const;
+
+    // {"print":{"command":"push_status",...}}; data the printer did not report is left out.
+    nlohmann::json push_status() const;
+
+    // Forgets everything, for a disconnect or a new session generation.
+    void clear();
+
+    // The get_version answer for MachineObject; throws std::invalid_argument for an empty ota_version.
+    static nlohmann::json version_info(const std::string& ota_version, const std::string& machine_model);
+
+private:
+    // Follows the job the printer reports, latches FINISH and keeps the running stage.
+    void track_job();
+
+    nlohmann::json     m_status = nlohmann::json::object(); // the merged 1002 and 6000 results
+    std::optional<int> m_last_delta_id;
+    // The latest job the printer reported. The printer clears its name about 70 ms after the end
+    // of a print, so FINISH shows the job from here.
+    std::string        m_job_uuid;
+    std::string        m_job_filename;
+    bool               m_finished = false; // FINISH latch: from the end of a print until the next job
+    std::optional<int> m_running_stage;    // of m_job_uuid
+    std::string        m_layers_uuid;
+    int                m_total_layers = 0;
+    std::optional<bool> m_storage_ok; // total > used >= 0; nullopt when unknown
+    std::optional<int>  m_tray_now;
+};
+
+} // namespace Slic3r
