@@ -21,6 +21,7 @@ std::vector<std::uint8_t> encode_connect(const std::string& client_id,
 std::vector<std::uint8_t> encode_subscribe(std::uint16_t packet_id, const std::vector<std::string>& topics);
 std::vector<std::uint8_t> encode_publish(const std::string& topic, const std::string& payload);
 std::vector<std::uint8_t> encode_puback(std::uint16_t packet_id);
+std::vector<std::uint8_t> encode_pingreq();
 std::vector<std::uint8_t> encode_disconnect();
 
 struct Packet
@@ -59,7 +60,7 @@ std::optional<Publish> parse_publish(const Packet& p);
 
 namespace Slic3r {
 
-// One MQTT session. Its absolute deadline covers connection setup, all requests and shutdown.
+// One MQTT session. Its absolute deadline covers the synchronous operations through close() or entry to run().
 class MqttWebSocketClient
 {
 public:
@@ -77,6 +78,14 @@ public:
     Status publish(const std::string& topic, const std::string& payload);
     Status wait_for(const std::function<bool(const std::string& topic, const std::string& payload)>& accept, std::string& payload_out);
     void close();
+
+    // After connect() and subscribe(), run both callbacks on the calling thread. Both intervals must be positive.
+    // Send PINGREQ every keepalive interval and return Timeout if the next interval passes without PINGRESP.
+    // Only post() and stop() may be called concurrently with run().
+    Status run(const std::function<void(const std::string& topic, const std::string& payload)>& on_message,
+               const std::function<void()>& on_tick, std::chrono::milliseconds tick, std::chrono::seconds keepalive);
+    bool post(std::string topic, std::string payload); // True when a QoS 0 publication was queued for the running session.
+    void stop(); // Causes run() to return Closed even if stop() races with entry to run().
 
 private:
     struct Impl;

@@ -6,6 +6,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/beast/core/error.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
@@ -26,6 +27,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -132,6 +134,7 @@ Bytes encode_puback(std::uint16_t packet_id)
 }
 
 Bytes encode_disconnect() { return {0xe0, 0}; }
+Bytes encode_pingreq() { return {0xc0, 0}; }
 
 void PacketDecoder::feed(const std::uint8_t* data, std::size_t size)
 {
@@ -211,7 +214,7 @@ struct MqttWebSocketClient::Impl
 {
     using Clock   = std::chrono::steady_clock;
     using Results = tcp::resolver::results_type;
-    enum class State { Fresh, Connected, Closed };
+    enum class State { Fresh, Connected, Running, Closed };
 
     net::io_context ioc;
     websocket::stream<beast::tcp_stream> ws{ioc};
@@ -223,10 +226,15 @@ struct MqttWebSocketClient::Impl
     std::deque<Mqtt::Publish> pending;
     std::size_t pending_bytes = 0;
 
+    struct RunLoop;
+    std::mutex loop_mutex;
+    RunLoop* active_loop = nullptr;
+    bool stop_requested  = false;
+
     explicit Impl(Clock::time_point deadline) : timer(ioc, deadline)
     {
         timer.async_wait([this](beast::error_code ec) {
-            if (!ec) {
+            if (!ec && state != State::Running) {
                 timed_out = true;
                 close_socket();
             }
@@ -327,13 +335,130 @@ struct MqttWebSocketClient::Impl
         }
     }
 
+    static std::optional<Mqtt::Publish> subscribed_publish(const Mqtt::Packet& packet)
+    {
+        // Subscriptions request at most QoS 1.
+        return (packet.flags & 6) == 4 ? std::nullopt : Mqtt::parse_publish(packet);
+    }
+
     Status receive_publish(const Mqtt::Packet& packet, Mqtt::Publish& message)
     {
-        auto parsed = Mqtt::parse_publish(packet);
-        if (!parsed || (packet.flags & 6) == 4) // Subscriptions request at most QoS 1.
+        auto parsed = subscribed_publish(packet);
+        if (!parsed)
             return fail(Status::ProtocolError);
         message = std::move(*parsed);
         return message.packet_id ? write(Mqtt::encode_puback(*message.packet_id)) : Status::Ok;
+    }
+};
+
+// Only the run() thread touches the stream, timers and buffers. It drains their handlers before returning.
+struct MqttWebSocketClient::Impl::RunLoop
+{
+    Impl& session;
+    const std::function<void(const std::string&, const std::string&)>& on_message;
+    const std::function<void()>& on_tick;
+    std::chrono::milliseconds tick;
+    std::chrono::seconds keepalive;
+    net::steady_timer tick_timer{session.ioc};
+    net::steady_timer ping_timer{session.ioc};
+    std::array<std::uint8_t, 8192> read_buffer{};
+    std::deque<std::vector<std::uint8_t>> writes{};
+    Clock::time_point next_ping = Clock::now() + keepalive;
+    Status result          = Status::Ok;
+    bool awaiting_pingresp = false;
+
+    void finish(Status reason)
+    {
+        if (result != Status::Ok)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(session.loop_mutex);
+            session.active_loop = nullptr;
+        }
+        result = session.fail(reason);
+        tick_timer.cancel();
+        ping_timer.cancel();
+    }
+
+    void write_next()
+    {
+        // Allow a full response interval from transmission when a PINGREQ waited behind another write.
+        if (writes.front().front() == 0xc0)
+            next_ping = Clock::now() + keepalive;
+        session.ws.async_write(net::buffer(writes.front()), [this](beast::error_code ec, std::size_t) {
+            writes.pop_front();
+            if (ec)
+                finish(Status::Closed);
+            else if (result == Status::Ok && !writes.empty())
+                write_next();
+        });
+    }
+
+    void enqueue(std::vector<std::uint8_t> bytes)
+    {
+        if (result != Status::Ok)
+            return;
+        writes.push_back(std::move(bytes));
+        if (writes.size() == 1)
+            write_next();
+    }
+
+    void read_next()
+    {
+        while (auto packet = session.decoder.next()) {
+            if (packet->type == 13 && packet->flags == 0 && packet->body.empty()) {
+                awaiting_pingresp = false;
+                continue;
+            }
+            const auto message = subscribed_publish(*packet);
+            if (!message)
+                return finish(Status::ProtocolError);
+            if (message->packet_id)
+                enqueue(Mqtt::encode_puback(*message->packet_id));
+            on_message(message->topic, message->payload);
+        }
+        if (session.decoder.failed())
+            return finish(Status::ProtocolError);
+
+        session.ws.async_read_some(net::buffer(read_buffer), [this](beast::error_code ec, std::size_t count) {
+            if (ec)
+                return finish(Status::Closed);
+            if (result != Status::Ok)
+                return;
+            if (!session.ws.got_binary())
+                return finish(Status::ProtocolError);
+            session.decoder.feed(read_buffer.data(), count);
+            read_next();
+        });
+    }
+
+    void schedule_tick()
+    {
+        tick_timer.expires_after(tick);
+        tick_timer.async_wait([this](beast::error_code ec) {
+            if (!ec && result == Status::Ok) {
+                on_tick();
+                schedule_tick();
+            }
+        });
+    }
+
+    void schedule_ping()
+    {
+        ping_timer.expires_at(next_ping);
+        ping_timer.async_wait([this](beast::error_code ec) {
+            if (ec || result != Status::Ok)
+                return;
+            if (Clock::now() < next_ping)
+                return schedule_ping();
+            if (awaiting_pingresp)
+                return finish(Status::Timeout);
+            awaiting_pingresp = true;
+            // Also bound a stalled transport whose write queue never reaches the PINGREQ.
+            next_ping = Clock::now() + keepalive;
+            enqueue(Mqtt::encode_pingreq());
+            schedule_ping();
+        });
     }
 };
 
@@ -459,6 +584,66 @@ MqttWebSocketClient::Status MqttWebSocketClient::wait_for(const std::function<bo
             return Status::Ok;
         }
     }
+}
+
+MqttWebSocketClient::Status MqttWebSocketClient::run(const std::function<void(const std::string&, const std::string&)>& on_message,
+                                                     const std::function<void()>& on_tick, std::chrono::milliseconds tick,
+                                                     std::chrono::seconds keepalive)
+{
+    auto& session = *m_impl;
+    if (session.state != Impl::State::Connected)
+        return Status::Closed;
+    if (tick.count() <= 0 || keepalive.count() <= 0)
+        throw std::invalid_argument("MQTT session timer intervals must be positive");
+
+    Impl::RunLoop loop{session, on_message, on_tick, tick, keepalive};
+    session.timer.cancel();
+    session.ioc.restart();
+    {
+        std::lock_guard<std::mutex> lock(session.loop_mutex);
+        if (session.stop_requested)
+            return session.fail(Status::Closed);
+        session.active_loop = &loop;
+    }
+    session.state = Impl::State::Running;
+    try {
+        loop.schedule_tick();
+        loop.schedule_ping();
+        // subscribe() already acknowledged these messages. Deliver them before reading later packets.
+        for (const auto& message : session.pending)
+            on_message(message.topic, message.payload);
+        session.pending.clear();
+        session.pending_bytes = 0;
+        loop.read_next();
+        session.ioc.run();
+    } catch (...) {
+        // A throwing callback must not leave handlers referring to this stack frame.
+        loop.finish(Status::Closed);
+        session.ioc.run();
+        throw;
+    }
+    return loop.result;
+}
+
+bool MqttWebSocketClient::post(std::string topic, std::string payload)
+{
+    auto& session = *m_impl;
+    std::lock_guard<std::mutex> lock(session.loop_mutex);
+    if (!session.active_loop || session.stop_requested)
+        return false;
+    net::post(session.ioc, [loop = session.active_loop, bytes = Mqtt::encode_publish(topic, payload)]() mutable {
+        loop->enqueue(std::move(bytes));
+    });
+    return true;
+}
+
+void MqttWebSocketClient::stop()
+{
+    auto& session = *m_impl;
+    std::lock_guard<std::mutex> lock(session.loop_mutex);
+    if (!session.stop_requested && session.active_loop)
+        net::post(session.ioc, [loop = session.active_loop] { loop->finish(Status::Closed); });
+    session.stop_requested = true;
 }
 
 void MqttWebSocketClient::close()

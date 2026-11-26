@@ -11,9 +11,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace Mqtt = Slic3r::Mqtt;
@@ -170,7 +173,184 @@ void accept_connect(Session& session)
 }
 
 bool want_all(const std::string&, const std::string&) { return true; }
+
+void accept_subscription(Session& session)
+{
+    accept_connect(session);
+    session.read_packet();
+    session.send({0x90, 3, 0, 1, 1});
+}
+
+void subscribe(Client& client, const FakeMqttBroker& broker)
+{
+    REQUIRE(connect(client, broker.port()) == Status::Ok);
+    REQUIRE(client.subscribe({"events"}) == Status::Ok);
+}
 } // namespace
+
+TEST_CASE("PINGREQ is two bytes", "[MqttWebSocketClient]")
+{
+    CHECK(Mqtt::encode_pingreq() == Bytes{0xc0, 0});
+}
+
+TEST_CASE("A running session delivers published messages in order", "[MqttWebSocketClient]")
+{
+    Mqtt::Packet ack;
+    FakeMqttBroker broker([&](Session& session) {
+        accept_connect(session);
+        session.read_packet();
+        session.send(Mqtt::encode_publish("events", "early"));
+        // SUBACK and the first publication share a WebSocket message.
+        session.send({0x90, 3, 0, 1, 1, 0x30, 9, 0, 6, 'e', 'v', 'e', 'n', 't', 's', '1'});
+        session.send({0x32, 11, 0, 6, 'e', 'v', 'e', 'n', 't', 's', 0x12, 0x34, '2'});
+        ack = session.read_packet();
+        session.send(Mqtt::encode_publish("events", "3"));
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    std::vector<std::pair<std::string, std::string>> received;
+    const auto result = client.run([&](const auto& topic, const auto& payload) { received.emplace_back(topic, payload); },
+                                   [] {}, 100ms, 1s);
+    REQUIRE(result == Status::Closed);
+    broker.join();
+    CHECK(ack.type == 4);
+    CHECK(ack.body == Bytes{0x12, 0x34});
+    CHECK(received == decltype(received){{"events", "early"}, {"events", "1"}, {"events", "2"}, {"events", "3"}});
+}
+
+TEST_CASE("A message posted from another thread reaches the broker", "[MqttWebSocketClient]")
+{
+    std::vector<std::string> received;
+    bool qos_zero = true;
+    FakeMqttBroker broker([&](Session& session) {
+        accept_subscription(session);
+        session.send(Mqtt::encode_publish("events", "ready"));
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto message = Mqtt::parse_publish(session.read_packet());
+            if (!message)
+                break;
+            received.push_back(message->topic + "/" + message->payload);
+            qos_zero = qos_zero && !message->packet_id;
+        }
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    std::promise<void> ready;
+    auto started = ready.get_future();
+    auto result = std::async(std::launch::async, [&] {
+        return client.run([&](const auto&, const auto&) { ready.set_value(); }, [] {}, 100ms, 1s);
+    });
+    REQUIRE(started.wait_for(1s) == std::future_status::ready);
+    CHECK(client.post("request", "one"));
+    CHECK(client.post("request", "two"));
+    CHECK(client.post("request", "three"));
+    REQUIRE(result.wait_for(2s) == std::future_status::ready);
+    CHECK(result.get() == Status::Closed);
+    broker.join();
+    CHECK(received == std::vector<std::string>{"request/one", "request/two", "request/three"});
+    CHECK(qos_zero);
+}
+
+TEST_CASE("The session sends PINGREQ and survives PINGRESP", "[MqttWebSocketClient]")
+{
+    unsigned pings = 0;
+    FakeMqttBroker broker([&](Session& session) {
+        accept_subscription(session);
+        for (int i = 0; i < 2; ++i) {
+            const auto ping = session.read_packet();
+            if (ping.type == 12 && ping.flags == 0 && ping.body.empty())
+                ++pings;
+            session.send({0xd0, 0});
+        }
+        session.stall();
+    });
+    Client client(Clock::now() + 1s);
+    subscribe(client, broker);
+    auto result = std::async(std::launch::async, [&] { return client.run([](const auto&, const auto&) {}, [] {}, 100ms, 1s); });
+    CHECK(result.wait_for(2500ms) == std::future_status::timeout);
+    client.stop();
+    REQUIRE(result.get() == Status::Closed);
+    broker.join();
+    CHECK(pings >= 2);
+}
+
+TEST_CASE("A missing PINGRESP ends the session", "[MqttWebSocketClient]")
+{
+    std::promise<Clock::time_point> ping_time;
+    auto ping = ping_time.get_future();
+    FakeMqttBroker broker([&](Session& session) {
+        accept_subscription(session);
+        if (session.read_packet().type == 12)
+            ping_time.set_value(Clock::now());
+        session.stall();
+    });
+    Client client(Clock::now() + 3s);
+    subscribe(client, broker);
+    const auto start = Clock::now();
+    const auto result = client.run([](const auto&, const auto&) {}, [] {}, 100ms, 1s);
+    const auto end = Clock::now();
+    REQUIRE(result == Status::Timeout);
+    REQUIRE(ping.wait_for(0s) == std::future_status::ready);
+    CHECK(end - start >= 2s);
+    CHECK(end - ping.get() < 1s + 1s);
+    CHECK_FALSE(client.post("request", "late"));
+}
+
+TEST_CASE("Stop ends the session from another thread", "[MqttWebSocketClient]")
+{
+    FakeMqttBroker broker([](Session& session) {
+        accept_subscription(session);
+        session.send(Mqtt::encode_publish("events", "ready"));
+        session.stall();
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    std::promise<void> ready;
+    auto started = ready.get_future();
+    auto result = std::async(std::launch::async, [&] {
+        return client.run([&](const auto&, const auto&) { ready.set_value(); }, [] {}, 10s, 30s);
+    });
+    REQUIRE(started.wait_for(1s) == std::future_status::ready);
+    const auto start = Clock::now();
+    client.stop();
+    REQUIRE(result.wait_for(500ms) == std::future_status::ready);
+    CHECK(result.get() == Status::Closed);
+    CHECK(Clock::now() - start < 500ms);
+    CHECK_FALSE(client.post("request", "late"));
+}
+
+TEST_CASE("A malformed PINGRESP ends the session with a protocol error", "[MqttWebSocketClient]")
+{
+    FakeMqttBroker broker([](Session& session) {
+        accept_subscription(session);
+        session.send({0xd0, 1, 0});
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    CHECK(client.run([](const auto&, const auto&) {}, [] {}, 100ms, 1s) == Status::ProtocolError);
+}
+
+TEST_CASE("Ticks run on the session thread", "[MqttWebSocketClient]")
+{
+    FakeMqttBroker broker([](Session& session) {
+        accept_subscription(session);
+        session.stall();
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    const auto caller = std::this_thread::get_id();
+    const auto start = Clock::now();
+    int ticks = 0;
+    bool same_thread = true;
+    const auto result = client.run([](const auto&, const auto&) {}, [&] {
+        same_thread = same_thread && std::this_thread::get_id() == caller;
+        if (Clock::now() - start <= 400ms && ++ticks == 3)
+            client.stop();
+    }, 100ms, 1s);
+    CHECK(result == Status::Closed);
+    CHECK(ticks >= 3);
+    CHECK(same_thread);
+}
 
 TEST_CASE("A broker that accepts gets CONNECT, SUBSCRIBE and a published message", "[MqttWebSocketClient]")
 {
