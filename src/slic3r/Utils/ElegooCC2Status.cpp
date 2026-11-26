@@ -1,9 +1,12 @@
 #include "ElegooCC2Status.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -36,11 +39,43 @@ const json* find_number(const json& j, std::initializer_list<const char*> path)
     return node && node->is_number() ? node : nullptr;
 }
 
-int int_at(const json& j, std::initializer_list<const char*> path, int fallback)
+// An integer, or an integral double, within the int range; anything else from the printer counts as missing.
+std::optional<int> to_int(const json& j)
+{
+    constexpr int lowest  = std::numeric_limits<int>::min();
+    constexpr int highest = std::numeric_limits<int>::max();
+    if (j.is_number_unsigned()) {
+        const std::uint64_t value = j.get<std::uint64_t>();
+        if (value <= static_cast<std::uint64_t>(highest))
+            return static_cast<int>(value);
+    } else if (j.is_number_integer()) {
+        const std::int64_t value = j.get<std::int64_t>();
+        if (value >= lowest && value <= highest)
+            return static_cast<int>(value);
+    } else if (j.is_number_float()) {
+        const double value = j.get<double>();
+        if (std::isfinite(value) && value == std::trunc(value) && value >= lowest && value <= highest)
+            return static_cast<int>(value);
+    }
+    return std::nullopt;
+}
+
+std::optional<int> int_at(const json& j, std::initializer_list<const char*> path)
+{
+    const json* node = find(j, path);
+    return node ? to_int(*node) : std::nullopt;
+}
+
+std::optional<double> finite_at(const json& j, std::initializer_list<const char*> path)
 {
     const json* node = find_number(j, path);
-    return node ? node->get<int>() : fallback;
+    if (!node)
+        return std::nullopt;
+    const double value = node->get<double>();
+    return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
 }
+
+int sub_status_of(const json& status) { return int_at(status, {"machine_status", "sub_status"}).value_or(-1); }
 
 std::string string_at(const json& j, std::initializer_list<const char*> path)
 {
@@ -95,6 +130,13 @@ std::optional<int> pause_stage(int code)
     return it != STAGES.end() ? std::optional<int>(it->second) : std::nullopt;
 }
 
+// A sub_status of a job's active phase: printing, its preparation, a filament change or a resume.
+bool active_phase(int sub_status)
+{
+    return running_stage(sub_status) || (sub_status >= 1150 && sub_status <= 1166) || sub_status == 2401 ||
+           sub_status == 2402;
+}
+
 } // namespace
 
 void ElegooCC2Status::apply_full(const json& result_1002)
@@ -105,10 +147,13 @@ void ElegooCC2Status::apply_full(const json& result_1002)
 
 ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6000)
 {
-    const Delta delta = !m_last_delta_id || id == *m_last_delta_id + 1 ? Delta::Applied :
-                        id > *m_last_delta_id                           ? Delta::Gap :
-                                                                          Delta::Reset;
-    m_last_delta_id = id;
+    const bool next = !m_last_delta_id ||
+                      (*m_last_delta_id < std::numeric_limits<int>::max() && id == *m_last_delta_id + 1);
+    const Delta delta = next ? Delta::Applied : id > *m_last_delta_id ? Delta::Gap : Delta::Reset;
+    m_last_delta_id   = id;
+    // A delta out of order does not add up to the printer's status; the full status the caller asks for replaces it.
+    if (delta != Delta::Applied)
+        return delta;
     if (result_6000.is_object())
         merge(m_status, result_6000);
     track_job();
@@ -117,18 +162,27 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
 
 void ElegooCC2Status::track_job()
 {
-    const std::string uuid = job_uuid();
-    if (!uuid.empty() && uuid != m_job_uuid) {
+    const std::string uuid       = job_uuid();
+    const int         status     = raw_status();
+    const int         sub_status = sub_status_of(m_status);
+    const bool        new_job    = !uuid.empty() && uuid != m_job_uuid;
+    if (new_job) {
         m_job_uuid = uuid;
         m_job_filename.clear();
-        m_finished = false;
+        m_job_layers = 0;
+        m_finished   = false;
         m_running_stage.reset();
     }
     if (!uuid.empty() && !job_filename().empty())
         m_job_filename = job_filename();
 
-    const int sub_status = int_at(m_status, {"machine_status", "sub_status"}, -1);
-    if (sub_status == 2077 || (raw_status() == 1 && string_at(m_status, {"print_status", "state"}) == "complete"))
+    // The latch holds FINISH through the end sequence (2077, the job cleared, Idle, "complete") and only
+    // for the job that ended: a new uuid or a running frame releases it, and the finished print's
+    // "complete", left in the merged status, never latches a job that has a uuid.
+    if (status == 2 && sub_status != 2077)
+        m_finished = false;
+    if ((sub_status == 2077 && !new_job) ||
+        (uuid.empty() && status == 1 && string_at(m_status, {"print_status", "state"}) == "complete"))
         m_finished = true;
 
     if (gcode_state() == GcodeState::Running)
@@ -138,8 +192,8 @@ void ElegooCC2Status::track_job()
 
 void ElegooCC2Status::set_total_layers(const std::string& uuid, int layers)
 {
-    m_layers_uuid  = uuid;
-    m_total_layers = layers;
+    if (!uuid.empty() && uuid == m_job_uuid)
+        m_job_layers = layers;
 }
 
 void ElegooCC2Status::set_storage(std::optional<std::int64_t> total, std::optional<std::int64_t> used)
@@ -153,16 +207,17 @@ void ElegooCC2Status::set_tray_now(std::optional<int> active_tray_id) { m_tray_n
 ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
 {
     // The first matching row wins: a print that pauses, stops or ends still reports status 2.
-    const int status     = raw_status();
-    const int sub_status = int_at(m_status, {"machine_status", "sub_status"}, -1);
+    const int         status     = raw_status();
+    const int         sub_status = sub_status_of(m_status);
+    const std::string uuid       = job_uuid();
     if (status == 14 || sub_status == 2503 || sub_status == 2504)
         return GcodeState::Failed;
     if (status == 15 || sub_status == 2501 || sub_status == 2502 || sub_status == 2505)
         return GcodeState::Pause;
-    if (sub_status == 2077 || m_finished || (status == 1 && string_at(m_status, {"print_status", "state"}) == "complete"))
+    if (sub_status == 2077 || m_finished ||
+        (uuid.empty() && status == 1 && string_at(m_status, {"print_status", "state"}) == "complete"))
         return GcodeState::Finish;
-    if (status == 2 || sub_status == 2401 || sub_status == 2402 ||
-        (!job_uuid().empty() && sub_status >= 1150 && sub_status <= 1166))
+    if (status == 2 || (!uuid.empty() && active_phase(sub_status)))
         return GcodeState::Running;
     // Idle, and also FileSending (11), initialization, update and unknown states: start_allowed() tells them apart.
     return GcodeState::Idle;
@@ -170,15 +225,22 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
 
 bool ElegooCC2Status::start_allowed() const
 {
-    const int sub_status = int_at(m_status, {"machine_status", "sub_status"}, -1);
-    return (raw_status() == 1 && job_uuid().empty()) || sub_status == 2077 || sub_status == 2504;
+    if (raw_status() != 1)
+        return false;
+    const int sub_status = sub_status_of(m_status);
+    switch (gcode_state()) {
+    case GcodeState::Idle: return job_uuid().empty() && !active_phase(sub_status);
+    case GcodeState::Finish: return true;
+    case GcodeState::Failed: return sub_status == 2504; // the print was stopped
+    default: return false;
+    }
 }
 
 std::string ElegooCC2Status::job_uuid() const { return string_at(m_status, {"print_status", "uuid"}); }
 
 std::string ElegooCC2Status::job_filename() const { return string_at(m_status, {"print_status", "filename"}); }
 
-int ElegooCC2Status::raw_status() const { return int_at(m_status, {"machine_status", "status"}, -1); }
+int ElegooCC2Status::raw_status() const { return int_at(m_status, {"machine_status", "status"}).value_or(-1); }
 
 json ElegooCC2Status::push_status() const
 {
@@ -193,27 +255,28 @@ json ElegooCC2Status::push_status() const
     p["print_error"]         = 0;
     p["mc_print_error_code"] = 0;
 
-    if (const json* n = find_number(m_status, {"machine_status", "progress"}))
-        p["mc_percent"] = n->get<int>();
-    if (const json* n = find_number(m_status, {"print_status", "remaining_time_sec"}))
-        p["mc_remaining_time"] = (n->get<int>() + 59) / 60;
-    if (const json* n = find_number(m_status, {"print_status", "current_layer"}))
-        p["layer_num"] = n->get<int>();
+    if (const std::optional<int> percent = int_at(m_status, {"machine_status", "progress"}))
+        p["mc_percent"] = *percent;
+    if (const std::optional<int> seconds = int_at(m_status, {"print_status", "remaining_time_sec"}); seconds && *seconds >= 0)
+        p["mc_remaining_time"] = *seconds / 60 + (*seconds % 60 != 0 ? 1 : 0);
+    if (const std::optional<int> layer = int_at(m_status, {"print_status", "current_layer"}))
+        p["layer_num"] = *layer;
 
-    // After the end of a print the printer clears the job; FINISH keeps showing the job that ended.
-    const bool        ended = state == GcodeState::Finish && job_uuid().empty() && !m_job_uuid.empty();
-    const std::string uuid  = ended ? m_job_uuid : job_uuid();
-    if (ended) {
-        p["subtask_name"] = m_job_filename;
-        p["gcode_file"]   = m_job_filename;
+    // The printer clears the job right after the end of a print; FINISH shows the job that ended.
+    const std::string uuid = job_uuid();
+    if (m_finished) {
+        if (!m_job_filename.empty()) {
+            p["subtask_name"] = m_job_filename;
+            p["gcode_file"]   = m_job_filename;
+        }
     } else if (const json* name = find(m_status, {"print_status", "filename"}); name && name->is_string()) {
         p["subtask_name"] = *name;
         p["gcode_file"]   = *name;
     }
-    if (!job_uuid().empty())
-        p["job_id"] = job_uuid();
-    if (!uuid.empty() && uuid == m_layers_uuid)
-        p["total_layer_num"] = m_total_layers;
+    if (!uuid.empty())
+        p["job_id"] = uuid;
+    if ((m_finished || !uuid.empty()) && m_job_layers > 0)
+        p["total_layer_num"] = m_job_layers;
 
     std::optional<int> stage;
     if (state == GcodeState::Running) {
@@ -223,9 +286,9 @@ json ElegooCC2Status::push_status() const
         const bool  any   = codes && codes->is_array() && !codes->empty();
         if (any)
             for (const json& code : *codes)
-                if (code.is_number_integer() && (stage = pause_stage(code.get<int>())))
+                if (const std::optional<int> value = to_int(code); value && (stage = pause_stage(*value)))
                     break;
-        const int sub_status = int_at(m_status, {"machine_status", "sub_status"}, -1);
+        const int sub_status = sub_status_of(m_status);
         if (!any && (sub_status == 2501 || sub_status == 2502))
             stage = 16; // Paused by the user
     }
@@ -246,23 +309,25 @@ json ElegooCC2Status::push_status() const
         p["support_chamber_temp_display"] = true;
     }
 
-    // fan_gear bytes as DevFan reads them: 0 part fan, 1 aux fan, 2 box (chamber) fan.
-    if (const json* fans = find(m_status, {"fans"}); fans && fans->is_object()) {
-        std::uint32_t gear  = 0;
-        int           shift = 0;
-        for (const char* fan : {"fan", "aux_fan", "box_fan"}) {
-            const json* speed = find_number(*fans, {fan, "speed"});
-            const long  value = speed ? std::lround(speed->get<double>()) : 0;
-            gear |= static_cast<std::uint32_t>(std::clamp(value, 0L, 255L)) << shift;
-            shift += 8;
-        }
-        p["fan_gear"] = gear;
+    // fan_gear bytes as DevFan reads them: 0 part fan, 1 aux fan, 2 box (chamber) fan; only with all three read,
+    // since a missing byte would read as a stopped fan.
+    std::uint32_t gear     = 0;
+    int           shift    = 0;
+    bool          all_read = true;
+    for (const char* fan : {"fan", "aux_fan", "box_fan"}) {
+        const std::optional<double> speed = finite_at(m_status, {"fans", fan, "speed"});
+        all_read                          = all_read && speed;
+        if (speed)
+            gear |= static_cast<std::uint32_t>(std::lround(std::clamp(*speed, 0.0, 255.0))) << shift;
+        shift += 8;
     }
+    if (all_read)
+        p["fan_gear"] = gear;
 
-    if (const json* n = find_number(m_status, {"led", "status"}))
-        p["lights_report"] = json::array({{{"node", "chamber_light"}, {"mode", n->get<int>() != 0 ? "on" : "off"}}});
-    if (const json* n = find_number(m_status, {"gcode_move", "speed_mode"}))
-        p["spd_lvl"] = n->get<int>() + 1;
+    if (const std::optional<int> led = int_at(m_status, {"led", "status"}))
+        p["lights_report"] = json::array({{{"node", "chamber_light"}, {"mode", *led != 0 ? "on" : "off"}}});
+    if (const std::optional<int> mode = int_at(m_status, {"gcode_move", "speed_mode"}); mode && *mode < std::numeric_limits<int>::max())
+        p["spd_lvl"] = *mode + 1;
     if (m_tray_now)
         p["ams"]["tray_now"] = *m_tray_now >= 0 ? std::to_string(*m_tray_now) : std::string("255");
 

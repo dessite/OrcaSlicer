@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -82,6 +83,16 @@ json machine_status(int status, int sub_status)
 }
 
 json exceptions(std::vector<int> codes) { return {{"machine_status", {{"exception_status", codes}}}}; }
+
+json job_status(int status, int sub_status, const std::string& uuid)
+{
+    return {{"machine_status", {{"status", status}, {"sub_status", sub_status}}}, {"print_status", {{"uuid", uuid}}}};
+}
+
+std::uint32_t fan_gear(const ElegooCC2Status& status)
+{
+    return status.push_status().at("print").at("fan_gear").get<std::uint32_t>();
+}
 
 // Bambu push_status puts the stages in "stg" and the current one in "stg_cur".
 std::vector<int> stages(const json& print) { return print.at("stg").get<std::vector<int>>(); }
@@ -322,19 +333,235 @@ TEST_CASE("FileSending, update and unknown states do not allow a start", "[Elego
     CHECK_FALSE(status.start_allowed());
 }
 
-TEST_CASE("Idle without a job, a completed and a stopped print allow a start", "[ElegooCC2Status]")
+TEST_CASE("Only an idle printer without a job, a finished or a stopped print allows a start", "[ElegooCC2Status]")
 {
-    ElegooCC2Status idle;
-    idle.apply_full(result_of(IDLE_1002));
-    CHECK(idle.start_allowed());
+    const auto [status_code, sub_status, uuid, allowed] = GENERATE(table<int, int, std::string, bool>({
+        {1, 0, "", true},          // idle
+        {1, 2077, "", true},       // print complete
+        {1, 2504, "", true},       // print stopped
+        {1, 2501, "", false},      // pausing
+        {1, 2503, "", false},      // stopping
+        {1, 0, "job", false},      // a job is still active
+        {1, 1405, "", false},      // a preparation phase
+        {14, 2504, "", false},     // emergency stop
+        {11, 2077, "", false},     // FileSending
+        {2, 2077, "job", false},   // still printing status
+    }));
+    CAPTURE(status_code, sub_status, uuid);
 
-    const int sub_status = GENERATE(2077, 2504);
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, job_status(status_code, sub_status, uuid));
+    CHECK(status.start_allowed() == allowed);
+}
+
+TEST_CASE("A completed sub status left over under another status does not allow a start", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2077));
+    status.apply_delta(2, {{"machine_status", {{"status", 11}}}}); // FileSending, sub_status still 2077
+    CHECK_FALSE(status.start_allowed());
+}
+
+TEST_CASE("A preparation phase of a job reads as running outside status 2", "[ElegooCC2Status]")
+{
+    const auto [sub_status, stage] = GENERATE(table<int, int>({
+        {1405, 2},  // Heatbed preheating
+        {1045, 7},  // Heating nozzle
+        {2801, 13}, // Homing toolhead
+        {2901, 1},  // Auto bed leveling
+        {1150, 24}, // Filament loading
+        {1166, 22}, // Filament unloading
+    }));
     CAPTURE(sub_status);
-    ElegooCC2Status printed;
-    printed.apply_full(result_of(PRINT_1002));
-    CHECK_FALSE(printed.start_allowed());
-    printed.apply_delta(1, machine_status(2, sub_status));
-    CHECK(printed.start_allowed());
+
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, job_status(1, sub_status, "job"));
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(status.push_status().at("print").at("stg_cur") == stage);
+}
+
+TEST_CASE("A filament change or resume without a job does not read as running", "[ElegooCC2Status]")
+{
+    const int sub_status = GENERATE(1150, 1166, 2401);
+    CAPTURE(sub_status);
+
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, job_status(1, sub_status, ""));
+    CHECK(status.gcode_state() == GcodeState::Idle);
+}
+
+TEST_CASE("A new job whose uuid comes before its status does not stay finished", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    for (const Frame& frame : END_OF_PRINT)
+        apply_frame(status, frame.text);
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+
+    // The finished print's state "complete" stays in the merged status until the new job reports "printing".
+    status.apply_delta(63175, {{"print_status", {{"uuid", "next-job"}, {"filename", "next.gcode"}}}});
+    CHECK(status.gcode_state() != GcodeState::Finish);
+    status.apply_delta(63176, {{"extruder", {{"temperature", 30}}}});
+    CHECK(status.gcode_state() != GcodeState::Finish);
+
+    status.apply_delta(63177, {{"machine_status", {{"status", 2}, {"sub_status", 1405}}}, {"print_status", {{"state", "printing"}}}});
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(stages(status.push_status().at("print")) == std::vector<int>{2}); // Heatbed preheating
+}
+
+TEST_CASE("A running frame releases a finished print", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2077));
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+
+    status.apply_delta(2, machine_status(2, 2075));
+    CHECK(status.gcode_state() == GcodeState::Running);
+}
+
+TEST_CASE("A delta out of order is not applied", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    REQUIRE(status.apply_delta(100, {{"extruder", {{"temperature", 210}}}}) == Delta::Applied);
+    const json before = status.push_status();
+
+    // A delayed frame from the end of the print.
+    CHECK(status.apply_delta(99, machine_status(2, 2077)) == Delta::Reset);
+    CHECK(status.push_status() == before);
+    CHECK(status.apply_delta(150, {{"extruder", {{"temperature", 99}}}}) == Delta::Gap);
+    CHECK(status.push_status() == before);
+
+    // The full status the caller asks for next shows the print still running.
+    status.apply_full(result_of(PRINT_1002));
+    CHECK(status.gcode_state() == GcodeState::Running);
+}
+
+TEST_CASE("The delta counter wraps without overflow", "[ElegooCC2Status]")
+{
+    const int max = std::numeric_limits<int>::max();
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    CHECK(status.apply_delta(max, {}) == Delta::Applied);
+    CHECK(status.apply_delta(0, {}) == Delta::Reset);
+    CHECK(status.apply_delta(1, {}) == Delta::Applied);
+}
+
+TEST_CASE("A finished print keeps the name and layers it was printed with", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.set_total_layers(PRINT_UUID, 45);
+    status.apply_delta(1, machine_status(2, 2077));
+    status.apply_delta(2, {{"print_status", {{"filename", ""}}}}); // the name goes first, the uuid stays
+    status.set_total_layers("another-job", 7);
+
+    const json print = status.push_status().at("print");
+    REQUIRE(print.at("gcode_state") == "FINISH");
+    CHECK(print.at("subtask_name") == PRINT_FILE);
+    CHECK(print.at("gcode_file") == PRINT_FILE);
+    CHECK(print.at("total_layer_num") == 45);
+}
+
+TEST_CASE("A finished print whose name was never read has no name", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}},
+                       {"print_status", {{"state", "complete"}, {"uuid", ""}, {"filename", ""}}}});
+
+    const json print = status.push_status().at("print");
+    REQUIRE(print.at("gcode_state") == "FINISH");
+    CHECK_FALSE(print.contains("subtask_name"));
+    CHECK_FALSE(print.contains("gcode_file"));
+    CHECK_FALSE(print.contains("total_layer_num"));
+}
+
+TEST_CASE("A layer count of zero is not reported", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.set_total_layers(PRINT_UUID, 0);
+    CHECK_FALSE(status.push_status().at("print").contains("total_layer_num"));
+}
+
+TEST_CASE("Fan speeds are reported once all three fans are known", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full({{"fans", {{"aux_fan", {{"speed", 10}}}, {"controller_fan", {{"speed", 255}}}}}});
+    CHECK_FALSE(status.push_status().at("print").contains("fan_gear"));
+
+    status.apply_delta(1, {{"fans", {{"fan", {{"speed", 255}}}, {"box_fan", {{"speed", 0}}}}}});
+    CHECK(fan_gear(status) == (255u | (10u << 8) | (0u << 16)));
+}
+
+TEST_CASE("A fan speed beyond a byte is clamped and a non-number is not a reading", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+
+    status.apply_delta(1, {{"fans", {{"fan", {{"speed", 1e20}}}, {"aux_fan", {{"speed", -1e20}}}}}});
+    CHECK((fan_gear(status) & 0xFF) == 255);
+    CHECK(((fan_gear(status) >> 8) & 0xFF) == 0);
+
+    const json speed = GENERATE(json(std::numeric_limits<double>::quiet_NaN()), json(std::numeric_limits<double>::infinity()),
+                                json("fast"));
+    CAPTURE(speed.dump());
+    status.apply_delta(2, {{"fans", {{"fan", {{"speed", speed}}}}}});
+    CHECK_FALSE(status.push_status().at("print").contains("fan_gear"));
+}
+
+TEST_CASE("A remaining time is whole minutes rounded up and never negative", "[ElegooCC2Status]")
+{
+    const auto [seconds, minutes] = GENERATE(table<json, json>({
+        {json(61), json(2)},
+        {json(60), json(1)},
+        {json(0), json(0)},
+        {json(std::numeric_limits<int>::max()), json(std::numeric_limits<int>::max() / 60 + 1)},
+        {json(-120), json()},
+        {json(1e12), json()},
+        {json(90.5), json()},
+    }));
+    CAPTURE(seconds.dump());
+
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, {{"print_status", {{"remaining_time_sec", seconds}}}});
+    const json print = status.push_status().at("print");
+    if (minutes.is_null())
+        CHECK_FALSE(print.contains("mc_remaining_time"));
+    else
+        CHECK(print.at("mc_remaining_time") == minutes);
+}
+
+TEST_CASE("A status number beyond the int range is not read as another status", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", std::int64_t{4294967298}}}}}); // 2 in its low 32 bits
+    CHECK(status.raw_status() == -1);
+    CHECK(status.gcode_state() != GcodeState::Running);
+}
+
+TEST_CASE("Mistyped status fields do not throw", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    CHECK_NOTHROW(status.apply_full({{"machine_status", {{"status", "2"}, {"sub_status", json::array({2501})},
+                                                         {"exception_status", {{"code", 1202}}}}},
+                                     {"print_status", {{"uuid", 7}, {"remaining_time_sec", "60"}}},
+                                     {"fans", "on"}}));
+    CHECK_NOTHROW(status.push_status());
+    CHECK(status.raw_status() == -1);
+
+    CHECK_NOTHROW(status.apply_delta(1, {{"machine_status", {{"status", 2}, {"sub_status", 2502}, {"exception_status", "1202"}}}}));
+    json print;
+    CHECK_NOTHROW(print = status.push_status().at("print"));
+    CHECK(print.at("gcode_state") == "PAUSE");
+    CHECK(print.at("stg_cur") == 16); // a mistyped exception_status counts as no reason: paused by the user
 }
 
 TEST_CASE("A pause reason maps to the existing stage", "[ElegooCC2Status]")
