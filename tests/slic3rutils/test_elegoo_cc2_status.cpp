@@ -424,6 +424,86 @@ TEST_CASE("A running frame releases a finished print", "[ElegooCC2Status]")
     CHECK(status.gcode_state() == GcodeState::Running);
 }
 
+TEST_CASE("A preparation phase after a completed print does not allow a start", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, job_status(1, 2077, ""));
+    REQUIRE(status.start_allowed());
+
+    status.apply_delta(2, {{"machine_status", {{"sub_status", 1405}}}});
+    CHECK_FALSE(status.start_allowed());
+}
+
+TEST_CASE("A bare uuid of a new job does not inherit the finished state", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2077));
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+
+    // The 2077 of the job that ended stays in the merged status.
+    status.apply_delta(2, {{"print_status", {{"uuid", "job-b"}}}});
+    CHECK(status.gcode_state() != GcodeState::Finish);
+    status.apply_delta(3, {{"extruder", {{"temperature", 200}}}});
+    CHECK(status.gcode_state() != GcodeState::Finish);
+}
+
+TEST_CASE("A fresh complete for the current job finishes it", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"print_status", {{"state", "complete"}}}});
+    CHECK(status.gcode_state() == GcodeState::Finish);
+
+    status.apply_delta(2, {{"print_status", {{"state", ""}}}});
+    CHECK(status.gcode_state() == GcodeState::Finish);
+}
+
+TEST_CASE("A new job that ends before its name is read has no name", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.set_total_layers(PRINT_UUID, 45);
+    status.apply_delta(1, machine_status(2, 2077));
+
+    // The printer's filename is still the finished job's when the next job's uuid arrives.
+    status.apply_delta(2, {{"print_status", {{"uuid", "job-b"}}}});
+    status.apply_delta(3, {{"machine_status", {{"sub_status", 2077}}}, {"print_status", {{"filename", ""}}}});
+
+    const json print = status.push_status().at("print");
+    REQUIRE(print.at("gcode_state") == "FINISH");
+    CHECK_FALSE(print.contains("subtask_name"));
+    CHECK_FALSE(print.contains("total_layer_num"));
+}
+
+TEST_CASE("A layer count of zero after a print does not erase its layers", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.set_total_layers(PRINT_UUID, 45);
+    status.apply_delta(1, machine_status(2, 2077));
+
+    status.set_total_layers(PRINT_UUID, 0);
+    CHECK(status.push_status().at("print").at("total_layer_num") == 45);
+}
+
+TEST_CASE("A failure after a finished print shows none of its data", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.set_total_layers(PRINT_UUID, 45);
+    for (const Frame& frame : END_OF_PRINT)
+        apply_frame(status, frame.text);
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+
+    status.apply_delta(63175, {{"machine_status", {{"status", 14}}}}); // emergency stop
+    const json print = status.push_status().at("print");
+    REQUIRE(print.at("gcode_state") == "FAILED");
+    CHECK(print.value("subtask_name", std::string()) != PRINT_FILE);
+    CHECK_FALSE(print.contains("total_layer_num"));
+}
+
 TEST_CASE("A delta out of order is not applied", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

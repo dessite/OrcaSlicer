@@ -142,7 +142,7 @@ bool active_phase(int sub_status)
 void ElegooCC2Status::apply_full(const json& result_1002)
 {
     m_status = result_1002.is_object() ? result_1002 : json::object();
-    track_job();
+    track_job(m_status);
 }
 
 ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6000)
@@ -154,36 +154,38 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
     // A delta out of order does not add up to the printer's status; the full status the caller asks for replaces it.
     if (delta != Delta::Applied)
         return delta;
-    if (result_6000.is_object())
-        merge(m_status, result_6000);
-    track_job();
+    if (!result_6000.is_object())
+        return delta;
+    merge(m_status, result_6000);
+    track_job(result_6000);
     return delta;
 }
 
-void ElegooCC2Status::track_job()
+void ElegooCC2Status::track_job(const json& frame)
 {
-    const std::string uuid       = job_uuid();
-    const int         status     = raw_status();
-    const int         sub_status = sub_status_of(m_status);
-    const bool        new_job    = !uuid.empty() && uuid != m_job_uuid;
-    if (new_job) {
-        m_job_uuid = uuid;
-        m_job_filename.clear();
+    // A new job: the frame names a uuid other than the current one.
+    if (const std::string frame_uuid = string_at(frame, {"print_status", "uuid"});
+        !frame_uuid.empty() && frame_uuid != m_job_uuid) {
+        m_job_uuid = frame_uuid;
+        m_job_name.clear();
         m_job_layers = 0;
-        m_finished   = false;
+        m_finished_job.reset();
         m_running_stage.reset();
     }
-    if (!uuid.empty() && !job_filename().empty())
-        m_job_filename = job_filename();
+    // A name belongs to the current job only when a frame carries it while that job is current, never
+    // because the previous job's name is still in the merged status.
+    const std::string uuid = job_uuid();
+    if (const std::string name = string_at(frame, {"print_status", "filename"}); !name.empty() && !uuid.empty())
+        m_job_name = name;
 
-    // The latch holds FINISH through the end sequence (2077, the job cleared, Idle, "complete") and only
-    // for the job that ended: a new uuid or a running frame releases it, and the finished print's
-    // "complete", left in the merged status, never latches a job that has a uuid.
-    if (status == 2 && sub_status != 2077)
-        m_finished = false;
-    if ((sub_status == 2077 && !new_job) ||
-        (uuid.empty() && status == 1 && string_at(m_status, {"print_status", "state"}) == "complete"))
-        m_finished = true;
+    // The latch holds FINISH through the end sequence (2077, the job cleared, Idle, "complete"), which the
+    // printer spreads over separate frames: set by a frame carrying 2077 or "complete", released by a
+    // running frame or a new job.
+    const int sub_status = sub_status_of(m_status);
+    if (int_at(frame, {"machine_status", "status"}) == 2 && sub_status != 2077)
+        m_finished_job.reset();
+    if (int_at(frame, {"machine_status", "sub_status"}) == 2077 || string_at(frame, {"print_status", "state"}) == "complete")
+        m_finished_job = m_job_uuid; // the current job, or the last one once the printer has cleared it
 
     if (gcode_state() == GcodeState::Running)
         if (const std::optional<int> stage = running_stage(sub_status))
@@ -192,7 +194,7 @@ void ElegooCC2Status::track_job()
 
 void ElegooCC2Status::set_total_layers(const std::string& uuid, int layers)
 {
-    if (!uuid.empty() && uuid == m_job_uuid)
+    if (layers > 0 && !uuid.empty() && uuid == m_job_uuid)
         m_job_layers = layers;
 }
 
@@ -214,8 +216,7 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
         return GcodeState::Failed;
     if (status == 15 || sub_status == 2501 || sub_status == 2502 || sub_status == 2505)
         return GcodeState::Pause;
-    if (sub_status == 2077 || m_finished ||
-        (uuid.empty() && status == 1 && string_at(m_status, {"print_status", "state"}) == "complete"))
+    if (m_finished_job && (uuid.empty() || uuid == *m_finished_job))
         return GcodeState::Finish;
     if (status == 2 || (!uuid.empty() && active_phase(sub_status)))
         return GcodeState::Running;
@@ -228,6 +229,8 @@ bool ElegooCC2Status::start_allowed() const
     if (raw_status() != 1)
         return false;
     const int sub_status = sub_status_of(m_status);
+    if (active_phase(sub_status) || sub_status == 2501 || sub_status == 2502 || sub_status == 2503 || sub_status == 2505)
+        return false;
     switch (gcode_state()) {
     case GcodeState::Idle: return job_uuid().empty() && !active_phase(sub_status);
     case GcodeState::Finish: return true;
@@ -262,21 +265,23 @@ json ElegooCC2Status::push_status() const
     if (const std::optional<int> layer = int_at(m_status, {"print_status", "current_layer"}))
         p["layer_num"] = *layer;
 
-    // The printer clears the job right after the end of a print; FINISH shows the job that ended.
+    // A job shows the name and layers read for it; FINISH shows the job that ended, which the printer clears
+    // right after the end of a print. Idle without a job shows the printer's file name, "" included.
     const std::string uuid = job_uuid();
-    if (m_finished) {
-        if (!m_job_filename.empty()) {
-            p["subtask_name"] = m_job_filename;
-            p["gcode_file"]   = m_job_filename;
+    if (state == GcodeState::Finish || !uuid.empty()) {
+        if (!m_job_name.empty()) {
+            p["subtask_name"] = m_job_name;
+            p["gcode_file"]   = m_job_name;
         }
-    } else if (const json* name = find(m_status, {"print_status", "filename"}); name && name->is_string()) {
+        if (m_job_layers > 0)
+            p["total_layer_num"] = m_job_layers;
+    } else if (const json* name = find(m_status, {"print_status", "filename"});
+               state == GcodeState::Idle && name && name->is_string()) {
         p["subtask_name"] = *name;
         p["gcode_file"]   = *name;
     }
     if (!uuid.empty())
         p["job_id"] = uuid;
-    if ((m_finished || !uuid.empty()) && m_job_layers > 0)
-        p["total_layer_num"] = m_job_layers;
 
     std::optional<int> stage;
     if (state == GcodeState::Running) {

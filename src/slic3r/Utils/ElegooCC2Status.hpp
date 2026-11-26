@@ -23,7 +23,8 @@ public:
     void apply_full(const nlohmann::json& result_1002);
     // Merges a delta: objects recursively, arrays (exception_status among them) replaced whole.
     Delta apply_delta(int id, const nlohmann::json& result_6000);
-    // The layer count from the file details (1046) of the job with this uuid; ignored for any other job.
+    // The layer count from the file details (1046) of the job with this uuid; ignored for any other job and
+    // for a count that is not positive.
     void set_total_layers(const std::string& uuid, int layers);
     // The internal storage's capacity from 1048; nullopt when the printer did not answer it. It is kept for the
     // free-space check before an upload and does not change push_status: the storage is built in, always present.
@@ -49,18 +50,21 @@ public:
     static nlohmann::json version_info(const std::string& ota_version, const std::string& machine_model);
 
 private:
-    // Follows the job the printer reports, latches and releases FINISH and keeps the running stage.
-    void track_job();
+    // Follows the job, latches and releases FINISH and keeps the running stage, from the fields the incoming
+    // frame (a delta or a full status) carries: values only inherited in the merged status may be stale.
+    void track_job(const nlohmann::json& frame);
 
     nlohmann::json m_status = nlohmann::json::object(); // the merged 1002 and 6000 results
     std::optional<int> m_last_delta_id;
-    // The latest job the printer reported, with the last name and layer count read for it. The printer
-    // clears the job about 70 ms after the end of a print, so FINISH shows the job from here.
+    // The latest job the printer reported, with the name and layer count read for it. The printer clears
+    // the job about 70 ms after the end of a print, so FINISH shows the job from here.
     std::string m_job_uuid;
-    std::string m_job_filename;
+    std::string m_job_name;
     int m_job_layers = 0;
-    bool m_finished = false;                // FINISH latch for m_job_uuid: from the end of a print until the next job
-    std::optional<int> m_running_stage;     // of m_job_uuid
+    // FINISH latch: the uuid of the job that ended ("" when none was known), from the end of a print until
+    // the next job.
+    std::optional<std::string> m_finished_job;
+    std::optional<int> m_running_stage; // of m_job_uuid
     std::optional<std::int64_t> m_storage_total;
     std::optional<std::int64_t> m_storage_used;
     std::optional<int> m_tray_now;
