@@ -225,6 +225,60 @@ Cloud URL and signaling requests are routed through `NetworkAgent` to the cloud 
 the device. Local URL requests are routed to the active printer agent. The distinction keeps cloud
 account services device-scoped while preserving the current one-LAN-agent/one-printer model.
 
+## Elegoo Centauri Carbon 2 agent
+
+The `elegoo_cc2` agent talks to the printer over its LAN API: `GET /system/info` for identity, MQTT over
+WebSocket on port 9001 for status and commands, and `PUT /upload` for files. The access code comes only
+from the printer preset; an empty one is sent as the printer's default.
+
+**Flag off.** With `use_printer_agents` off the agent keeps no connection. `fetch_filament_info()` opens a
+short MQTT session that reads the CANVAS slots and closes again within the GUI thread's three-second
+budget; Print and Send go through ElegooLink, and the agent's print entry points return
+`ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
+
+**Flag on: one persistent session.** `connect_printer()` starts `ElegooCC2Session`, one connection per
+printer under one client id for the agent's lifetime: the printer drops a client whose id connects
+again, so the CANVAS read for the print dialog goes through this session instead of a short one. A
+connection is announced only after the full status (1002), the CANVAS (2005) and the storage (1048)
+reads settle. Each connection has a generation; queued GUI callbacks and guarded commands check it when
+they run, so work from an earlier connection or a different printer at the same address is dropped. MQTT
+keepalive pings and an application `PING` every ten seconds keep the registration alive; no `PONG` for
+65 s reconnects. The flag is read only on the GUI thread, and a ten-second check closes the session once it is
+off. An idle CC2 sends no status deltas while `MachineObject::is_connected()` expires after 30 s, so the
+session repeats the last status every ten seconds while it is alive.
+
+**Status.** `ElegooCC2Status` merges the full status and the 6000 deltas (objects recursively, arrays
+replaced whole; a gap in the delta ids requests a new full status) and renders the Bambu-shaped
+`push_status` that `MachineObject` parses. The printer clears the job about 70 ms after a print ends,
+so FINISH is latched from the end-of-print frames until the next job, with the finished job's name.
+`start_allowed()` is a whitelist: Idle without a job, Finish, or a stopped print; every other state,
+the printer still filing an upload (status 11) included, refuses a start.
+
+**Print and Send.** The job holds the session and the agent's shared state itself, so releasing the agent
+ends the job with an error instead of freeing what it uses. One job runs per printer serial number. Before
+the first byte it reads the status (a Print needs `start_allowed()`, and neither operation overwrites the
+file being printed) and the free storage (1048). The PUT goes to the preset's address over a connection
+of its own, so right before the first 1 MiB chunk `GET /system/info` must report the same model and
+serial number as the session; the local checks are repeated after that request. Chunks are not retried.
+A Print then waits for status 11 to clear and, before every start (1020), reads the status and the CANVAS
+again and compares the mapped trays with the colours the print dialog mapped from. Where the session
+queues 1020, its guard requires the generation, the job (an idle printer's empty job included) and
+`start_allowed()` under the state mutex. A start that never reached the connection is a refusal. A start
+that did, without an answer, is never written again: the job polls the status for a new job of its file
+and otherwise reports that the start is unconfirmed. Error 1026 (no bed mesh) allows exactly one more
+start with forced leveling.
+
+`GET /system/info` takes the access code in the query and `PUT /upload` in the `X-Token` header: the
+firmware accepts each the way Elegoo's own clients send it.
+
+**Shared opt-ins.** Two GUI behaviours change only for an agent that asks for them. The Device tab shows
+the chamber temperature when the status carries `orca_chamber_temp_display: true`; the key is Orca's own
+because Bambu firmware may send `support_chamber_temp_display`, whose meaning must stay unchanged for
+Bambu printers. The device information panel shows `IPrinterAgent::display_serial()` instead of the
+device ID, which for LAN printers is the host address; the agent returns the serial number of its live
+session, and the serial number never travels in a status message because `MachineObject::parse_json`
+logs message payloads.
+
 ## Compatibility constraints
 
 The printer-agent boundary intentionally preserves several existing application contracts:
@@ -255,3 +309,10 @@ inside the Bambu agent and the Orca agent's v1 sink adapter can be removed as a 
 - [`PrinterAgentPluginCapability`](../../src/slic3r/plugin/pluginTypes/printerAgent/PrinterAgentPluginCapability.cpp)
   — Python bindings
 - [`MediaPlayCtrl`](../../src/slic3r/GUI/MediaPlayCtrl.cpp) — camera backend selection and playback lifecycle
+- [`ElegooCC2PrinterAgent`](../../src/slic3r/Utils/ElegooCC2PrinterAgent.cpp) — Elegoo CC2 agent: CANVAS reads,
+  commands, and the Print and Send jobs
+- [`ElegooCC2Session`](../../src/slic3r/Utils/ElegooCC2Session.hpp) — persistent CC2 connection, generation and
+  write-time guards
+- [`ElegooCC2Status`](../../src/slic3r/Utils/ElegooCC2Status.hpp) — CC2 status model rendered as `push_status`
+- [`ElegooCC2Start`](../../src/slic3r/Utils/ElegooCC2Start.hpp) and [`ElegooCC2Upload`](../../src/slic3r/Utils/ElegooCC2Upload.hpp)
+  — start parameters and slot checks, chunked upload
