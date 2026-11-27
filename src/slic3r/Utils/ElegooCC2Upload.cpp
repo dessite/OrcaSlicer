@@ -18,6 +18,7 @@
 #include <ios>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,17 +27,18 @@ namespace Slic3r::ElegooCC2Upload {
 
 namespace {
 
-constexpr std::uint64_t chunk_bytes      = 1048576ULL;
-constexpr std::size_t md5_buffer_bytes   = 64 * 1024;
-constexpr std::size_t max_response_bytes = 64 * 1024;
-constexpr long connect_timeout_seconds   = 30;
-constexpr long request_timeout_seconds   = 180;
+constexpr std::uint64_t chunk_bytes    = 1048576ULL;
+constexpr std::size_t md5_buffer_bytes = 64 * 1024;
+constexpr long connect_timeout_seconds = 30;
+constexpr long request_timeout_seconds = 180;
 
-// RFC 3986 section 2.3 unreserved characters; kept verbatim in X-File-Name.
-bool is_unreserved(unsigned char c)
+struct ChunkOutcome
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
-}
+    Result result        = Result::NetworkError;
+    unsigned http_status = 0;
+    std::optional<std::int64_t> error_code;
+    std::string curl_error;
+};
 
 const char* result_name(Result result)
 {
@@ -51,26 +53,20 @@ const char* result_name(Result result)
     return "Unknown";
 }
 
-bool has_zero_error_code(const std::string& body)
+std::optional<std::int64_t> parse_error_code(const std::string& body)
 {
     const nlohmann::json doc = nlohmann::json::parse(body, nullptr, false);
     if (doc.is_discarded() || !doc.is_object())
-        return false;
+        return std::nullopt;
     const auto it = doc.find("error_code");
     if (it == doc.end() || !it->is_number_integer())
-        return false;
-    return it->is_number_unsigned() ? it->get<std::uint64_t>() == 0 : it->get<std::int64_t>() == 0;
+        return std::nullopt;
+    return it->get<std::int64_t>();
 }
 
 bool read_chunk(const boost::filesystem::path& file, const Chunk& chunk, std::string& out)
 {
-    if (chunk.end < chunk.start)
-        return false;
-    const std::uint64_t length_u64 = chunk.end - chunk.start + 1;
-    if (length_u64 > chunk_bytes)
-        return false;
-
-    const auto length = static_cast<std::size_t>(length_u64);
+    const auto length = static_cast<std::size_t>(chunk.end - chunk.start + 1);
     boost::filesystem::ifstream stream(file, std::ios::binary);
     if (!stream.is_open())
         return false;
@@ -83,24 +79,24 @@ bool read_chunk(const boost::filesystem::path& file, const Chunk& chunk, std::st
     return !stream.bad() && static_cast<std::size_t>(stream.gcount()) == length;
 }
 
-Result upload_chunk(const std::string& url,
-                    const std::string& token,
-                    const std::string& encoded_name,
-                    const std::string& md5,
-                    const Chunk& chunk,
-                    std::uint64_t total,
-                    const std::string& payload)
+ChunkOutcome upload_chunk(const std::string& url,
+                          const std::string& token,
+                          const std::string& encoded_name,
+                          const std::string& md5,
+                          const Chunk& chunk,
+                          std::uint64_t total,
+                          const std::string& payload)
 {
     bool completed       = false;
     bool error_called    = false;
     bool headers_seen    = false;
     unsigned http_status = 0;
     std::string response_body;
+    std::string curl_error;
 
     Http::put2(url)
         .timeout_connect(connect_timeout_seconds)
         .timeout_max(request_timeout_seconds)
-        .size_limit(max_response_bytes)
         .header("Accept", "application/json")
         .header("Content-Type", "application/octet-stream")
         .header("Content-Range", content_range(chunk, total))
@@ -114,22 +110,56 @@ Result upload_chunk(const std::string& url,
             http_status   = status;
             response_body = std::move(body);
         })
-        .on_error([&](std::string body, std::string, unsigned status) {
+        .on_error([&](std::string body, std::string error, unsigned status) {
             error_called  = true;
             http_status   = status;
             response_body = std::move(body);
+            curl_error    = std::move(error);
         })
         .perform_sync();
 
-    if (error_called && http_status == 0)
-        return Result::NetworkError;
-    if (http_status == 401)
-        return Result::Unauthorized;
-    if (completed && http_status == 200 && has_zero_error_code(response_body))
-        return Result::Ok;
-    if (completed || error_called || headers_seen)
-        return Result::Rejected;
-    return Result::NetworkError;
+    ChunkOutcome outcome;
+    outcome.http_status = http_status;
+    outcome.curl_error  = std::move(curl_error);
+    if (error_called && http_status == 0) {
+        outcome.result = Result::NetworkError;
+        return outcome;
+    }
+    outcome.error_code = parse_error_code(response_body);
+    if (http_status == 401) {
+        outcome.result = Result::Unauthorized;
+        return outcome;
+    }
+    if (completed && http_status == 200 && outcome.error_code && *outcome.error_code == 0) {
+        outcome.result = Result::Ok;
+        return outcome;
+    }
+    outcome.result = (completed || error_called || headers_seen) ? Result::Rejected : Result::NetworkError;
+    return outcome;
+}
+
+Result log_outcome(const std::string& authority, std::size_t chunk_index, std::size_t chunk_count, const ChunkOutcome& outcome)
+{
+    std::ostringstream line;
+    line << "ElegooCC2Upload: upload to " << authority << " chunk " << chunk_index << "/" << chunk_count
+         << " finished: " << result_name(outcome.result);
+    if (outcome.result != Result::Ok && outcome.result != Result::Cancelled) {
+        if (outcome.http_status != 0)
+            line << " http=" << outcome.http_status;
+        if (outcome.error_code)
+            line << " error_code=" << *outcome.error_code;
+        if (!outcome.curl_error.empty()) {
+            std::string flat = outcome.curl_error;
+            for (char& ch : flat)
+                if (ch == '\r' || ch == '\n')
+                    ch = ' ';
+            line << " curl=\"" << flat << '"';
+        }
+        BOOST_LOG_TRIVIAL(warning) << line.str();
+    } else {
+        BOOST_LOG_TRIVIAL(info) << line.str();
+    }
+    return outcome.result;
 }
 
 } // namespace
@@ -150,23 +180,7 @@ std::string content_range(const Chunk& c, std::uint64_t total)
     return "bytes " + std::to_string(c.start) + "-" + std::to_string(c.end) + "/" + std::to_string(total);
 }
 
-std::string file_name_header(const std::string& name_utf8)
-{
-    constexpr char hex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(name_utf8.size());
-    for (const char ch : name_utf8) {
-        const auto byte = static_cast<unsigned char>(ch);
-        if (is_unreserved(byte)) {
-            out.push_back(ch);
-        } else {
-            out.push_back('%');
-            out.push_back(hex[(byte >> 4) & 0x0FU]);
-            out.push_back(hex[byte & 0x0FU]);
-        }
-    }
-    return out;
-}
+std::string file_name_header(const std::string& name_utf8) { return Http::url_encode(name_utf8); }
 
 std::optional<std::string> md5_lower(const boost::filesystem::path& file)
 {
@@ -216,52 +230,38 @@ Result upload(const std::string& authority,
               const std::function<void(int percent)>& progress,
               const std::function<bool()>& cancelled)
 {
-    auto finish = [&](Result result) {
-        if (result == Result::Ok || result == Result::Cancelled)
-            BOOST_LOG_TRIVIAL(info) << "ElegooCC2Upload: upload to " << authority << " (" << name_utf8
-                                    << ") finished: " << result_name(result);
-        else
-            BOOST_LOG_TRIVIAL(warning) << "ElegooCC2Upload: upload to " << authority << " (" << name_utf8
-                                       << ") failed: " << result_name(result);
-        return result;
-    };
-
     boost::system::error_code ec;
-    if (!boost::filesystem::is_regular_file(file, ec) || ec)
-        return finish(Result::ReadError);
     const std::uint64_t total = boost::filesystem::file_size(file, ec);
     if (ec || total == 0)
-        return finish(Result::ReadError);
+        return log_outcome(authority, 0, 0, {Result::ReadError, 0, std::nullopt, {}});
 
     const auto md5 = md5_lower(file);
     if (!md5)
-        return finish(Result::ReadError);
+        return log_outcome(authority, 0, 0, {Result::ReadError, 0, std::nullopt, {}});
 
-    const auto plan = chunks(total);
-    if (plan.empty())
-        return finish(Result::ReadError);
-
+    const auto plan                = chunks(total);
     const std::string url          = "http://" + authority + "/upload";
     const std::string encoded_name = file_name_header(name_utf8);
     std::string payload;
 
-    for (const Chunk& chunk : plan) {
+    for (std::size_t i = 0; i < plan.size(); ++i) {
+        const std::size_t chunk_no = i + 1;
         if (cancelled && cancelled())
-            return finish(Result::Cancelled);
-        if (!read_chunk(file, chunk, payload))
-            return finish(Result::ReadError);
+            return log_outcome(authority, chunk_no, plan.size(), {Result::Cancelled, 0, std::nullopt, {}});
+        if (!read_chunk(file, plan[i], payload))
+            return log_outcome(authority, chunk_no, plan.size(), {Result::ReadError, 0, std::nullopt, {}});
 
-        const Result chunk_result = upload_chunk(url, token, encoded_name, *md5, chunk, total, payload);
-        if (chunk_result != Result::Ok)
-            return finish(chunk_result);
+        const ChunkOutcome outcome = upload_chunk(url, token, encoded_name, *md5, plan[i], total, payload);
+        if (outcome.result != Result::Ok)
+            return log_outcome(authority, chunk_no, plan.size(), outcome);
 
         if (progress) {
-            const std::uint64_t acknowledged = chunk.end + 1;
+            const std::uint64_t acknowledged = plan[i].end + 1;
             progress(static_cast<int>((acknowledged * 100ULL) / total));
         }
     }
 
-    return finish(Result::Ok);
+    return log_outcome(authority, plan.size(), plan.size(), {Result::Ok, 200, 0, {}});
 }
 
 } // namespace Slic3r::ElegooCC2Upload
