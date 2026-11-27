@@ -200,6 +200,8 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::parse_system_info(unsigned h
 
     out.sn            = *sn;
     out.machine_model = *model;
+    if (const auto software = info->find("software_version"); software != info->end())
+        out.ota_version = read_string(*software, "ota_version").value_or("");
     return Error::None;
 }
 

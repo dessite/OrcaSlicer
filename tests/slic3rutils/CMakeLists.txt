@@ -12,6 +12,7 @@ add_executable(${_TEST_NAME}_tests
     test_dev_mapping.cpp
     test_device_access.cpp
     test_elegoo_cc2_printer_agent.cpp
+    test_elegoo_cc2_session.cpp
     test_elegoo_cc2_status.cpp
     test_moonraker_printer_agent.cpp
     test_mqtt_websocket_client.cpp

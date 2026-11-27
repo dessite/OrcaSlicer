@@ -92,23 +92,26 @@ public:
 
     enum class Handshake { Accept, Stall };
 
-    explicit FakeMqttBroker(std::function<void(Session&)> script, Handshake handshake = Handshake::Accept)
-        : m_thread([this, script = std::move(script), handshake] {
+    explicit FakeMqttBroker(std::function<void(Session&)> script, Handshake handshake = Handshake::Accept, unsigned connections = 1)
+        : m_thread([this, script = std::move(script), handshake, connections] {
             try {
-                // Accepted on the broker's own context, so join() and the destructor can cancel it when no client comes.
-                tcp::socket socket{m_ioc};
-                beast::error_code accepted;
-                m_acceptor.async_accept(socket, [&](beast::error_code ec) { accepted = ec; });
-                m_ioc.run();
-                if (accepted || m_stopping)
-                    return;
-                Session session{*this, std::move(socket)};
-                if (handshake == Handshake::Stall) {
-                    stall();
-                    return;
+                for (unsigned i = 0; i < connections && !m_stopping; ++i) {
+                    // Accepted on the broker's own context, so join() and the destructor can cancel it when no client comes.
+                    tcp::socket socket{m_ioc};
+                    beast::error_code accepted;
+                    m_ioc.restart();
+                    m_acceptor.async_accept(socket, [&](beast::error_code ec) { accepted = ec; });
+                    m_ioc.run();
+                    if (accepted || m_stopping)
+                        return;
+                    Session session{*this, std::move(socket)};
+                    if (handshake == Handshake::Stall) {
+                        stall();
+                        return;
+                    }
+                    session.handshake();
+                    script(session);
                 }
-                session.handshake();
-                script(session);
             } catch (...) {
                 m_error = std::current_exception();
             }

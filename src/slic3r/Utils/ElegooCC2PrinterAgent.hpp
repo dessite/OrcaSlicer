@@ -49,6 +49,7 @@ public:
     {
         std::string sn;
         std::string machine_model;
+        std::string ota_version;
     };
 
     struct CanvasTray

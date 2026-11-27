@@ -173,6 +173,17 @@ TEST_CASE("A 401 HTML answer is reported as unauthorized", "[ElegooCC2PrinterAge
     CHECK(ElegooCC2PrinterAgent::parse_system_info(401, html, info) == Error::Unauthorized);
 }
 
+TEST_CASE("System info exposes the reported firmware and accepts a missing version", "[ElegooCC2PrinterAgent]")
+{
+    SystemInfo info;
+    auto doc = nlohmann::json::parse(cc2_system_info_body);
+    REQUIRE(ElegooCC2PrinterAgent::parse_system_info(200, doc.dump(), info) == Error::None);
+    CHECK(info.ota_version == "02.01.01.13");
+    doc["system_info"]["software_version"].erase("ota_version");
+    REQUIRE(ElegooCC2PrinterAgent::parse_system_info(200, doc.dump(), info) == Error::None);
+    CHECK(info.ota_version.empty());
+}
+
 TEST_CASE("A system info request that got no HTTP status is reported as a failed connection", "[ElegooCC2PrinterAgent]")
 {
     SystemInfo info;

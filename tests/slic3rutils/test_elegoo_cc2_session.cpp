@@ -1,0 +1,532 @@
+#include "fake_http_server.hpp"
+#include "fake_mqtt_broker.hpp"
+#include "slic3r/Utils/ElegooCC2PrinterAgent.hpp"
+#include "slic3r/Utils/ElegooCC2Session.hpp"
+#include "slic3r/Utils/ElegooCC2Status.hpp"
+#include "slic3r/Utils/MqttWebSocketClient.hpp"
+
+#include <boost/beast/http/status.hpp>
+#include <boost/beast/http/verb.hpp>
+#include <boost/log/core.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
+#include <boost/shared_ptr.hpp>
+#include <boost/system/system_error.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using nlohmann::json;
+using Session               = Slic3r::ElegooCC2Session;
+using Broker                = mqtt_test::FakeMqttBroker;
+using HttpServer            = http_test::FakeHttpServer;
+constexpr char token[]      = "SecretX0098";
+constexpr char serial[]     = "PrinterSN09";
+constexpr char new_serial[] = "PrinterSN15";
+constexpr char client_id[]  = "orca10abcd";
+
+template<class Predicate> bool until(Predicate condition, std::chrono::milliseconds timeout = 1500ms)
+{
+    const auto end = Clock::now() + timeout;
+    while (!condition() && Clock::now() < end)
+        std::this_thread::sleep_for(2ms);
+    return condition();
+}
+
+struct Options
+{
+    std::string registration = "ok";
+    unsigned http_status     = 200;
+    std::string model        = "Centauri Carbon 2";
+    std::string version      = "02.01.01.13";
+    bool replace_serial      = false;
+    bool pong                = true;
+    bool answer_full         = true;
+    bool answer_optional     = true;
+    bool hold_resync         = false;
+};
+
+struct Observations
+{
+    std::atomic<unsigned> registrations{0}, connects{0}, pings{0}, full_reads{0}, canvas_reads{0}, layer_reads{0}, unanswered{0};
+    std::mutex mutex;
+    std::vector<json> statuses;
+    std::vector<std::string> failures;
+    std::vector<std::string> mqtt_clients;
+    std::vector<std::string> passwords;
+    std::vector<std::string> filters;
+    std::vector<json> layer_params;
+    std::atomic<unsigned> canvases{0};
+
+    std::string failure()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return failures.empty() ? "" : failures.back();
+    }
+
+    std::vector<json> pushes()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return statuses;
+    }
+};
+
+std::string mqtt_string(const std::vector<std::uint8_t>& data, std::size_t& pos)
+{
+    const auto size = (data.at(pos) << 8) + data.at(pos + 1);
+    pos += 2;
+    if (size > data.size() - pos)
+        throw std::runtime_error("Invalid MQTT string length");
+    std::string value(data.begin() + pos, data.begin() + pos + size);
+    pos += size;
+    return value;
+}
+
+void publish(Broker::Session& peer, const std::string& topic, const json& value)
+{ peer.send(Slic3r::Mqtt::encode_publish(topic, value.dump())); }
+
+auto broker_script(Options options, std::shared_ptr<Observations> seen)
+{
+    return [options, seen](Broker::Session& peer) {
+        const auto connect  = peer.read_packet();
+        std::size_t pos     = 10;
+        const auto id       = mqtt_string(connect.body, pos);
+        const auto user     = mqtt_string(connect.body, pos);
+        const auto password = mqtt_string(connect.body, pos);
+        if (user != "elegoo")
+            throw std::runtime_error("Wrong MQTT user");
+        {
+            std::lock_guard<std::mutex> lock(seen->mutex);
+            seen->mqtt_clients.push_back(id);
+            seen->passwords.push_back(password);
+        }
+        peer.send({0x20, 2, 0, 0});
+        const auto sub = peer.read_packet();
+        std::vector<std::uint8_t> ack{0x90, 2, sub.body.at(0), sub.body.at(1)};
+        for (pos = 2; pos < sub.body.size(); ++pos) {
+            std::lock_guard<std::mutex> lock(seen->mutex);
+            seen->filters.push_back(mqtt_string(sub.body, pos));
+            ack.push_back(1);
+            ++ack[1];
+        }
+        peer.send(ack);
+        const std::string sn     = seen->registrations && options.replace_serial ? new_serial : serial;
+        const std::string root   = "elegoo/" + sn + "/";
+        const std::string client = root + client_id + "/";
+        const auto reg           = Slic3r::Mqtt::parse_publish(peer.read_packet());
+        if (!reg || reg->topic != root + "api_register" || json::parse(reg->payload) != json{{"request_id", id}, {"client_id", id}})
+            throw std::runtime_error("Wrong registration");
+        ++seen->registrations;
+        publish(peer, client + "register_response", {{"error", options.registration}});
+        int delta_id = 100;
+        try {
+            for (;;) {
+                const auto packet = peer.read_packet();
+                if (packet.type == 14)
+                    return;
+                if (packet.type == 12) {
+                    peer.send({0xd0, 0});
+                    continue;
+                }
+                auto message = Slic3r::Mqtt::parse_publish(packet);
+                if (!message || message->topic != client + "api_request")
+                    throw std::runtime_error("Wrong request topic");
+                const auto req = json::parse(message->payload);
+                if (req == json{{"type", "PING"}}) {
+                    ++seen->pings;
+                    if (options.pong)
+                        publish(peer, client + "api_response", {{"type", "PONG"}});
+                    continue;
+                }
+                const int method = req.at("method");
+                json result      = {{"error_code", 0}};
+                switch (method) {
+                case 1002:
+                    ++seen->full_reads;
+                    if (!options.answer_full || (options.hold_resync && seen->full_reads > 1))
+                        continue;
+                    result["machine_status"] = {{"status", 1}, {"sub_status", 0}};
+                    result["heater_bed"]     = {{"temperature", 34}};
+                    break;
+                case 1048:
+                    if (!options.answer_optional)
+                        continue;
+                    result["internal"] = {{"total_bytes", 1024000}, {"used_bytes", 1024}};
+                    break;
+                case 2005:
+                    ++seen->canvas_reads;
+                    if (!options.answer_optional)
+                        continue;
+                    result["canvas_info"] = {{"active_tray_id", -1}, {"canvas_list", json::array({{{"connected", 0}}})}};
+                    break;
+                case 1046: {
+                    std::lock_guard<std::mutex> lock(seen->mutex);
+                    seen->layer_params.push_back(req.at("params"));
+                    ++seen->layer_reads;
+                    result["layer"] = 37;
+                    break;
+                }
+                case 9000: ++seen->unanswered; continue;
+                case 9001: result.erase("error_code"); break;
+                case 9002: result["error_code"] = 1026; break;
+                case 9003: return; // Drop the connection without an answer.
+                case 9004:         // A delta followed by a gap. An attribute change has its own sequence.
+                    publish(peer, root + "api_status",
+                            {{"method", 6000}, {"id", ++delta_id}, {"result", {{"heater_bed", {{"temperature", 35}}}}}});
+                    publish(peer, root + "api_status", {{"method", 6008}, {"id", 1}, {"result", json::object()}});
+                    delta_id += 2;
+                    publish(peer, root + "api_status",
+                            {{"method", 6000}, {"id", delta_id}, {"result", {{"heater_bed", {{"temperature", 36}}}}}});
+                    publish(peer, root + "api_status",
+                            {{"method", 6000}, {"id", ++delta_id}, {"result", {{"heater_bed", {{"temperature", 37}}}}}});
+                    break;
+                case 9005:
+                    for (const int sub_status : {1150, 1166, 2075}) {
+                        json frame = {{"machine_status", {{"status", 2}, {"sub_status", sub_status}}},
+                                      {"print_status", {{"uuid", "job1"}, {"filename", "sample.gcode"}}}};
+                        publish(peer, root + "api_status", {{"method", 6000}, {"id", ++delta_id}, {"result", frame}});
+                    }
+                    break;
+                case 9006: result["error_code"] = 0.0; break;
+                }
+                publish(peer, client + "api_response",
+                        {{"id", req.at("id")}, {"method", method == 9007 ? 9999 : method}, {"result", result}});
+            }
+        } catch (const boost::system::system_error&) {
+            // shutdown() ends the WebSocket without waiting for the fake printer.
+        }
+    };
+}
+
+Slic3r::ElegooCC2Timings timings()
+{
+    Slic3r::ElegooCC2Timings t;
+    t.tick          = 5ms;
+    t.app_ping      = 25ms;
+    t.pong_timeout  = 320ms;
+    t.heartbeat     = 40ms;
+    t.rpc_default   = 250ms;
+    t.reconnect_min = 25ms;
+    t.reconnect_max = 50ms;
+    return t;
+}
+
+struct Printer
+{
+    std::shared_ptr<Observations> seen = std::make_shared<Observations>();
+    HttpServer http;
+    Broker broker;
+    std::shared_ptr<Session> session;
+
+    explicit Printer(Options o = {}, unsigned connections = 1)
+        : http([o](const auto&, std::size_t n) {
+            json info = {{"sn", n && o.replace_serial ? new_serial : serial}, {"machine_model", o.model}};
+            if (o.version != "omit")
+                info["software_version"]["ota_version"] = o.version;
+            HttpServer::Response response{static_cast<boost::beast::http::status>(o.http_status), 11};
+            response.body() = json{{"error_code", 0}, {"system_info", info}}.dump();
+            return response;
+        })
+        , broker(broker_script(o, seen), Broker::Handshake::Accept, connections)
+    {
+        Session::Callbacks cb;
+        cb.on_status = [s = seen](std::uint64_t, json status) {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->statuses.push_back(std::move(status));
+        };
+        cb.on_connect = [s = seen](std::uint64_t, bool ok, std::string reason) {
+            if (ok) {
+                ++s->connects;
+            } else {
+                std::lock_guard<std::mutex> lock(s->mutex);
+                s->failures.push_back(std::move(reason));
+            }
+        };
+        cb.on_canvas = [s = seen](std::uint64_t, json) { ++s->canvases; };
+        session      = Session::start({"device", "127.0.0.1", http.port(), token}, broker.port(), client_id, std::move(cb), timings());
+    }
+
+    ~Printer() { session->shutdown(); }
+    bool connected() const
+    {
+        return until([&] { return seen->connects > 0 && session->ready(); });
+    }
+    std::future<json> call(int method, std::chrono::milliseconds timeout = 1s) { return session->rpc(method, json::object(), timeout); }
+};
+} // namespace
+
+TEST_CASE("A session connects, registers and reports ready after the first full status", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    REQUIRE(p.session->system_info());
+    CHECK(p.session->system_info()->sn == serial);
+    CHECK(p.session->system_info()->machine_model == "Centauri Carbon 2");
+    CHECK(p.session->system_info()->ota_version == "02.01.01.13");
+    CHECK(p.session->generation() != 0);
+    CHECK(p.session->sn() == serial);
+    CHECK(p.session->status_snapshot().raw_status() == 1);
+    auto requests = p.http.requests();
+    REQUIRE(requests.size() == 1);
+    CHECK(requests.front().method() == boost::beast::http::verb::get);
+    CHECK(requests.front().target() == "/system/info?X-Token=SecretX0098");
+    CHECK(requests.front().find("X-Token") == requests.front().end());
+    const std::vector<std::string> expected{"elegoo/PrinterSN09/api_status", "elegoo/PrinterSN09/orca10abcd/api_response",
+                                            "elegoo/PrinterSN09/orca10abcd/register_response"};
+    {
+        std::lock_guard<std::mutex> lock(p.seen->mutex);
+        auto filters = p.seen->filters;
+        std::sort(filters.begin(), filters.end());
+        CHECK(filters == expected);
+        CHECK(p.seen->passwords == std::vector<std::string>{token});
+    }
+    p.session->shutdown();
+    CHECK_FALSE(p.session->system_info());
+    CHECK(p.session->generation() == 0);
+    CHECK(p.session->status_snapshot().raw_status() == -1);
+}
+
+TEST_CASE("A session requires full status and tolerates unanswered optional reads", "[ElegooCC2Session]")
+{
+    Options options;
+    SECTION("A missing full status prevents readiness")
+    {
+        options.answer_full = false;
+        Printer p(options);
+        REQUIRE(until([&] { return p.http.requests().size() >= 2; }));
+        CHECK_FALSE(p.session->ready());
+        CHECK(p.seen->pushes().empty());
+    }
+    SECTION("Unanswered storage and CANVAS reads allow connection")
+    {
+        options.answer_optional = false;
+        Printer p(options);
+        REQUIRE(p.connected());
+        CHECK(p.seen->canvases == 0);
+    }
+}
+
+TEST_CASE("Already registered counts as registered and too many clients stops retries", "[ElegooCC2Session]")
+{
+    Options options;
+    SECTION("The existing client is accepted")
+    {
+        options.registration = "already registered";
+        Printer p(options);
+        CHECK(p.connected());
+    }
+    SECTION("A full client list ends the session")
+    {
+        options.registration = "too many clients";
+        Printer p(options);
+        REQUIRE(until([&] { return p.seen->failure() == "too_many_clients"; }));
+        CHECK_FALSE(until([&] { return p.http.requests().size() > 1; }, 3 * timings().reconnect_max));
+        CHECK(p.seen->registrations == 1);
+        CHECK_FALSE(p.session->ready());
+    }
+}
+
+TEST_CASE("A 401 is terminal and reported as unauthorized", "[ElegooCC2Session]")
+{
+    Options o;
+    o.http_status = 401;
+    Printer p(o);
+    REQUIRE(until([&] { return p.seen->failure() == "unauthorized"; }));
+    CHECK_FALSE(until([&] { return p.http.requests().size() > 1; }, 3 * timings().reconnect_max));
+    CHECK(p.seen->registrations == 0);
+}
+
+TEST_CASE("An incompatible model or missing firmware ends the session before registration", "[ElegooCC2Session]")
+{
+    Options o;
+    o.version = GENERATE("omit", "", "02.01.01.13");
+    if (!o.version.empty() && o.version != "omit")
+        o.model = "Centauri Carbon";
+    Printer p(o);
+    REQUIRE(until([&] { return p.seen->failure() == "not_cc2"; }));
+    CHECK(p.seen->registrations == 0);
+}
+
+TEST_CASE("Application PING uses the client topic and PONG keeps the session alive", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    const auto gen = p.session->generation();
+    CHECK_FALSE(until([&] { return !p.session->ready(); }, 2 * timings().pong_timeout));
+    CHECK(p.session->generation() == gen);
+    CHECK(p.seen->pings >= 3);
+}
+
+TEST_CASE("A missing PONG reconnects with the same client id", "[ElegooCC2Session]")
+{
+    Options o;
+    o.pong = false;
+    Printer p(o, 2);
+    REQUIRE(p.connected());
+    const auto gen = p.session->generation();
+    REQUIRE(until([&] { return p.seen->connects == 2; }));
+    CHECK(p.session->generation() > gen);
+    std::lock_guard<std::mutex> lock(p.seen->mutex);
+    const std::vector<std::string> expected{client_id, client_id};
+    CHECK(p.seen->mqtt_clients == expected);
+}
+
+TEST_CASE("A reconnect to another serial number starts a new generation and fails pending calls", "[ElegooCC2Session]")
+{
+    Options o;
+    o.replace_serial = true;
+    Printer p(o, 2);
+    REQUIRE(p.connected());
+    const auto gen = p.session->generation();
+    auto pending   = p.call(9000);
+    auto dropped   = p.call(9003);
+    REQUIRE(until([&] { return p.seen->connects == 2; }));
+    CHECK_THROWS_AS(pending.get(), std::runtime_error);
+    CHECK_THROWS_AS(dropped.get(), std::runtime_error);
+    CHECK(p.session->generation() > gen);
+    CHECK(p.session->sn() == new_serial);
+    CHECK(p.seen->canvas_reads == 2);
+    CHECK(p.seen->unanswered == 1);
+}
+
+TEST_CASE("A call times out and an invalid error code or mismatched method fails the call", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    auto pending = p.call(9000, 90ms);
+    REQUIRE(pending.wait_for(500ms) == std::future_status::ready);
+    CHECK_THROWS_AS(pending.get(), std::runtime_error);
+    for (const int method : {9001, 9006, 9007}) {
+        auto invalid = p.call(method);
+        REQUIRE(invalid.wait_for(300ms) == std::future_status::ready);
+        CHECK_THROWS_AS(invalid.get(), std::runtime_error);
+    }
+    CHECK(p.call(9010).get() == json{{"error_code", 0}});
+}
+
+TEST_CASE("A printer rejection preserves its numeric error code", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    try {
+        (void) p.call(9002).get();
+        FAIL("Expected a printer error");
+    } catch (const Session::PrinterError& error) {
+        CHECK(error.error_code == 1026);
+    }
+}
+
+TEST_CASE("A delta gap requests a full status", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    (void) p.call(9004).get();
+    REQUIRE(until([&] { return p.seen->full_reads >= 2; }));
+    CHECK(p.seen->full_reads == 2);
+}
+
+TEST_CASE("Heartbeats keep the last confirmed status while a delta gap is being repaired", "[ElegooCC2Session]")
+{
+    Options o;
+    o.hold_resync = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.call(9004).get();
+    REQUIRE(until([&] { return p.seen->full_reads == 2; }));
+    const auto n = p.seen->pushes().size();
+    REQUIRE(until([&] { return p.seen->pushes().size() > n; }));
+    CHECK(p.seen->pushes().back().at("print").at("bed_temper") == 35);
+}
+
+TEST_CASE("A new job reads its layers once and leaving a filament change refreshes CANVAS", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    (void) p.call(9005).get();
+    REQUIRE(until([&] { return p.session->status_snapshot().push_status().at("print").value("total_layer_num", 0) == 37; }));
+    REQUIRE(until([&] { return p.seen->canvases == 2; }));
+    CHECK(p.seen->layer_reads == 1);
+    std::lock_guard<std::mutex> lock(p.seen->mutex);
+    CHECK(p.seen->layer_params == std::vector<json>{json{{"filename", "sample.gcode"}, {"storage_media", "local"}}});
+}
+
+TEST_CASE("Heartbeat repeats the last status only while the session is alive", "[ElegooCC2Session]")
+{
+    Options o;
+    o.pong = false;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->pushes().size() >= 3; }));
+    const auto pushes = p.seen->pushes();
+    CHECK(pushes.back() == pushes[pushes.size() - 2]);
+    CHECK(pushes.back()["print"]["bed_temper"] == 34);
+    REQUIRE(until([&] { return p.session->generation() == 0; }));
+    const auto count = p.seen->pushes().size();
+    CHECK_FALSE(until([&] { return p.seen->pushes().size() != count; }, 3 * timings().heartbeat));
+}
+
+TEST_CASE("Shutdown with a pending call fails it and joins in under a second", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    auto pending = p.call(9000, 60s);
+    REQUIRE(until([&] { return p.seen->unanswered == 1; }));
+    const auto start = Clock::now();
+    p.session->shutdown();
+    CHECK(Clock::now() - start < 1s);
+    REQUIRE(pending.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(pending.get(), std::runtime_error);
+    CHECK_FALSE(p.session->ready());
+}
+
+TEST_CASE("The token and full serial number stay out of log lines", "[ElegooCC2Session]")
+{
+    namespace logging = boost::log;
+    using Sink        = logging::sinks::synchronous_sink<logging::sinks::text_ostream_backend>;
+    struct Capture
+    {
+        boost::shared_ptr<std::ostringstream> stream = boost::make_shared<std::ostringstream>();
+        boost::shared_ptr<Sink> sink                 = boost::make_shared<Sink>();
+        Capture()
+        {
+            sink->locked_backend()->add_stream(stream);
+            logging::core::get()->add_sink(sink);
+        }
+        ~Capture() { logging::core::get()->remove_sink(sink); }
+    } capture;
+    {
+        Printer p;
+        REQUIRE(p.connected());
+        (void) p.call(9004).get();
+    }
+    Options o;
+    o.version.clear();
+    {
+        Printer p(o);
+        REQUIRE(until([&] { return p.seen->failure() == "not_cc2"; }));
+    }
+    capture.sink->flush();
+    const auto log = capture.stream->str();
+    CHECK(log.find("ota_version") != std::string::npos);
+    CHECK(log.find(token) == std::string::npos);
+    CHECK(log.find(serial) == std::string::npos);
+}
