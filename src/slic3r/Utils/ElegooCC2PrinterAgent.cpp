@@ -512,6 +512,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     OnLocalConnectedFn on_local_connect;
     OnMessageFn on_local_message;
     QueueOnMainFn queue_on_main;
+    // Chosen by the last use_printer_agents read on the GUI thread: with it on, commands answer for the session even
+    // while it is reconnecting or has failed; with it off they answer as in PR-1.
+    bool session_mode   = false;
     std::string dev_id; // the printer of the running session
     std::string token;  // of the running session, to tell whether the preset changed it
     bool token_refreshed = false;
@@ -701,11 +704,12 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             device = dev_id;
         }
         MachineObject* obj = find_machine(app, device);
-        if (!obj || !app->preset_bundle)
+        if (!obj)
             return;
+        // The filament presets are needed only to apply valid slots; a failed read withdraws the readiness without them.
         try {
             std::vector<CanvasUnit> units;
-            if (parse_canvas_info(result, units) == Error::None) {
+            if (app->preset_bundle && parse_canvas_info(result, units) == Error::None) {
                 apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
                 return;
             }
@@ -765,31 +769,30 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         // Built in place: a moved-from InFlight would erase the key when it goes.
         std::shared_ptr<InFlight> in_flight(new InFlight{weak_from_this(), CommandKey{command, job, gen}});
         const auto deadline = Clock::now() + timings.rpc_default;
-        auto run            = [weak = weak_from_this(), live, id, gen, command, method, job, deadline, in_flight]() mutable {
+        auto run = [weak = weak_from_this(), live, id, gen, command, method, job, deadline, timings_rpc = timings.rpc_default,
+                    in_flight]() mutable {
             const auto keep_key = std::move(in_flight);
             enum class Notice { None, Refused, Late } notice = Notice::None;
-            if (Clock::now() >= deadline) {
+            try {
+                // The session checks the deadline, job and generation where it queues the request; the deadline also
+                // ends the call, so the timeout argument is not used.
+                const ElegooCC2Session::Guard guard{gen, job, deadline};
+                static_cast<void>(live->rpc(method, nlohmann::json::object(), timings_rpc, guard).get());
+            } catch (const ElegooCC2Session::Stale&) {
+                // Also a new generation; the GUI drops the notice then.
+                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " not sent: the printer's job is not the one shown";
+                notice = Notice::Refused;
+            } catch (const ElegooCC2Session::PrinterError& e) {
+                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused, error code " << e.error_code;
+                notice = Notice::Refused;
+            } catch (const ElegooCC2Session::BadReply&) {
+                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " got an invalid answer";
+                notice = Notice::Refused;
+            } catch (const ElegooCC2Session::Timeout&) {
                 notice = Notice::Late;
-            } else {
-                try {
-                    const ElegooCC2Session::Guard guard{gen, job};
-                    static_cast<void>(live->rpc(method, nlohmann::json::object(), remaining(deadline), guard).get());
-                } catch (const ElegooCC2Session::Stale&) {
-                    // Also a new generation; the GUI drops the notice then.
-                    BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " not sent: the printer's job is not the one shown";
-                    notice = Notice::Refused;
-                } catch (const ElegooCC2Session::PrinterError& e) {
-                    BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused, error code " << e.error_code;
-                    notice = Notice::Refused;
-                } catch (const ElegooCC2Session::BadReply&) {
-                    BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " got an invalid answer";
-                    notice = Notice::Refused;
-                } catch (const ElegooCC2Session::Timeout&) {
-                    notice = Notice::Late;
-                } catch (const std::exception& e) {
-                    // Shutdown, disconnect or a new generation: nobody waits for this command any more.
-                    BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 " << command << " ended: " << e.what();
-                }
+            } catch (const std::exception& e) {
+                // Shutdown, disconnect or a new generation: nobody waits for this command any more.
+                BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 " << command << " ended: " << e.what();
             }
             if (notice == Notice::None)
                 return;
@@ -853,7 +856,14 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (read_flag())
             return;
         BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 session closed: use_printer_agents is off";
+        set_session_mode(false);
         leave();
+    }
+
+    void set_session_mode(bool on)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        session_mode = on;
     }
 };
 
@@ -921,6 +931,7 @@ int ElegooCC2PrinterAgent::send_message(std::string, std::string, int, int) { re
 int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params)
 {
     const bool use_session = m_shared->read_flag();
+    m_shared->set_session_mode(use_session);
     m_shared->leave();
     if (!use_session)
         return BAMBU_NETWORK_SUCCESS;
@@ -958,17 +969,19 @@ int ElegooCC2PrinterAgent::send_message_to_printer(std::string dev_id, std::stri
     std::shared_ptr<ElegooCC2Session> live;
     std::uint64_t id = 0;
     std::string session_dev_id;
+    bool session_mode = false;
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
         live           = m_shared->session;
         id             = m_shared->attempt;
         session_dev_id = m_shared->dev_id;
+        session_mode   = m_shared->session_mode;
     }
     // Outside session mode (use_printer_agents off) the agent answers as in PR-1.
-    if (!live)
+    if (!session_mode)
         return ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED;
     // The session belongs to one printer; nothing true can be answered for another or without a live generation.
-    const std::uint64_t gen = live->generation();
+    const std::uint64_t gen = live ? live->generation() : 0;
     if (dev_id != session_dev_id || gen == 0)
         return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
 
@@ -1063,10 +1076,6 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
 {
     // One budget for the whole read, so the GUI thread waits at most this long.
     const auto deadline = Clock::now() + std::chrono::seconds(3);
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_dialog_canvas.reset();
-    }
     std::shared_ptr<ElegooCC2Session> live;
     std::string session_dev_id;
     {
@@ -1126,10 +1135,27 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
 
 bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode /*sync_mode*/)
 {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_dialog_canvas.reset();
+    }
     if (m_shared->read_flag())
         return fetch_from_session(dev_id);
-    // The short session below must not overlap a persistent one with the same client id.
-    m_shared->leave();
+    // use_printer_agents was just turned off. The short session below must not overlap the persistent one with the same
+    // client id, and closing it may take the GUI thread's budget, so this read fails and the next one takes the PR-1 path.
+    bool session_mode = false;
+    {
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        session_mode = m_shared->session_mode;
+    }
+    if (session_mode) {
+        m_shared->set_session_mode(false);
+        m_shared->leave();
+        BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 session closed before the filament read: use_printer_agents is off";
+        if (MachineObject* obj = find_machine(running_app(), dev_id))
+            mark_snapshot_failed(*obj);
+        return false;
+    }
     // Without the application (unit tests only) the read below has no preset or machine to work with.
     if (!running_app())
         return false;

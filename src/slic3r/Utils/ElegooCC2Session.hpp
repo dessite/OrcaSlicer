@@ -54,11 +54,13 @@ public:
     {
         Stale() : std::runtime_error("The printer changed before the request was sent") {}
     };
-    // What must still hold when a request is queued: the generation and the printer's current, non-empty job.
+    // What must still hold when a request is queued: the generation, the printer's current, non-empty job and the
+    // command's deadline, which then also ends the call.
     struct Guard
     {
         std::uint64_t generation = 0;
         std::string job_uuid;
+        std::chrono::steady_clock::time_point deadline{};
     };
 
     static std::shared_ptr<ElegooCC2Session> start(
@@ -72,8 +74,9 @@ public:
     bool ready() const;
     std::optional<ElegooCC2PrinterAgent::SystemInfo> system_info() const;
     // Returns the matching reply's result. A device refusal fails the future with PrinterError, a malformed reply with
-    // BadReply, no answer before the timeout with Timeout, a guard that no longer holds with Stale (nothing is sent), and
-    // shutdown or disconnect with a plain std::runtime_error.
+    // BadReply, no answer before the deadline with Timeout, a guard whose job or generation no longer holds with Stale,
+    // and shutdown or disconnect with a plain std::runtime_error. With a guard its deadline replaces the timeout, and a
+    // deadline already passed or a Stale guard sends nothing.
     std::future<nlohmann::json> rpc(int method,
                                     nlohmann::json params,
                                     std::chrono::milliseconds timeout,

@@ -116,9 +116,11 @@ struct Connection
         status.clear();
     }
 
+    Clock::time_point due() const { return Clock::now() + timings.rpc_default; }
+
     void request(int method,
                  const json& params,
-                 std::chrono::milliseconds timeout,
+                 Clock::time_point deadline,
                  Purpose purpose,
                  std::optional<std::promise<json>> promise = {},
                  std::string uuid                          = {})
@@ -128,8 +130,7 @@ struct Connection
                 promise->set_exception(failure("Printer disconnected"));
             return;
         }
-        const auto deadline = Clock::now() + timeout;
-        const auto id       = ++next_id;
+        const auto id = ++next_id;
         auto it             = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid)}).first;
         json message        = {{"id", id}, {"method", method}};
         if (!params.empty())
@@ -153,7 +154,7 @@ struct Connection
     {
         if (!awaiting_full) {
             awaiting_full = true;
-            request(1002, {}, timings.rpc_default, Purpose::FullStatus);
+            request(1002, {}, due(), Purpose::FullStatus);
         }
     }
 
@@ -177,7 +178,7 @@ struct Connection
             if (const auto sub = integer<int>(*machine, "sub_status")) {
                 const bool changing = *sub >= 1150 && *sub <= 1166;
                 if (changing_filament && !changing)
-                    request(2005, {}, timings.rpc_default, Purpose::Canvas);
+                    request(2005, {}, due(), Purpose::Canvas);
                 changing_filament = changing;
             }
         }
@@ -189,7 +190,7 @@ struct Connection
         const auto filename = events.status->at("print").value("subtask_name", std::string{});
         if (!uuid.empty() && uuid != layer_uuid && !filename.empty()) {
             layer_uuid = uuid;
-            request(1046, {{"storage_media", "local"}, {"filename", filename}}, timings.rpc_default, Purpose::Layers, {}, uuid);
+            request(1046, {{"storage_media", "local"}, {"filename", filename}}, due(), Purpose::Layers, {}, uuid);
         }
     }
 
@@ -204,8 +205,8 @@ struct Connection
                 status_frame(*result, {}, events);
                 if (first) {
                     initial_reads = 2;
-                    request(2005, {}, timings.rpc_default, Purpose::InitialCanvas);
-                    request(1048, {{"storage_media", "local"}}, timings.rpc_default, Purpose::InitialStorage);
+                    request(2005, {}, due(), Purpose::InitialCanvas);
+                    request(1048, {{"storage_media", "local"}}, due(), Purpose::InitialStorage);
                 }
             } else if (call.purpose == Purpose::FullStatus) {
                 close();
@@ -574,11 +575,12 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
         promise.set_exception(failure("Printer disconnected"));
     // The status model changes only under this mutex, so the guard holds while the request is encoded and queued.
     // Bytes already queued are written by the transport right after; that window is accepted.
-    else if (guard && (guard->generation != m_state->generation || guard->job_uuid.empty() ||
-                       link->status.job_uuid() != guard->job_uuid || timeout <= 0ms))
+    else if (guard && Clock::now() >= guard->deadline)
+        promise.set_exception(timed_out());
+    else if (guard && (guard->generation != m_state->generation || guard->job_uuid.empty() || link->status.job_uuid() != guard->job_uuid))
         promise.set_exception(std::make_exception_ptr(Stale()));
     else
-        link->request(method, params, timeout, Connection::Purpose::Caller, std::move(promise));
+        link->request(method, params, guard ? guard->deadline : Clock::now() + timeout, Connection::Purpose::Caller, std::move(promise));
     return future;
 }
 

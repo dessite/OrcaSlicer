@@ -32,6 +32,11 @@
 #include "slic3r/Utils/bambu_networking.hpp"
 
 #include <boost/beast/http/status.hpp>
+#include <boost/log/core.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
+#include <boost/shared_ptr.hpp>
 #include <boost/system/system_error.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -50,6 +55,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1176,6 +1182,29 @@ struct GuiQueue
     }
 };
 
+// Collects the log lines written while it lives.
+struct LogCapture
+{
+    using Sink                                   = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
+    boost::shared_ptr<std::ostringstream> stream = boost::make_shared<std::ostringstream>();
+    boost::shared_ptr<Sink> sink                 = boost::make_shared<Sink>();
+    LogCapture()
+    {
+        sink->locked_backend()->add_stream(stream);
+        sink->locked_backend()->auto_flush(true);
+        boost::log::core::get()->add_sink(sink);
+    }
+    ~LogCapture() { boost::log::core::get()->remove_sink(sink); }
+    std::size_t count(const std::string& text) const
+    {
+        const std::string all = stream->str();
+        std::size_t n         = 0;
+        for (auto pos = all.find(text); pos != std::string::npos; pos = all.find(text, pos + text.size()))
+            ++n;
+        return n;
+    }
+};
+
 template<class Predicate> bool until(Predicate condition, std::chrono::milliseconds timeout = 3s)
 {
     const auto end = Clock::now() + timeout;
@@ -1762,16 +1791,25 @@ TEST_CASE("A supported command without a live session fails and an unknown one i
     rig.finish();
 }
 
-TEST_CASE("Turning the flag off then syncing filaments closes the session first", "[ElegooCC2PrinterAgent]")
+TEST_CASE("Turning the flag off then syncing filaments only closes the session in that call", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig; // the ten-second check does not run during the test
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
+    REQUIRE(rig.agent->fetch_filament_info(agent_dev_id));
+    REQUIRE(rig.agent->dialog_canvas());
 
     *rig.flag = false;
-    // No application here: the PR-1 read has no preset, so it fails after the session is gone.
+    LogCapture log;
     CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
     CHECK(until([&] { return rig.printer->closed == 1; }, 500ms));
+    CHECK(rig.printer->connections == 1);
+    CHECK_FALSE(rig.agent->dialog_canvas());
+    CHECK(log.count("session closed before the filament read") == 1);
+
+    // The next read takes the PR-1 path, which has no preset to read here.
+    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(log.count("session closed before the filament read") == 1);
     CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
 }
@@ -1794,11 +1832,11 @@ TEST_CASE("A full client list or another model fails with its neutral reason and
     CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusFailed);
     CHECK(std::get<2>(rig.connects[0]) == (full_list ? "too_many_clients" : "not_cc2"));
     CHECK(rig.http.requests().size() == 1);
-    // Out of session mode: no flag checks and no session left behind.
+    // No flag checks and no session left behind, yet commands still answer for session mode: the flag is on.
     const unsigned reads = *rig.flag_reads;
     rig.settle();
     CHECK(*rig.flag_reads == reads);
-    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
     rig.finish();
 }
 
@@ -1811,6 +1849,7 @@ TEST_CASE("Connecting without a CC2 preset for the printer starts nothing", "[El
     CHECK(rig.http.requests().empty());
     CHECK(rig.connects.empty());
     CHECK(*rig.flag_reads == 1);
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
     rig.finish();
 }
 

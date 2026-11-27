@@ -416,8 +416,8 @@ TEST_CASE("A session requires full status and tolerates unanswered optional read
         options.answer_optional = false;
         Printer p(options);
         REQUIRE(p.connected());
-        REQUIRE(until([&] { return p.seen->canvases == 1; }));
-        CHECK(p.seen->null_canvases == 1);
+        REQUIRE(until([&] { return p.seen->null_canvases == 1; }));
+        CHECK(p.seen->canvases == 1);
         p.finish();
     }
 }
@@ -537,25 +537,34 @@ TEST_CASE("A guarded call is sent only while its generation, job and deadline ho
     REQUIRE(p.connected());
     (void) p.call(9005).get(); // the printer reports job1
     REQUIRE(until([&] { return p.session->status_snapshot().job_uuid() == "job1"; }));
-    const auto gen = p.session->generation();
-    auto guarded   = [&](Session::Guard guard, std::chrono::milliseconds timeout) {
-        return p.session->rpc(9000, json::object(), timeout, std::move(guard));
-    };
+    const auto gen   = p.session->generation();
+    const auto later = Clock::now() + 5s;
+    // The relative timeout stays positive throughout: only the guard's deadline may end these calls.
+    auto guarded = [&](Session::Guard guard) { return p.session->rpc(9000, json::object(), 5s, std::move(guard)); };
 
-    auto sent = guarded({gen, "job1"}, 1s);
+    auto sent = guarded({gen, "job1", later});
     REQUIRE(until([&] { return p.seen->unanswered == 1; }));
 
-    const Session::Guard other_job{gen, "job0"}, no_job{gen, ""}, other_generation{gen + 1, "job1"};
+    const Session::Guard other_job{gen, "job0", later}, no_job{gen, "", later}, other_generation{gen + 1, "job1", later};
     for (const auto& guard : {other_job, no_job, other_generation}) {
         CAPTURE(guard.generation, guard.job_uuid);
-        auto stale = guarded(guard, 1s);
+        auto stale = guarded(guard);
         REQUIRE(stale.wait_for(0ms) == std::future_status::ready);
         CHECK_THROWS_AS(stale.get(), Session::Stale);
     }
-    auto expired = guarded({gen, "job1"}, 0ms);
-    REQUIRE(expired.wait_for(0ms) == std::future_status::ready);
-    CHECK_THROWS_AS(expired.get(), Session::Stale);
+    // A passed deadline is a timeout, whether or not the job still matches.
+    for (const std::string job : {"job1", "job0"}) {
+        CAPTURE(job);
+        auto expired = guarded({gen, job, Clock::now() - 1ms});
+        REQUIRE(expired.wait_for(0ms) == std::future_status::ready);
+        CHECK_THROWS_AS(expired.get(), Session::Timeout);
+    }
     CHECK_FALSE(until([&] { return p.seen->unanswered > 1; }, 200ms));
+
+    // A deadline that is still ahead ends the call itself.
+    auto bounded = guarded({gen, "job1", Clock::now() + 100ms});
+    REQUIRE(bounded.wait_for(600ms) == std::future_status::ready);
+    CHECK_THROWS_AS(bounded.get(), Session::Timeout);
     p.finish();
 }
 
@@ -568,8 +577,8 @@ TEST_CASE("A refused CANVAS read after a filament change is reported as null", "
     REQUIRE(until([&] { return p.seen->canvases == 1; }));
     CHECK(p.seen->null_canvases == 0);
     (void) p.call(9005).get(); // leaves sub status 1150-1166
-    REQUIRE(until([&] { return p.seen->canvases == 2; }));
-    CHECK(p.seen->null_canvases == 1);
+    REQUIRE(until([&] { return p.seen->null_canvases == 1; }));
+    CHECK(p.seen->canvases == 2);
     p.finish();
 }
 
