@@ -492,6 +492,16 @@ std::string MachineObject::get_ftp_folder()
     return DevPrinterConfigUtil::get_ftp_folder(printer_type);
 }
 
+std::string MachineObject::get_display_serial() const
+{
+    // why: LAN printers key MachineObject by host address; show the ota module's serial only when the printer opts in.
+    if (m_config != nullptr && m_config->SupportOtaSnDisplay()) {
+        if (const auto it = module_vers.find("ota"); it != module_vers.end() && !it->second.sn.empty())
+            return it->second.sn;
+    }
+    return dev_id;
+}
+
 std::string MachineObject::dev_id_from_address(const std::string& host, const std::string& port)
 {
     std::string result = host;

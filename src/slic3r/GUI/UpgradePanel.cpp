@@ -27,6 +27,7 @@
 #include "slic3r/GUI/DeviceTab/uiDeviceUpdateVersion.h"
 #include "slic3r/GUI/DeviceTab/wgtDeviceNozzleRackUpdate.h"
 
+#include "DeviceManager.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "libslic3r/Thread.hpp"
@@ -675,7 +676,7 @@ void MachineInfoPanel::update(MachineObject* obj)
 
         wxString model_id_text = obj->get_printer_type_display_str();
         m_staticText_model_id_val->SetLabelText(model_id_text);
-        wxString sn_text = obj->get_dev_id();
+        wxString sn_text = from_u8(obj->get_display_serial());
         m_staticText_sn_val->SetLabelText(sn_text.MakeUpper());
 
         this->Layout();

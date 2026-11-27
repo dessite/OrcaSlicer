@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_all.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <slic3r/GUI/DeviceCore/DevConfig.h>
@@ -798,4 +799,57 @@ TEST_CASE("An explicit chamber display flag shows chamber temperature", "[Device
     REQUIRE(status->chamber.current.has_value());
     CHECK_THAT(*status->chamber.current, Catch::Matchers::WithinAbs(28.0f, 1e-4f));
     CHECK_FALSE(status->chamber.target.has_value());
+}
+
+TEST_CASE("A printer that does not opt in to reported serial display keeps its device id", "[DeviceManager]")
+{
+    // Bambu-like printer whose ota module carries a serial number, without the explicit opt-in flag.
+    ConnectedPrinter bambu("IDLE");
+    DevFirmwareVersionInfo bambu_ota;
+    bambu_ota.name   = "ota";
+    bambu_ota.sw_ver = "01.07.00.00";
+    bambu_ota.sn     = "OTA-MODULE-SN";
+    bambu.printer.store_version_info(bambu_ota);
+    CHECK_FALSE(bambu.printer.GetConfig()->SupportOtaSnDisplay());
+    CHECK(bambu.printer.get_display_serial() == "SERIAL-0123");
+    CHECK(bambu.printer.get_dev_id() == "SERIAL-0123");
+
+    // Explicit opt-out also keeps dev_id.
+    bambu.printer.GetConfig()->ParseConfig(json{{"support_ota_sn_display", false}});
+    CHECK_FALSE(bambu.printer.GetConfig()->SupportOtaSnDisplay());
+    CHECK(bambu.printer.get_display_serial() == "SERIAL-0123");
+
+    // Moonraker-like LAN printer keyed by host address with no ota serial number and no opt-in.
+    ConnectedPrinter moonraker("IDLE");
+    moonraker.printer.set_dev_id("192.0.2.20");
+    DevFirmwareVersionInfo moonraker_ota;
+    moonraker_ota.name   = "ota";
+    moonraker_ota.sw_ver = "v0.12.0";
+    moonraker.printer.store_version_info(moonraker_ota);
+    CHECK(moonraker.printer.get_display_serial() == "192.0.2.20");
+}
+
+TEST_CASE("An opted-in printer shows its ota module serial number while keeping dev_id as its key", "[DeviceManager]")
+{
+    ConnectedPrinter cc2("IDLE");
+    cc2.printer.set_dev_id("192.0.2.10");
+    cc2.printer.GetConfig()->ParseConfig(json{{"support_ota_sn_display", true}});
+    CHECK(cc2.printer.GetConfig()->SupportOtaSnDisplay());
+
+    // Before version info arrives, fall back to dev_id.
+    CHECK(cc2.printer.get_display_serial() == "192.0.2.10");
+
+    // An ota module without a serial number also falls back to dev_id.
+    DevFirmwareVersionInfo ota;
+    ota.name   = "ota";
+    ota.sw_ver = "02.01.01.13";
+    cc2.printer.store_version_info(ota);
+    CHECK(cc2.printer.get_display_serial() == "192.0.2.10");
+
+    // Once the ota module reports a serial number, display it while dev_id stays the address key.
+    ota.sn = "CC2SERIAL42";
+    cc2.printer.clear_version_info();
+    cc2.printer.store_version_info(ota);
+    CHECK(cc2.printer.get_display_serial() == "CC2SERIAL42");
+    CHECK(cc2.printer.get_dev_id() == "192.0.2.10");
 }

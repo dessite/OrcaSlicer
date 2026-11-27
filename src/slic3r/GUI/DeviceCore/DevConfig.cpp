@@ -1,5 +1,7 @@
 #include <nlohmann/json.hpp>
 
+#include <optional>
+
 #include "DevConfig.h"
 #include "DevUtil.h"
 
@@ -27,6 +29,9 @@ void DevConfig::ParseConfig(const json& print_json)
     ParseChamberConfig(print_json);
     ParsePrintOptionsConfig(print_json);
     ParseCalibrationConfig(print_json);
+    if (const auto it = print_json.find("support_ota_sn_display"); it != print_json.end() && it->is_boolean()) {
+        m_support_ota_sn_display = it->get<bool>();
+    }
 }
 
 void DevConfig::ParseChamberConfig(const json& print_json)

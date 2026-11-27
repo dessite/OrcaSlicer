@@ -46,6 +46,9 @@ public:
 
     bool SupportCalibrationPA_FlowAuto() const { return m_support_calibration_pa_flow_auto; }
 
+    // device identity
+    bool SupportOtaSnDisplay() const { return m_support_ota_sn_display; }
+
 public:
     /*Setters*/
     void ParseConfig(const nlohmann::json& print_json);
@@ -81,6 +84,9 @@ private:
     bool m_support_calibration_clump_pos     = false; // clump position calibration
 
     bool m_support_calibration_pa_flow_auto = false;// PA flow calibration. used in SendPrint
+
+    // device identity
+    bool m_support_ota_sn_display = false;
 };
 
 };

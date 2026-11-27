@@ -1514,7 +1514,7 @@ int ElegooCC2PrinterAgent::send_message_to_printer(std::string dev_id, std::stri
         if (!info || info->ota_version.empty())
             return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
         m_shared->post([weak = std::weak_ptr<Shared>(m_shared), id, gen,
-                        version = ElegooCC2Status::version_info(info->ota_version, info->machine_model)] {
+                        version = ElegooCC2Status::version_info(info->ota_version, info->machine_model, info->sn)] {
             if (auto self = weak.lock())
                 self->deliver(id, gen, version, true);
         });

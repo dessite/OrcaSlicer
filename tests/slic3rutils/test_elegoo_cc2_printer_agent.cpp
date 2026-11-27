@@ -1671,6 +1671,26 @@ TEST_CASE("Get version answers with the firmware of the live session", "[ElegooC
     CHECK(rig.messages.size() == messages);
 }
 
+TEST_CASE("Get version carries the live session serial number without logging it", "[ElegooCC2PrinterAgent]")
+{
+    LogCapture log;
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(nlohmann::json{{"info", {{"command", "get_version"}, {"sequence_id", "2"}}}}) == BAMBU_NETWORK_SUCCESS);
+    const auto version = [&] {
+        return std::find_if(rig.messages.begin(), rig.messages.end(), [](const nlohmann::json& m) { return m.contains("info"); });
+    };
+    REQUIRE(rig.pump([&] { return version() != rig.messages.end(); }));
+    const auto module = version()->at("info").at("module").at(0);
+    CHECK(module.at("name") == "ota");
+    REQUIRE(module.contains("sn"));
+    CHECK(module.at("sn") == "TESTSN01");
+    CHECK(log.count("TESTSN01") == 0);
+    rig.finish();
+}
+
 TEST_CASE("Pushall delivers the current status at once", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;

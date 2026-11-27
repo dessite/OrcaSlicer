@@ -200,6 +200,7 @@ TEST_CASE("A printing status reports temperatures, fans, light and speed", "[Ele
     CHECK(print.at("support_send_to_sd") == true);
     CHECK(print.at("support_timelapse") == true);
     CHECK(print.at("support_bed_leveling") == 1);
+    CHECK(print.at("support_ota_sn_display") == true);
 
     status.apply_delta(1, {{"led", {{"status", 0}}}, {"fans", {{"fan", {{"speed", 300}}}}}});
     const json next = status.push_status().at("print");
@@ -732,6 +733,15 @@ TEST_CASE("The version answer needs a firmware version", "[ElegooCC2Status]")
     CHECK(info.at("module").at(0).at("name") == "ota");
     CHECK(info.at("module").at(0).at("sw_ver") == "02.01.01.13");
     CHECK(info.at("module").at(0).at("product_name") == "Centauri Carbon 2");
+    CHECK_FALSE(info.at("module").at(0).contains("sn"));
 
     CHECK_THROWS_AS(ElegooCC2Status::version_info("", "Centauri Carbon 2"), std::invalid_argument);
+}
+
+TEST_CASE("The version answer includes the printer serial number when provided", "[ElegooCC2Status]")
+{
+    const json info = ElegooCC2Status::version_info("02.01.01.13", "Centauri Carbon 2", "CC2SN0001").at("info");
+    REQUIRE(info.at("module").size() == 1);
+    CHECK(info.at("module").at(0).at("name") == "ota");
+    CHECK(info.at("module").at(0).at("sn") == "CC2SN0001");
 }
