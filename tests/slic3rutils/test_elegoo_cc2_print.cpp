@@ -1,0 +1,372 @@
+#include "fake_http_server.hpp"
+#include "libslic3r/Utils.hpp"
+#include "slic3r/Utils/ElegooCC2Upload.hpp"
+#include "test_utils.hpp"
+
+#include <boost/beast/http/field.hpp>
+#include <boost/beast/http/status.hpp>
+#include <boost/beast/http/verb.hpp>
+#include <boost/filesystem/fstream.hpp>
+#include <boost/filesystem/operations.hpp>
+#include <boost/filesystem/path.hpp>
+#include <boost/log/core.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/make_shared.hpp>
+#include <boost/shared_ptr.hpp>
+#include <catch2/catch_message.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <ios>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+namespace Upload = Slic3r::ElegooCC2Upload;
+namespace http   = boost::beast::http;
+using HttpServer = http_test::FakeHttpServer;
+
+constexpr std::uint64_t one_mib = 1048576ULL;
+constexpr char test_token[]     = "UploadSecretToken42";
+
+std::string make_pattern(std::size_t size, unsigned mul, unsigned add)
+{
+    std::string data(size, '\0');
+    for (std::size_t i = 0; i < size; ++i)
+        data[i] = static_cast<char>((i * mul + add) & 0xFFU);
+    return data;
+}
+
+boost::filesystem::path write_file(const boost::filesystem::path& dir, const std::string& name, const std::string& data)
+{
+    const auto path = dir / name;
+    boost::filesystem::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    out.close();
+    REQUIRE(out.good());
+    return path;
+}
+
+std::string authority_of(const HttpServer& server) { return "127.0.0.1:" + server.port(); }
+
+HttpServer::Response accept_chunk(const HttpServer::Request&, std::size_t)
+{
+    return HttpServer::json_response(http::status::ok, R"({"error_code":0})");
+}
+} // namespace
+
+TEST_CASE("Chunks cover the file with inclusive ends", "[ElegooCC2Print]")
+{
+    CHECK(Upload::chunks(0).empty());
+
+    const auto one = Upload::chunks(1);
+    REQUIRE(one.size() == 1);
+    CHECK(one[0].start == 0);
+    CHECK(one[0].end == 0);
+    CHECK(Upload::content_range(one[0], 1) == "bytes 0-0/1");
+
+    const auto exact = Upload::chunks(one_mib);
+    REQUIRE(exact.size() == 1);
+    CHECK(exact[0].start == 0);
+    CHECK(exact[0].end == one_mib - 1);
+    CHECK(Upload::content_range(exact[0], one_mib) == "bytes 0-1048575/1048576");
+
+    const auto two = Upload::chunks(one_mib + 1);
+    REQUIRE(two.size() == 2);
+    CHECK(two[0].start == 0);
+    CHECK(two[0].end == one_mib - 1);
+    CHECK(two[1].start == one_mib);
+    CHECK(two[1].end == one_mib);
+    CHECK(Upload::content_range(two[0], one_mib + 1) == "bytes 0-1048575/1048577");
+    CHECK(Upload::content_range(two[1], one_mib + 1) == "bytes 1048576-1048576/1048577");
+
+    const auto exact_two = Upload::chunks(2 * one_mib);
+    REQUIRE(exact_two.size() == 2);
+    CHECK(exact_two[1].start == one_mib);
+    CHECK(exact_two[1].end == 2 * one_mib - 1);
+}
+
+TEST_CASE("The file name header is percent-encoded", "[ElegooCC2Print]")
+{
+    CHECK(Upload::file_name_header("Za\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87 kot.gcode") == "Za%C5%BC%C3%B3%C5%82%C4%87%20kot.gcode");
+    CHECK(Upload::file_name_header("AZaz09-._~") == "AZaz09-._~");
+    CHECK(Upload::file_name_header("a+b%20c/d?e#f\r\n.gcode") == "a%2Bb%2520c%2Fd%3Fe%23f%0D%0A.gcode");
+}
+
+TEST_CASE("The MD5 is lower case", "[ElegooCC2Print]")
+{
+    ScopedTemporaryDir temp("elegoo-cc2-md5");
+    const auto abc   = write_file(temp.path(), "abc.gcode", "abc");
+    const auto empty = write_file(temp.path(), "empty.gcode", "");
+    const auto multi = write_file(temp.path(), "multi.gcode", make_pattern(70000, 13, 3));
+
+    CHECK(Upload::md5_lower(abc) == std::optional<std::string>("900150983cd24fb0d6963f7d28e17f72"));
+    CHECK(Upload::md5_lower(empty) == std::optional<std::string>("d41d8cd98f00b204e9800998ecf8427e"));
+    CHECK(Upload::md5_lower(multi) == std::optional<std::string>("fee13d0bc4c6ac6e6a02b0c4df9ed7f0"));
+    CHECK_FALSE(Upload::md5_lower(temp.path() / "missing.gcode").has_value());
+    CHECK_FALSE(Upload::md5_lower(temp.path()).has_value());
+}
+
+TEST_CASE("An upload sends the token only in the X-Token header", "[ElegooCC2Print]")
+{
+    ScopedTemporaryDir temp("elegoo-cc2-upload");
+    const std::string payload = make_pattern(static_cast<std::size_t>(one_mib) + 17, 31, 7);
+    const auto file           = write_file(temp.path(), "plate.gcode", payload);
+    const std::string name    = "Za\xc5\xbc\xc3\xb3\xc5\x82\xc4\x87 kot.gcode";
+
+    HttpServer server(accept_chunk);
+
+    std::vector<int> progress_values;
+    const auto result = Upload::upload(
+        authority_of(server), test_token, file, name, [&](int pct) { progress_values.push_back(pct); }, [] { return false; });
+
+    CHECK(result == Upload::Result::Ok);
+    CHECK(server.errors().empty());
+    CHECK(progress_values == std::vector<int>{99, 100});
+
+    const auto requests = server.requests();
+    REQUIRE(requests.size() == 2);
+    const std::vector<std::string> expected_ranges{"bytes 0-1048575/1048593", "bytes 1048576-1048592/1048593"};
+    const std::vector<std::size_t> expected_sizes{static_cast<std::size_t>(one_mib), 17};
+    std::string received;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        CAPTURE(i);
+        const auto& req = requests[i];
+        CHECK(req.method() == http::verb::put);
+        CHECK(req.target() == "/upload");
+        CHECK(std::string(req.target()).find("X-Token") == std::string::npos);
+        CHECK(std::string(req.target()).find(test_token) == std::string::npos);
+        CHECK(req["X-Token"] == test_token);
+        CHECK(req["X-File-Name"] == "Za%C5%BC%C3%B3%C5%82%C4%87%20kot.gcode");
+        CHECK(req["X-File-MD5"] == "ec44d86550a74d4be24feae4f44586f4");
+        CHECK(req[http::field::content_type] == "application/octet-stream");
+        CHECK(req[http::field::content_range] == expected_ranges[i]);
+        CHECK(req[http::field::content_length] == std::to_string(expected_sizes[i]));
+        CHECK(req.count(http::field::content_length) == 1);
+        CHECK(req.body().size() == expected_sizes[i]);
+        received += req.body();
+    }
+    CHECK(received == payload);
+}
+
+TEST_CASE("A 401 is unauthorized and stops at the first chunk", "[ElegooCC2Print]")
+{
+    ScopedTemporaryDir temp("elegoo-cc2-401");
+    const auto file = write_file(temp.path(), "plate.gcode", make_pattern(static_cast<std::size_t>(one_mib) + 5, 17, 1));
+    HttpServer server([](const HttpServer::Request&, std::size_t) {
+        return HttpServer::json_response(http::status::unauthorized, R"({"error_code":401})");
+    });
+
+    std::vector<int> progress_values;
+    const auto result = Upload::upload(
+        authority_of(server), test_token, file, "plate.gcode", [&](int pct) { progress_values.push_back(pct); }, [] { return false; });
+
+    CHECK(result == Upload::Result::Unauthorized);
+    CHECK(server.errors().empty());
+    CHECK(server.requests().size() == 1);
+    CHECK(progress_values.empty());
+}
+
+TEST_CASE("HTTP 200 without error code 0 is rejected", "[ElegooCC2Print]")
+{
+    struct Case
+    {
+        http::status status;
+        std::string body;
+    };
+    const auto tc = GENERATE(Case{http::status::ok, R"({"error_code":1})"},
+                             Case{http::status::ok, R"({"error_code":-1})"},
+                             Case{http::status::ok, R"({})"},
+                             Case{http::status::ok, R"({"error_code":"0"})"},
+                             Case{http::status::ok, R"({"error_code":0.0})"},
+                             Case{http::status::ok, R"({"error_code":false})"},
+                             Case{http::status::ok, "not json"},
+                             Case{http::status::ok, "[0]"},
+                             Case{http::status::created, R"({"error_code":0})"},
+                             Case{http::status::multiple_choices, R"({"error_code":0})"},
+                             Case{http::status::internal_server_error, R"({"error_code":0})"});
+    CAPTURE(static_cast<unsigned>(tc.status), tc.body);
+
+    ScopedTemporaryDir temp("elegoo-cc2-reject");
+    const auto file = write_file(temp.path(), "plate.gcode", make_pattern(static_cast<std::size_t>(one_mib) + 3, 7, 2));
+    HttpServer server([&](const HttpServer::Request&, std::size_t) { return HttpServer::json_response(tc.status, tc.body); });
+
+    std::vector<int> progress_values;
+    const auto result = Upload::upload(
+        authority_of(server), test_token, file, "plate.gcode", [&](int pct) { progress_values.push_back(pct); }, [] { return false; });
+
+    CHECK(result == Upload::Result::Rejected);
+    CHECK(server.errors().empty());
+    CHECK(server.requests().size() == 1);
+    CHECK(progress_values.empty());
+}
+
+TEST_CASE("Cancelling between chunks stops the upload", "[ElegooCC2Print]")
+{
+    ScopedTemporaryDir temp("elegoo-cc2-cancel");
+    const auto file = write_file(temp.path(), "plate.gcode", make_pattern(static_cast<std::size_t>(one_mib) + 7, 11, 5));
+    HttpServer server(accept_chunk);
+
+    SECTION("Cancelling before the first chunk sends nothing")
+    {
+        std::vector<int> progress_values;
+        const auto result = Upload::upload(
+            authority_of(server), test_token, file, "plate.gcode", [&](int pct) { progress_values.push_back(pct); }, [] { return true; });
+
+        CHECK(result == Upload::Result::Cancelled);
+        CHECK(server.requests().empty());
+        CHECK(progress_values.empty());
+    }
+
+    SECTION("Cancelling after the first chunk stops before the second chunk")
+    {
+        bool stop = false;
+        std::vector<int> progress_values;
+        const auto result = Upload::upload(
+            authority_of(server),
+            test_token,
+            file,
+            "plate.gcode",
+            [&](int pct) {
+                progress_values.push_back(pct);
+                stop = true;
+            },
+            [&] { return stop; });
+
+        CHECK(result == Upload::Result::Cancelled);
+        CHECK(server.errors().empty());
+        CHECK(server.requests().size() == 1);
+        CHECK(progress_values == std::vector<int>{99});
+    }
+}
+
+TEST_CASE("An empty or unreadable file returns a read error without sending a request", "[ElegooCC2Print]")
+{
+    ScopedTemporaryDir temp("elegoo-cc2-read-err");
+    const auto empty = write_file(temp.path(), "empty.gcode", "");
+    HttpServer server(accept_chunk);
+
+    const auto target = GENERATE_REF(empty, temp.path() / "missing.gcode", temp.path());
+    CAPTURE(target.string());
+
+    std::vector<int> progress_values;
+    const auto result = Upload::upload(
+        authority_of(server), test_token, target, "empty.gcode", [&](int pct) { progress_values.push_back(pct); }, [] { return false; });
+
+    CHECK(result == Upload::Result::ReadError);
+    CHECK(server.requests().empty());
+    CHECK(progress_values.empty());
+}
+
+TEST_CASE("A short read between chunks returns a read error without sending another request", "[ElegooCC2Print]")
+{
+    ScopedTemporaryDir temp("elegoo-cc2-short-read");
+    const auto file = write_file(temp.path(), "plate.gcode", make_pattern(static_cast<std::size_t>(one_mib) + 16, 23, 9));
+    HttpServer server(accept_chunk);
+
+    std::vector<int> progress_values;
+    const auto result = Upload::upload(
+        authority_of(server),
+        test_token,
+        file,
+        "plate.gcode",
+        [&](int pct) {
+            progress_values.push_back(pct);
+            boost::filesystem::resize_file(file, one_mib + 4);
+        },
+        [] { return false; });
+
+    CHECK(result == Upload::Result::ReadError);
+    CHECK(server.errors().empty());
+    CHECK(server.requests().size() == 1);
+    CHECK(progress_values == std::vector<int>{99});
+}
+
+TEST_CASE("A connection failure returns a network error without retrying", "[ElegooCC2Print]")
+{
+    ScopedTemporaryDir temp("elegoo-cc2-net-err");
+    const auto file = write_file(temp.path(), "plate.gcode", make_pattern(static_cast<std::size_t>(one_mib) + 5, 19, 3));
+    HttpServer server([](const HttpServer::Request&, std::size_t) { return HttpServer::drop_connection(); });
+
+    std::vector<int> progress_values;
+    const auto result = Upload::upload(
+        authority_of(server), test_token, file, "plate.gcode", [&](int pct) { progress_values.push_back(pct); }, [] { return false; });
+
+    CHECK(result == Upload::Result::NetworkError);
+    CHECK(server.errors().empty());
+    CHECK(server.requests().size() == 1);
+    CHECK(progress_values.empty());
+}
+
+TEST_CASE("A throwing fake server script returns 500 and records the error", "[ElegooCC2Print]")
+{
+    ScopedTemporaryDir temp("elegoo-cc2-script-throw");
+    const auto file = write_file(temp.path(), "plate.gcode", "G28\n");
+    HttpServer server([](const HttpServer::Request&, std::size_t) -> HttpServer::Response { throw std::runtime_error("script boom"); });
+
+    const auto result = Upload::upload(authority_of(server), test_token, file, "plate.gcode", {}, {});
+
+    CHECK(result == Upload::Result::Rejected);
+    const auto errors = server.errors();
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].find("script boom") != std::string::npos);
+}
+
+TEST_CASE("No log line contains the token", "[ElegooCC2Print]")
+{
+    namespace logging = boost::log;
+    using Sink        = logging::sinks::synchronous_sink<logging::sinks::text_ostream_backend>;
+    struct Capture
+    {
+        unsigned previous_level                      = Slic3r::get_logging_level();
+        boost::shared_ptr<std::ostringstream> stream = boost::make_shared<std::ostringstream>();
+        boost::shared_ptr<Sink> sink                 = boost::make_shared<Sink>();
+        Capture()
+        {
+            sink->locked_backend()->add_stream(stream);
+            logging::core::get()->add_sink(sink);
+            // Capture every severity down to trace so debug/info leaks cannot hide behind the default filter.
+            Slic3r::set_logging_level(5);
+        }
+        ~Capture()
+        {
+            Slic3r::set_logging_level(previous_level);
+            logging::core::get()->remove_sink(sink);
+        }
+    } capture;
+
+    ScopedTemporaryDir temp("elegoo-cc2-log");
+    const auto file = write_file(temp.path(), "logged_plate.gcode", "G28\nG1 X10\n");
+
+    HttpServer server([](const HttpServer::Request&, std::size_t index) {
+        if (index == 0)
+            return HttpServer::json_response(http::status::ok, R"({"error_code":0})");
+        if (index == 1)
+            return HttpServer::json_response(http::status::unauthorized, R"({"error_code":401,"echo":"UploadSecretToken42"})");
+        if (index == 2)
+            return HttpServer::json_response(http::status::ok, R"({"error_code":5,"echo":"UploadSecretToken42"})");
+        return HttpServer::drop_connection();
+    });
+
+    const std::string auth = authority_of(server);
+    CHECK(Upload::upload(auth, test_token, file, "logged_plate.gcode", {}, {}) == Upload::Result::Ok);
+    CHECK(Upload::upload(auth, test_token, file, "logged_plate.gcode", {}, {}) == Upload::Result::Unauthorized);
+    CHECK(Upload::upload(auth, test_token, file, "logged_plate.gcode", {}, {}) == Upload::Result::Rejected);
+    CHECK(Upload::upload(auth, test_token, file, "logged_plate.gcode", {}, {}) == Upload::Result::NetworkError);
+    CHECK(Upload::upload(auth, test_token, file, "logged_plate.gcode", {}, [] { return true; }) == Upload::Result::Cancelled);
+    CHECK(Upload::upload(auth, test_token, temp.path() / "missing.gcode", "logged_plate.gcode", {}, {}) == Upload::Result::ReadError);
+
+    capture.sink->flush();
+    const auto log = capture.stream->str();
+    CHECK(log.find("logged_plate.gcode") != std::string::npos);
+    CHECK(log.find(auth) != std::string::npos);
+    CHECK(log.find("Ok") != std::string::npos);
+    CHECK(log.find("Unauthorized") != std::string::npos);
+    CHECK(log.find(test_token) == std::string::npos);
+}

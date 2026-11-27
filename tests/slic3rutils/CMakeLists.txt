@@ -11,6 +11,7 @@ add_executable(${_TEST_NAME}_tests
     test_creality_print.cpp
     test_dev_mapping.cpp
     test_device_access.cpp
+    test_elegoo_cc2_print.cpp
     test_elegoo_cc2_printer_agent.cpp
     test_elegoo_cc2_session.cpp
     test_elegoo_cc2_status.cpp

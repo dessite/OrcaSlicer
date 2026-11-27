@@ -883,6 +883,8 @@ set(SLIC3R_GUI_SOURCES
     Utils/ElegooCC2Session.hpp
     Utils/ElegooCC2Status.cpp
     Utils/ElegooCC2Status.hpp
+    Utils/ElegooCC2Upload.cpp
+    Utils/ElegooCC2Upload.hpp
     Utils/ElegooLink.cpp
     Utils/ElegooLink.hpp
     Utils/EmbossStyleManager.cpp

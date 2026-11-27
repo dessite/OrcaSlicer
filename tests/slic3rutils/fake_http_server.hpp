@@ -1,18 +1,25 @@
 #pragma once
 
+#include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core/error.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http/field.hpp>
 #include <boost/beast/http/message.hpp>
+#include <boost/beast/http/parser.hpp>
 #include <boost/beast/http/read.hpp>
+#include <boost/beast/http/status.hpp>
 #include <boost/beast/http/string_body.hpp>
 #include <boost/beast/http/write.hpp>
 
 #include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -27,6 +34,20 @@ public:
     using Request  = boost::beast::http::request<boost::beast::http::string_body>;
     using Response = boost::beast::http::response<boost::beast::http::string_body>;
     using Script   = std::function<Response(const Request&, std::size_t)>;
+
+    // Explicit limit above 1 MiB so chunked PUT uploads do not hit Beast's default cap.
+    static constexpr std::uint64_t default_body_limit = 4ULL * 1024ULL * 1024ULL;
+
+    static Response json_response(boost::beast::http::status status, std::string body)
+    {
+        Response response{status, 11};
+        response.set(boost::beast::http::field::content_type, "application/json");
+        response.body() = std::move(body);
+        return response;
+    }
+
+    // Returning this from a Script closes the connection without sending an HTTP response.
+    static Response drop_connection() { return Response{boost::beast::http::status::unknown, 11}; }
 
     explicit FakeHttpServer(Script script)
         : m_script(std::move(script)), m_thread([this] {
@@ -50,28 +71,62 @@ public:
         return m_requests;
     }
 
+    std::vector<std::string> errors() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_errors;
+    }
+
 private:
+    void record_error(std::string message)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_errors.push_back(std::move(message));
+    }
+
     void accept()
     {
-        m_socket  = tcp::socket(m_context);
-        m_request = {};
+        m_socket = tcp::socket(m_context);
+        m_parser.emplace();
+        m_parser->body_limit(default_body_limit);
         m_buffer.consume(m_buffer.size());
         m_acceptor.async_accept(m_socket, [this](boost::beast::error_code ec) {
             if (ec)
                 return;
-            boost::beast::http::async_read(m_socket, m_buffer, m_request, [this](boost::beast::error_code read_error, std::size_t) {
-                if (read_error)
+            boost::beast::http::async_read(m_socket, m_buffer, *m_parser, [this](boost::beast::error_code read_error, std::size_t) {
+                if (read_error) {
+                    if (read_error == boost::asio::error::operation_aborted)
+                        return;
                     return accept();
+                }
+                Request request = m_parser->release();
                 std::size_t index;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     index = m_requests.size();
-                    m_requests.push_back(m_request);
+                    m_requests.push_back(request);
                 }
-                m_response = m_script(m_request, index);
+                try {
+                    m_response = m_script(request, index);
+                } catch (const std::exception& e) {
+                    record_error(e.what());
+                    m_response = Response{boost::beast::http::status::internal_server_error, 11};
+                } catch (...) {
+                    record_error("Unknown exception in FakeHttpServer script");
+                    m_response = Response{boost::beast::http::status::internal_server_error, 11};
+                }
+                if (m_response.result() == boost::beast::http::status::unknown) {
+                    boost::beast::error_code ignored;
+                    m_socket.close(ignored);
+                    return accept();
+                }
                 m_response.keep_alive(false);
                 m_response.prepare_payload();
-                boost::beast::http::async_write(m_socket, m_response, [this](boost::beast::error_code, std::size_t) { accept(); });
+                boost::beast::http::async_write(m_socket, m_response, [this](boost::beast::error_code, std::size_t) {
+                    boost::beast::error_code ignored;
+                    m_socket.shutdown(tcp::socket::shutdown_send, ignored);
+                    accept();
+                });
             });
         });
     }
@@ -82,10 +137,11 @@ private:
     const unsigned short m_port = m_acceptor.local_endpoint().port();
     tcp::socket m_socket{m_context};
     boost::beast::flat_buffer m_buffer;
-    Request m_request;
+    std::optional<boost::beast::http::request_parser<boost::beast::http::string_body>> m_parser;
     Response m_response;
     mutable std::mutex m_mutex;
     std::vector<Request> m_requests;
+    std::vector<std::string> m_errors;
     std::thread m_thread;
 };
 } // namespace http_test
