@@ -78,6 +78,12 @@ public:
         return m_errors;
     }
 
+    std::size_t handled_connections() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_handled;
+    }
+
 private:
     void record_error(std::string message)
     {
@@ -98,8 +104,12 @@ private:
                 if (read_error) {
                     if (read_error == boost::asio::error::operation_aborted)
                         return;
-                    if (read_error != boost::beast::http::error::end_of_stream)
-                        record_error("Read error: " + read_error.message());
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        if (read_error != boost::beast::http::error::end_of_stream)
+                            m_errors.push_back("Read error: " + read_error.message());
+                        ++m_handled;
+                    }
                     return accept();
                 }
                 Request request = m_parser->release();
@@ -121,6 +131,10 @@ private:
                 if (m_response.result() == boost::beast::http::status::unknown) {
                     boost::beast::error_code ignored;
                     m_socket.close(ignored);
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        ++m_handled;
+                    }
                     return accept();
                 }
                 m_response.keep_alive(false);
@@ -128,6 +142,10 @@ private:
                 boost::beast::http::async_write(m_socket, m_response, [this](boost::beast::error_code, std::size_t) {
                     boost::beast::error_code ignored;
                     m_socket.shutdown(tcp::socket::shutdown_send, ignored);
+                    {
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        ++m_handled;
+                    }
                     accept();
                 });
             });
@@ -145,6 +163,7 @@ private:
     mutable std::mutex m_mutex;
     std::vector<Request> m_requests;
     std::vector<std::string> m_errors;
+    std::size_t m_handled = 0;
     std::thread m_thread;
 };
 } // namespace http_test

@@ -9,6 +9,7 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/beast/http/error.hpp>
 #include <boost/beast/http/field.hpp>
 #include <boost/beast/http/status.hpp>
 #include <boost/beast/http/verb.hpp>
@@ -87,6 +88,31 @@ bool has_line_with(const std::vector<std::string>& lines, std::initializer_list<
         return std::all_of(tokens.begin(), tokens.end(), [&](const std::string& token) { return line.find(token) != std::string::npos; });
     });
 }
+
+struct LogCapture
+{
+    using Sink                                   = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
+    unsigned previous_level                      = Slic3r::get_logging_level();
+    boost::shared_ptr<std::ostringstream> stream = boost::make_shared<std::ostringstream>();
+    boost::shared_ptr<Sink> sink                 = boost::make_shared<Sink>();
+    LogCapture()
+    {
+        sink->locked_backend()->add_stream(stream);
+        boost::log::core::get()->add_sink(sink);
+        // Capture every severity down to trace so debug/info leaks cannot hide behind the default filter.
+        Slic3r::set_logging_level(5);
+    }
+    ~LogCapture()
+    {
+        Slic3r::set_logging_level(previous_level);
+        boost::log::core::get()->remove_sink(sink);
+    }
+    std::string text()
+    {
+        sink->flush();
+        return stream->str();
+    }
+};
 } // namespace
 
 TEST_CASE("Chunks cover the file with inclusive ends", "[ElegooCC2Print]")
@@ -423,37 +449,42 @@ TEST_CASE("The fake server records request read errors other than clean close", 
         boost::asio::write(bad, boost::asio::buffer(oversized));
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
-    while (server.errors().empty() && std::chrono::steady_clock::now() < deadline)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (server.handled_connections() < 2 && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
+    REQUIRE(server.handled_connections() == 2);
     const auto errors = server.errors();
     REQUIRE(errors.size() == 1);
+    const std::string expected_body_limit = http::make_error_code(http::error::body_limit).message();
+    CHECK(errors[0].find(expected_body_limit) != std::string::npos);
     CHECK(server.requests().empty());
+}
+
+TEST_CASE("Failure logs keep the HTTP status from headers and the exact integer error code", "[ElegooCC2Print]")
+{
+    LogCapture capture;
+    ScopedTemporaryDir temp("elegoo-cc2-log-detail");
+    const auto file = write_file(temp.path(), "plate.gcode", "G28\n");
+
+    HttpServer server([](const HttpServer::Request&, std::size_t index) {
+        if (index == 0)
+            return HttpServer::json_response(http::status::multiple_choices, R"({"error_code":0})");
+        return HttpServer::json_response(http::status::ok, R"({"error_code":18446744073709551615})");
+    });
+
+    const std::string auth = authority_of(server);
+    CHECK(Upload::upload(auth, test_token, file, "plate.gcode", {}, {}) == Upload::Result::Rejected);
+    CHECK(Upload::upload(auth, test_token, file, "plate.gcode", {}, {}) == Upload::Result::Rejected);
+
+    const auto lines = split_lines(capture.text());
+    CHECK(has_line_with(lines, {auth, "chunk 1/1", "finished: Rejected", "http=300"}));
+    CHECK(has_line_with(lines, {auth, "chunk 1/1", "finished: Rejected", "http=200", "error_code=18446744073709551615"}));
 }
 
 TEST_CASE("No log line contains the token", "[ElegooCC2Print]")
 {
-    namespace logging = boost::log;
-    using Sink        = logging::sinks::synchronous_sink<logging::sinks::text_ostream_backend>;
-    struct Capture
-    {
-        unsigned previous_level                      = Slic3r::get_logging_level();
-        boost::shared_ptr<std::ostringstream> stream = boost::make_shared<std::ostringstream>();
-        boost::shared_ptr<Sink> sink                 = boost::make_shared<Sink>();
-        Capture()
-        {
-            sink->locked_backend()->add_stream(stream);
-            logging::core::get()->add_sink(sink);
-            // Capture every severity down to trace so debug/info leaks cannot hide behind the default filter.
-            Slic3r::set_logging_level(5);
-        }
-        ~Capture()
-        {
-            Slic3r::set_logging_level(previous_level);
-            logging::core::get()->remove_sink(sink);
-        }
-    } capture;
+    LogCapture capture;
 
     ScopedTemporaryDir temp("elegoo-cc2-log");
     const std::string token_name = std::string("plate-") + test_token + ".gcode";
@@ -477,8 +508,7 @@ TEST_CASE("No log line contains the token", "[ElegooCC2Print]")
     CHECK(Upload::upload(auth, test_token, file, token_name, {}, [] { return true; }) == Upload::Result::Cancelled);
     CHECK(Upload::upload(auth, test_token, temp.path() / "missing.gcode", token_name, {}, {}) == Upload::Result::ReadError);
 
-    capture.sink->flush();
-    const auto log   = capture.stream->str();
+    const auto log   = capture.text();
     const auto lines = split_lines(log);
     CHECK(log.find(test_token) == std::string::npos);
     CHECK(log.find(token_name) == std::string::npos);
