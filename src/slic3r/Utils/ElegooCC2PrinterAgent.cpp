@@ -22,6 +22,7 @@
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/I18N.hpp"
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/system/error_code.hpp>
@@ -588,6 +589,7 @@ std::string slots_changed() { return _u8L("The filament slots changed. Map the f
 std::string unreadable_file() { return _u8L("The G-code file could not be read."); }
 std::string rejected_access_code() { return _u8L("The printer rejected the access code. Check the access code in the printer preset."); }
 std::string unreadable_filaments() { return _u8L("The printer could not read the filament list of the file."); }
+std::string upload_failed() { return _u8L("The upload to the printer failed. Check the connection and try again."); }
 
 // Rounded up, so the session's deadline is never earlier than the caller's.
 std::chrono::milliseconds remaining(Clock::time_point deadline)
@@ -647,6 +649,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     std::shared_ptr<ElegooCC2Session> session;
     bool pushing = true;
     std::string shown_job; // the job of the last status the GUI received: the job a pause, resume or stop is meant for
+    // The CANVAS units of the last filament read at use_printer_agents on that returned true: what the print dialog
+    // mapped from. A Print takes it when it begins.
+    std::optional<std::vector<CanvasUnit>> dialog_canvas;
     std::set<CommandKey> commands_in_flight;
     std::vector<std::future<void>> commands;
     std::condition_variable timer_wake;
@@ -990,24 +995,30 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         session_mode = on;
     }
 
+    // GUI thread or job thread: whether live is still the agent's session. Released, shut down or replaced, it will
+    // not answer again.
+    bool is_live(const ElegooCC2Session& live)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return session.get() == &live;
+    }
+
     // The job thread of a Print (start) or Send. The job owns this state and the session through the caller's
     // shared_ptr and its own, so releasing the agent ends the job with an error rather than freeing what it uses.
-    // dialog is the CANVAS read the print dialog mapped from, taken when the job began.
-    int run_job(const PrintParams& params,
-                const OnUpdateStatusFn& update_fn,
-                const WasCancelledFn& cancel_fn,
-                const std::optional<std::vector<CanvasUnit>>& dialog,
-                bool start)
+    int run_job(const PrintParams& params, const OnUpdateStatusFn& update_fn, const WasCancelledFn& cancel_fn, bool start)
     {
         std::shared_ptr<ElegooCC2Session> live;
         std::string device;
         Target printer;
+        // The CANVAS read the print dialog mapped from, as the job begins.
+        std::optional<std::vector<CanvasUnit>> dialog;
         bool mode = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             live    = session;
             device  = dev_id;
             printer = target;
+            dialog  = dialog_canvas;
             mode    = session_mode;
         }
         // Outside session mode (use_printer_agents off) the agent answers as in PR-1.
@@ -1032,7 +1043,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             // Every step that may follow a written start catches its own errors, so the print did not start.
             BOOST_LOG_TRIVIAL(error) << "Elegoo CC2 " << job << " failed: " << e.what();
             if (update_fn)
-                update_fn(PrintingStageERROR, BAMBU_NETWORK_ERR_SEND_MSG_FAILED, _u8L("The printer did not start the print."));
+                update_fn(PrintingStageERROR, BAMBU_NETWORK_ERR_SEND_MSG_FAILED,
+                          start ? _u8L("The printer did not start the print.") : upload_failed());
         }
         return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
     }
@@ -1051,13 +1063,56 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             throw JobFailed{not_connected()};
     }
 
-    // An answer the job needs before it starts a print. nullopt when the printer refused it or answered something else.
-    static std::optional<nlohmann::json> call(ElegooCC2Session& live, int method, nlohmann::json params, std::chrono::milliseconds timeout)
+    // The HTTP receiver at the preset's address is the printer the session talks to: the same model and serial number.
+    static void check_receiver(const Target& printer, const std::string& sn)
+    {
+        SystemInfo info;
+        const Error error = read_system_info(printer, info);
+        if (error == Error::Unauthorized)
+            throw JobFailed{rejected_access_code()};
+        if (error == Error::NotCC2 || (error == Error::None && info.sn != sn))
+            // TRN The address in the printer preset now answers as another printer than the one Orca is connected to.
+            throw JobFailed{_u8L("The printer at the preset address is not the connected printer.")};
+        if (error != Error::None)
+            throw JobFailed{not_answered()};
+    }
+
+    // Nothing is sent while a Print would not start, or while the printer prints a file of this name or one whose name
+    // it does not report.
+    static void check_state(const ElegooCC2Status& status, bool start, const std::string& name)
+    {
+        if (status.start_allowed())
+            return;
+        if (start)
+            throw JobFailed{printer_printing()};
+        const std::string active = status.job_filename();
+        if (active == name)
+            throw JobFailed{_u8L("A file with this name is printing on the printer.")};
+        if (active.empty())
+            throw JobFailed{printer_printing()};
+    }
+
+    // Print passes the project name, Send the project name with .gcode.3mf: both upload <project name>.gcode with every
+    // dot of the project name kept.
+    static std::string upload_name(const PrintParams& params)
+    {
+        std::string name = params.project_name.empty() ? params.filename : params.project_name;
+        if (!boost::iends_with(name, ".gcode.3mf"))
+            name += ".gcode.3mf";
+        return PrinterAgentJob::upload_file_name(name);
+    }
+
+    // An answer the job needs before it starts a print. nullopt when the printer refused it or answered something else,
+    // and with timeout_refused also when it did not answer in time.
+    static std::optional<nlohmann::json> call(
+        ElegooCC2Session& live, int method, nlohmann::json params, std::chrono::milliseconds timeout, bool timeout_refused = false)
     {
         try {
             return live.rpc(method, std::move(params), timeout).get();
         } catch (const ElegooCC2Session::Timeout&) {
-            throw JobFailed{not_answered()};
+            if (!timeout_refused)
+                throw JobFailed{not_answered()};
+            BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 job: method " << method << " not answered";
         } catch (const ElegooCC2Session::PrinterError& e) {
             BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 job: method " << method << " refused, error code " << e.error_code;
         } catch (const ElegooCC2Session::BadReply&) {
@@ -1069,9 +1124,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     }
 
     // The printer's status from a full status read now, in the generation the job began in.
-    ElegooCC2Status fresh_status(ElegooCC2Session& live, std::uint64_t gen) const
+    static ElegooCC2Status fresh_status(ElegooCC2Session& live, std::uint64_t gen, std::chrono::milliseconds timeout)
     {
-        if (!call(live, 1002, nlohmann::json::object(), timings.rpc_default))
+        if (!call(live, 1002, nlohmann::json::object(), timeout))
             throw JobFailed{not_answered()};
         if (live.generation() != gen)
             throw JobFailed{not_connected()};
@@ -1108,14 +1163,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         const auto size = boost::filesystem::file_size(gcode->path(), ec);
         if (ec)
             throw JobFailed{unreadable_file()};
-        const std::string name = PrinterAgentJob::upload_file_name(params.project_name.empty() ? params.filename : params.project_name);
+        const std::string name = upload_name(params);
 
-        // Nothing is sent while the printer is busy or would have to overwrite the file it prints.
-        const ElegooCC2Status before = fresh_status(*live, gen);
-        if (start && !before.start_allowed())
-            throw JobFailed{printer_printing()};
-        if (!before.start_allowed() && before.job_filename() == name)
-            throw JobFailed{_u8L("A file with this name is printing on the printer.")};
+        check_state(fresh_status(*live, gen, timings.rpc_default), start, name);
         const auto storage   = call(*live, 1048, {{"storage_media", "local"}}, timings.rpc_default);
         const auto available = storage ? free_storage(*storage) : std::nullopt;
         if (!available)
@@ -1125,26 +1175,47 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (cancelled())
             throw JobCancelled{};
 
+        std::optional<std::string> refusal;
+        bool first_chunk = true;
         const auto uploaded = ElegooCC2Upload::upload(
             authority(printer), printer.token, gcode->path(), name,
             [&](int percent) {
                 if (update_fn)
                     update_fn(PrintingStageUpload, percent, std::to_string(percent) + "%");
             },
-            // A new generation may be another printer at the same address.
-            [&] { return cancelled() || live->generation() != gen; });
+            [&] {
+                // A new generation may be another printer at the same address.
+                if (cancelled() || live->generation() != gen)
+                    return true;
+                if (!std::exchange(first_chunk, false))
+                    return false;
+                // Right before the first chunk, after the slow reads and the checksum: the printer's state again, and
+                // the HTTP receiver at the preset's address must be the printer the session talks to.
+                try {
+                    check_state(live->status_snapshot(), start, name);
+                    check_receiver(printer, sn);
+                } catch (const JobFailed& failure) {
+                    refusal = failure.message;
+                    return true;
+                }
+                return live->generation() != gen;
+            });
         switch (uploaded) {
         case ElegooCC2Upload::Result::Ok: break;
         case ElegooCC2Upload::Result::Unauthorized: throw JobFailed{rejected_access_code()};
         case ElegooCC2Upload::Result::Rejected: throw JobFailed{_u8L("The printer refused the file.")};
-        case ElegooCC2Upload::Result::NetworkError:
-            throw JobFailed{_u8L("The upload to the printer failed. Check the connection and try again.")};
+        case ElegooCC2Upload::Result::NetworkError: throw JobFailed{upload_failed()};
         case ElegooCC2Upload::Result::ReadError: throw JobFailed{unreadable_file()};
         case ElegooCC2Upload::Result::Cancelled:
+            if (refusal)
+                throw JobFailed{*refusal};
             if (cancelled())
                 throw JobCancelled{};
             throw JobFailed{not_connected()};
         }
+        // The connection may have changed during the last chunk.
+        if (live->generation() != gen)
+            throw JobFailed{not_connected()};
         if (start)
             start_print(*live, gen, sn, name, params, cancelled, dialog);
     }
@@ -1155,34 +1226,62 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                      const std::string& name,
                      const PrintParams& params,
                      const std::function<bool()>& cancelled,
-                     const std::optional<std::vector<CanvasUnit>>& dialog) const
+                     const std::optional<std::vector<CanvasUnit>>& dialog)
     {
-        // The printer files a large upload (status 11) before it can start it.
+        // The printer files a large upload (status 11) before it can start it. Each read and wait fits in what is left
+        // of the limit, and an answer that comes after it does not count.
         const auto filed_by = Clock::now() + timings.file_sending_limit;
-        ElegooCC2Status status = fresh_status(live, gen);
+        const auto budget   = [&] { return std::min(timings.rpc_default, remaining(filed_by)); };
+        ElegooCC2Status status = fresh_status(live, gen, budget());
         while (status.raw_status() == 11) {
-            if (Clock::now() >= filed_by)
-                throw JobFailed{not_answered()};
+            if (!is_live(live))
+                throw JobFailed{not_connected()};
             if (cancelled())
                 throw JobCancelled{};
-            std::this_thread::sleep_for(timings.file_sending_poll);
-            status = fresh_status(live, gen);
+            std::this_thread::sleep_for(std::min(timings.file_sending_poll, remaining(filed_by)));
+            status = fresh_status(live, gen, budget());
         }
+        if (Clock::now() >= filed_by)
+            throw JobFailed{not_answered()};
         if (!status.start_allowed())
             throw JobFailed{printer_printing()};
         const std::string uuid = status.job_uuid();
 
-        const auto details = call(live, 1046, {{"storage_media", "local"}, {"filename", name}}, timings.rpc_default);
-        if (!details)
+        const auto details             = call(live, 1046, {{"storage_media", "local"}, {"filename", name}}, timings.rpc_default);
+        const nlohmann::json color_map = details ? details->value("color_map", nlohmann::json()) : nlohmann::json();
+        if (!ElegooCC2Start::file_filaments(color_map))
             throw JobFailed{unreadable_filaments()};
-        const auto canvas_answer = call(live, 2005, nlohmann::json::object(), timings.rpc_default);
+
+        // A missing mesh (1026) allows exactly one more start, which levels the bed first.
+        for (const bool force_leveling : {false, true})
+            if (send_start(live, gen, sn, uuid, name, params, checked_plan(live, gen, uuid, color_map, params, dialog, cancelled),
+                           force_leveling))
+                return;
+    }
+
+    // Every condition of a start, read again before each 1020: the job is not cancelled, the printer may still start on
+    // the job and connection the start was planned for, and the slots the dialog mapped still hold what it showed.
+    ElegooCC2Start::SlotPlan checked_plan(ElegooCC2Session& live,
+                                          std::uint64_t gen,
+                                          const std::string& uuid,
+                                          const nlohmann::json& color_map,
+                                          const PrintParams& params,
+                                          const std::optional<std::vector<CanvasUnit>>& dialog,
+                                          const std::function<bool()>& cancelled)
+    {
+        if (cancelled())
+            throw JobCancelled{};
+        const ElegooCC2Status status = fresh_status(live, gen, timings.rpc_default);
+        if (!status.start_allowed() || status.job_uuid() != uuid)
+            throw JobFailed{printer_printing()};
+        // Slots that cannot be read now cannot be shown to hold what the dialog mapped.
+        const auto canvas_answer = call(live, 2005, nlohmann::json::object(), timings.rpc_default, true);
         std::vector<CanvasUnit> now;
         const Error read = canvas_answer ? parse_canvas_info(*canvas_answer, now) : Error::BadResponse;
         if (read != Error::None && read != Error::NoCanvas)
             throw JobFailed{slots_changed()};
         ElegooCC2Start::SlotPlan plan;
-        switch (ElegooCC2Start::plan_slots(details->value("color_map", nlohmann::json()),
-                                           read == Error::None ? std::optional<std::vector<CanvasUnit>>(now) : std::nullopt,
+        switch (ElegooCC2Start::plan_slots(color_map, read == Error::None ? std::optional<std::vector<CanvasUnit>>(now) : std::nullopt,
                                            params.task_use_ams, PrinterAgentJob::parse_ams_mapping(params.ams_mapping), plan)) {
         case ElegooCC2Start::MapError::None: break;
         case ElegooCC2Start::MapError::BadFile: throw JobFailed{unreadable_filaments()};
@@ -1193,55 +1292,50 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (plan.use_canvas && (!dialog || !ElegooCC2Start::mapped_from(plan, params.ams_mapping_info, *dialog) ||
                                 !ElegooCC2Start::slots_unchanged(plan, *dialog, now)))
             throw JobFailed{slots_changed()};
-
-        // The last check before the write; the session checks the generation and the job again where it queues it.
-        if (live.generation() != gen || live.sn() != sn)
-            throw JobFailed{not_connected()};
-        status = live.status_snapshot();
-        if (!status.start_allowed() || status.job_uuid() != uuid)
-            throw JobFailed{printer_printing()};
-        if (cancelled())
-            throw JobCancelled{};
-        send_start(live, gen, sn, uuid, name, params, plan);
+        return plan;
     }
 
-    // Writes the start once; a missing mesh (1026) allows exactly one more start that levels the bed first. After a
-    // write without an answer the start is never written again: the status tells whether it began.
-    void send_start(ElegooCC2Session& live,
+    // Writes one start; false when the printer has no bed mesh (1026). Where it is queued the session checks the
+    // generation, the job and that the printer may start. A start that was never queued ends the job; after one that
+    // was, without an answer, the start is never written again: the status tells whether it began.
+    bool send_start(ElegooCC2Session& live,
                     std::uint64_t gen,
                     const std::string& sn,
                     const std::string& uuid,
                     const std::string& name,
                     const PrintParams& params,
-                    const ElegooCC2Start::SlotPlan& plan) const
+                    const ElegooCC2Start::SlotPlan& plan,
+                    bool force_leveling)
     {
-        for (const bool force_leveling : {false, true}) {
-            ElegooCC2Session::Guard guard{gen, uuid, Clock::now() + timings.rpc_start};
-            guard.allow_empty_job = true;
-            try {
-                static_cast<void>(live.rpc(1020, ElegooCC2Start::start_params(name, params, plan, force_leveling), timings.rpc_start, guard).get());
-                return;
-            } catch (const ElegooCC2Session::Stale&) {
-                // Nothing was written: another job or connection came first.
-                throw JobFailed{printer_printing()};
-            } catch (const ElegooCC2Session::PrinterError& e) {
-                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 start refused, error code " << e.error_code;
-                if (e.error_code == 1026 && !force_leveling)
-                    continue;
-                throw JobFailed{_u8L("The printer did not start the print.")};
-            } catch (const std::exception& e) {
-                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 start not confirmed: " << e.what();
-                confirm_start(live, sn, uuid, name);
-                return;
-            }
+        const ElegooCC2Session::Guard guard{gen, uuid, Clock::now() + timings.rpc_start, true};
+        try {
+            static_cast<void>(
+                live.rpc(1020, ElegooCC2Start::start_params(name, params, plan, force_leveling), timings.rpc_start, guard).get());
+            return true;
+        } catch (const ElegooCC2Session::Stale&) {
+            throw JobFailed{live.generation() != gen ? not_connected() : printer_printing()};
+        } catch (const ElegooCC2Session::Expired&) {
+            throw JobFailed{not_answered()};
+        } catch (const ElegooCC2Session::NotSent&) {
+            throw JobFailed{not_connected()};
+        } catch (const ElegooCC2Session::PrinterError& e) {
+            BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 start refused, error code " << e.error_code;
+            if (e.error_code == 1026 && !force_leveling)
+                return false;
+            throw JobFailed{_u8L("The printer did not start the print.")};
+        } catch (const std::exception& e) {
+            BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 start not confirmed: " << e.what();
+            confirm_start(live, sn, uuid, name);
+            return true;
         }
     }
 
-    // The answer to a written start is unknown: it began when the same printer runs a new job of our file.
-    void confirm_start(ElegooCC2Session& live, const std::string& sn, const std::string& uuid, const std::string& name) const
+    // The answer to a written start is unknown: it began when the same printer runs a new job of our file. A session
+    // that is no longer the agent's never answers again, so the wait ends with it.
+    void confirm_start(ElegooCC2Session& live, const std::string& sn, const std::string& uuid, const std::string& name)
     {
         const auto until = Clock::now() + timings.outcome_limit;
-        for (;;) {
+        while (is_live(live)) {
             try {
                 static_cast<void>(live.rpc(1002, nlohmann::json::object(), std::min(timings.rpc_default, remaining(until))).get());
                 const ElegooCC2Status status = live.status_snapshot();
@@ -1251,11 +1345,12 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             } catch (const std::exception&) {
                 // No answer or a reconnect: ask again until the limit.
             }
-            // TRN Shown when the answer to a print start was lost: the print may or may not have started.
             if (Clock::now() + timings.outcome_poll >= until)
-                throw JobFailed{_u8L("The printer did not confirm the start. Check the printer before printing again.")};
+                break;
             std::this_thread::sleep_for(timings.outcome_poll);
         }
+        // TRN Shown when the answer to a print start was lost: the print may or may not have started.
+        throw JobFailed{_u8L("The printer did not confirm the start. Check the printer before printing again.")};
     }
 };
 
@@ -1301,8 +1396,8 @@ std::optional<std::string> ElegooCC2PrinterAgent::job_command(const std::string&
 
 std::optional<std::vector<ElegooCC2PrinterAgent::CanvasUnit>> ElegooCC2PrinterAgent::dialog_canvas() const
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    return m_dialog_canvas;
+    std::lock_guard<std::mutex> lock(m_shared->mutex);
+    return m_shared->dialog_canvas;
 }
 
 std::shared_ptr<ElegooCC2Session> ElegooCC2PrinterAgent::session() const
@@ -1430,14 +1525,14 @@ int ElegooCC2PrinterAgent::start_local_print_with_record(PrintParams, OnUpdateSt
 int ElegooCC2PrinterAgent::start_send_gcode_to_sdcard(PrintParams params, OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn, OnWaitFn)
 {
     const auto shared = m_shared;
-    return shared->run_job(params, update_fn, cancel_fn, dialog_canvas(), false);
+    return shared->run_job(params, update_fn, cancel_fn, false);
 }
 
 // Runs on the job thread, like Send.
 int ElegooCC2PrinterAgent::start_local_print(PrintParams params, OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn)
 {
     const auto shared = m_shared;
-    return shared->run_job(params, update_fn, cancel_fn, dialog_canvas(), true);
+    return shared->run_job(params, update_fn, cancel_fn, true);
 }
 
 int ElegooCC2PrinterAgent::start_sdcard_print(PrintParams, OnUpdateStatusFn, WasCancelledFn) { return ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED; }
@@ -1524,8 +1619,8 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
         }
     }
     if (error == Error::None) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_dialog_canvas = std::move(units);
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        m_shared->dialog_canvas = std::move(units);
         return true;
     }
     BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 filament sync through the session failed: " << error_name(error);
@@ -1537,8 +1632,8 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
 bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode /*sync_mode*/)
 {
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_dialog_canvas.reset();
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        m_shared->dialog_canvas.reset();
     }
     if (m_shared->read_flag())
         return fetch_from_session(dev_id);

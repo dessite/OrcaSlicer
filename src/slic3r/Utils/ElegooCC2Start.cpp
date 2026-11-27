@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -24,18 +25,22 @@ using CanvasUnit = ElegooCC2PrinterAgent::CanvasUnit;
 
 bool loaded(const CanvasTray& tray) { return tray.status == 1 || tray.status == 2; }
 
-// "#RRGGBB" from the printer and "RRGGBBAA" from the print dialog as upper-case RRGGBB; nullopt for anything else.
-std::optional<std::string> rgb(const std::string& colour)
+// "#RRGGBB" from the printer and "RRGGBBAA" from the print dialog as upper-case RRGGBBAA, alpha included: a transparent
+// placeholder is not black. nullopt for anything else, an empty colour among them.
+std::optional<std::string> rgba(const std::string& colour)
 {
     std::string hex = !colour.empty() && colour.front() == '#' ? colour.substr(1) : colour;
     if ((hex.size() != 6 && hex.size() != 8) || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
         return std::nullopt;
-    hex.resize(6);
+    if (hex.size() == 6)
+        hex += "FF";
     for (char& c : hex)
         if (c >= 'a' && c <= 'f')
             c = static_cast<char>(c - 'a' + 'A');
     return hex;
 }
+
+bool in_canvas(int tray) { return tray >= 0 && tray <= 3; }
 
 std::optional<int> non_negative_int(const nlohmann::json& value)
 {
@@ -51,6 +56,21 @@ std::optional<int> non_negative_int(const nlohmann::json& value)
 
 } // namespace
 
+std::optional<std::vector<int>> file_filaments(const nlohmann::json& color_map)
+{
+    if (!color_map.is_array() || color_map.empty())
+        return std::nullopt;
+    std::vector<int> filaments;
+    std::set<int> seen;
+    for (const auto& entry : color_map) {
+        const auto t = entry.is_object() && entry.contains("t") ? non_negative_int(entry.at("t")) : std::nullopt;
+        if (!t || !seen.insert(*t).second)
+            return std::nullopt;
+        filaments.push_back(*t);
+    }
+    return filaments;
+}
+
 std::string plate_side(const std::string& task_bed_type)
 {
     // Side B is the smooth low-temperature side of the CC2 plate, side A the textured high-temperature one.
@@ -63,17 +83,10 @@ MapError plan_slots(const nlohmann::json& color_map,
                     const std::optional<std::vector<int>>& ams_mapping,
                     SlotPlan& out)
 {
-    out = {};
-    if (!color_map.is_array() || color_map.empty())
+    out                  = {};
+    const auto filaments = file_filaments(color_map);
+    if (!filaments)
         return MapError::BadFile;
-    std::vector<int> filaments;
-    std::set<int> seen;
-    for (const auto& entry : color_map) {
-        const auto t = entry.is_object() && entry.contains("t") ? non_negative_int(entry.at("t")) : std::nullopt;
-        if (!t || !seen.insert(*t).second)
-            return MapError::BadFile;
-        filaments.push_back(*t);
-    }
 
     // No CANVAS confirmed and none chosen in the dialog: the printer feeds from its external spool.
     if (!canvas && !task_use_ams)
@@ -82,11 +95,11 @@ MapError plan_slots(const nlohmann::json& color_map,
         return MapError::NeedsRemap;
 
     SlotPlan plan{true, {}};
-    for (const int t : filaments) {
+    for (const int t : *filaments) {
         if (static_cast<std::size_t>(t) >= ams_mapping->size())
             return MapError::NeedsRemap;
         const int tray = (*ams_mapping)[static_cast<std::size_t>(t)];
-        if (tray < 0 || tray > 3 || !loaded(canvas->front()[static_cast<std::size_t>(tray)]))
+        if (!in_canvas(tray) || !loaded(canvas->front()[static_cast<std::size_t>(tray)]))
             return MapError::NeedsRemap;
         plan.t_to_tray.emplace_back(t, tray);
     }
@@ -103,14 +116,14 @@ bool mapped_from(const SlotPlan& plan, const std::string& ams_mapping_info, cons
         return false;
     return std::all_of(plan.t_to_tray.begin(), plan.t_to_tray.end(), [&](const std::pair<int, int>& slot) {
         const auto [t, tray] = slot;
-        if (static_cast<std::size_t>(t) >= info.size() || !info[t].is_object())
+        if (!in_canvas(tray) || t < 0 || static_cast<std::size_t>(t) >= info.size() || !info[t].is_object())
             return false;
         const auto& entry = info[t];
         const auto ams    = entry.contains("ams") ? non_negative_int(entry.at("ams")) : std::nullopt;
         const auto target = entry.contains("targetColor") && entry.at("targetColor").is_string() ?
-                                rgb(entry.at("targetColor").get<std::string>()) :
+                                rgba(entry.at("targetColor").get<std::string>()) :
                                 std::nullopt;
-        const auto colour = rgb(snapshot.front()[static_cast<std::size_t>(tray)].color);
+        const auto colour = rgba(snapshot.front()[static_cast<std::size_t>(tray)].color);
         return ams == tray && target && target == colour;
     });
 }
@@ -122,10 +135,12 @@ bool slots_unchanged(const SlotPlan& plan, const std::vector<CanvasUnit>& at_dia
     if (at_dialog.empty() || now.empty())
         return false;
     return std::all_of(plan.t_to_tray.begin(), plan.t_to_tray.end(), [&](const std::pair<int, int>& slot) {
+        if (!in_canvas(slot.second))
+            return false;
         const CanvasTray& before = at_dialog.front()[static_cast<std::size_t>(slot.second)];
         const CanvasTray& after  = now.front()[static_cast<std::size_t>(slot.second)];
-        const auto colour        = rgb(before.color);
-        return loaded(before) && loaded(after) && before.type == after.type && colour && colour == rgb(after.color);
+        const auto colour        = rgba(before.color);
+        return loaded(before) && loaded(after) && before.type == after.type && colour && colour == rgba(after.color);
     });
 }
 

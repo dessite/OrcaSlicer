@@ -27,6 +27,10 @@ struct SlotPlan
 
 enum class MapError { None, BadFile, NeedsRemap };
 
+// The filament indices t of the printer's filament list of a file (color_map of 1046), in order; nullopt when the list
+// is empty, malformed or repeats a filament.
+std::optional<std::vector<int>> file_filaments(const nlohmann::json& color_map);
+
 // color_map from the file details (1046), canvas from a fresh CANVAS read (2005; nullopt when the printer has no CANVAS
 // connected), task_use_ams and the parsed ams_mapping from the print dialog. BadFile: the printer's filament list of the
 // file is empty, malformed or repeats a filament. NeedsRemap: the mapping does not fit the printer as it is now.

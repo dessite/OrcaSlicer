@@ -171,8 +171,6 @@ private:
 
     mutable std::mutex m_mutex;
     std::string m_selected_machine;
-    // A Print takes this read when it begins and checks it against the dialog's mapping before the start.
-    std::optional<std::vector<CanvasUnit>> m_dialog_canvas;
 };
 
 } // namespace Slic3r

@@ -30,6 +30,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -672,6 +673,12 @@ TEST_CASE("A filament list that is empty, negative or repeated is a bad file", "
     Start::SlotPlan plan;
     CHECK(Start::plan_slots(nlohmann::json::parse(bad), canvas_with({"#FF0000"}), true, std::vector<int>{0, 0}, plan) ==
           Start::MapError::BadFile);
+    CHECK_FALSE(Start::file_filaments(nlohmann::json::parse(bad)));
+}
+
+TEST_CASE("The filaments of a file are its color_map indices in order", "[ElegooCC2Print]")
+{
+    CHECK(Start::file_filaments(color_map({3, 0, 2})) == std::vector<int>{3, 0, 2});
 }
 
 TEST_CASE("Slots compare by type and colour where the file uses them", "[ElegooCC2Print]")
@@ -689,6 +696,12 @@ TEST_CASE("Slots compare by type and colour where the file uses them", "[ElegooC
     CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, retyped));
     CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, canvas_with({"#FF0000", "#00FF00", "", "#FFFFFF"})));
     CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, {}));
+    // A transparent placeholder is not black, and a tray outside the CANVAS is never unchanged.
+    auto placeholder        = at_dialog;
+    placeholder[0][0].color = "00000000";
+    CHECK_FALSE(Start::slots_unchanged(Start::SlotPlan{true, {{0, 0}}}, canvas_with({"#000000"}), placeholder));
+    CHECK_FALSE(Start::slots_unchanged(Start::SlotPlan{true, {{0, 4}}}, at_dialog, at_dialog));
+    CHECK_FALSE(Start::slots_unchanged(Start::SlotPlan{true, {{0, -1}}}, at_dialog, at_dialog));
 }
 
 TEST_CASE("The dialog's mapping info must name the colours of the snapshot it mapped from", "[ElegooCC2Print]")
@@ -706,4 +719,8 @@ TEST_CASE("The dialog's mapping info must name the colours of the snapshot it ma
     CHECK_FALSE(Start::mapped_from(plan, "not json", snapshot));
     CHECK_FALSE(Start::mapped_from(plan, info, {}));
     CHECK_FALSE(Start::mapped_from(plan, info, canvas_with({"#FF0000", "", "", ""})));
+    // The dialog's colour carries alpha: a transparent placeholder is not the black PLA in the tray.
+    CHECK_FALSE(Start::mapped_from(Start::SlotPlan{true, {{0, 0}}}, mapping_info({{0, "00000000"}}).dump(), canvas_with({"#000000"})));
+    CHECK(Start::mapped_from(Start::SlotPlan{true, {{0, 0}}}, mapping_info({{0, "000000FF"}}).dump(), canvas_with({"#000000"})));
+    CHECK_FALSE(Start::mapped_from(Start::SlotPlan{true, {{0, 4}}}, mapping_info({{4, "000000FF"}}).dump(), canvas_with({"#000000"})));
 }

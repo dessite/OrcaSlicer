@@ -1023,6 +1023,9 @@ constexpr char agent_dev_id[]  = "cc2-agent";
 constexpr char pause_failed[]  = "The printer did not pause the print.";
 constexpr char not_answered[]  = "The printer did not answer in time.";
 
+nlohmann::json idle_status()
+{ return {{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"print_status", {{"uuid", ""}, {"filename", ""}}}}; }
+
 // A CC2 that the agent reaches over HTTP and MQTT: its script is set before the servers start, the rest is shared with
 // the broker thread under the mutex.
 struct FakePrinter
@@ -1037,6 +1040,12 @@ struct FakePrinter
     // Called on the HTTP thread with the index of each upload chunk; nullopt accepts the chunk.
     std::function<std::optional<HttpServer::Response>(std::size_t)> on_put;
     std::atomic<std::size_t> puts{0};
+    std::atomic<bool> other_serial{false}; // /system/info reports another CC2
+    std::atomic<bool> refuse_token{false}; // /system/info answers 401
+    std::atomic<bool> silent_canvas{false}; // CANVAS reads go unanswered
+    std::atomic<unsigned> filing_reads{0};  // full statuses answered with status 11
+    // After an upload, the second full status is answered this much later, with Idle.
+    std::chrono::milliseconds idle_late{0};
 
     // Guarded by the mutex below. What 1002 reports, the CANVAS (2005), the file's filament list (1046), the storage
     // (1048; nullopt leaves it unanswered) and the answers to 1020 in turn (nullopt leaves one unanswered; none left
@@ -1048,7 +1057,13 @@ struct FakePrinter
     std::optional<nlohmann::json> storage = nlohmann::json{{"internal", {{"total_bytes", 1024000}, {"used_bytes", 1024}}}};
     std::deque<std::optional<nlohmann::json>> start_answers;
     std::optional<nlohmann::json> full_after_upload, full_after_start;
-    std::vector<nlohmann::json> starts; // the params of every 1020
+    // Published as a delta right before the answer to the next storage (1048) or CANVAS (2005) read, once.
+    std::optional<nlohmann::json> delta_on_storage, delta_on_canvas;
+    // Replaces the full status at the next CANVAS read, and the CANVAS at the next start, once.
+    std::optional<nlohmann::json> full_after_canvas, canvas_after_start;
+    std::vector<nlohmann::json> starts;  // the params of every 1020
+    std::vector<nlohmann::json> details; // the params of every 1046
+    unsigned full_reads_since_upload = 0;
 
     std::mutex mutex;
     std::vector<int> methods;           // every requested method, in order
@@ -1079,21 +1094,24 @@ HttpServer::Script printer_http(std::shared_ptr<FakePrinter> printer)
 {
     return [printer](const HttpServer::Request& request, std::size_t index) {
         if (request.method() == boost::beast::http::verb::put) {
+            printer->locked([](FakePrinter& p) {
+                if (p.full_after_upload)
+                    p.full = *p.full_after_upload;
+                p.full_reads_since_upload = 0;
+                return 0;
+            });
             const std::size_t chunk = printer->puts++;
             if (printer->on_put)
                 if (auto answer = printer->on_put(chunk))
                     return std::move(*answer);
-            printer->locked([](FakePrinter& p) {
-                if (p.full_after_upload)
-                    p.full = *p.full_after_upload;
-                return 0;
-            });
             return HttpServer::json_response(boost::beast::http::status::ok, R"({"error_code":0})");
         }
-        const auto status = index < printer->unauthorized_requests ? boost::beast::http::status::unauthorized :
-                                                                     boost::beast::http::status::ok;
+        const auto status = index < printer->unauthorized_requests || printer->refuse_token ? boost::beast::http::status::unauthorized :
+                                                                                              boost::beast::http::status::ok;
         auto body                             = nlohmann::json::parse(cc2_system_info_body);
         body["system_info"]["machine_model"] = printer->machine_model;
+        if (printer->other_serial)
+            body["system_info"]["sn"] = "OTHERSN9";
         HttpServer::Response response{status, 11};
         response.body() = body.dump();
         return response;
@@ -1165,30 +1183,58 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                 }
                 nlohmann::json result = {{"error_code", 0}};
                 switch (method) {
-                case 1002:
+                case 1002: {
                     if (!printer->answer_full)
                         continue;
+                    const auto late = printer->locked([](FakePrinter& p) {
+                        const bool slow = p.idle_late.count() > 0 && ++p.full_reads_since_upload == 2;
+                        return slow ? p.idle_late : std::chrono::milliseconds(0);
+                    });
+                    if (late.count() > 0) {
+                        std::this_thread::sleep_for(late);
+                        printer->locked([](FakePrinter& p) { return p.full = idle_status(); });
+                    }
                     result.update(printer->locked([](FakePrinter& p) { return p.full; }));
+                    if (result["machine_status"].value("status", 0) == 11)
+                        ++printer->filing_reads;
                     break;
+                }
                 case 1046:
                     result["layer"]     = 10;
-                    result["color_map"] = printer->locked([](FakePrinter& p) { return p.color_map; });
+                    result["color_map"] = printer->locked([&](FakePrinter& p) {
+                        p.details.push_back(request.value("params", nlohmann::json::object()));
+                        return p.color_map;
+                    });
                     break;
                 case 1048: {
                     const auto storage = printer->locked([](FakePrinter& p) { return p.storage; });
                     if (!storage)
                         continue;
+                    if (const auto delta = printer->locked([](FakePrinter& p) { return std::exchange(p.delta_on_storage, std::nullopt); }))
+                        publish(root + "api_status", {{"method", 6000}, {"id", ++delta_id}, {"result", *delta}});
                     result.update(*storage);
                     break;
                 }
-                case 2005:
+                case 2005: {
+                    if (printer->silent_canvas)
+                        continue;
+                    const auto delta = printer->locked([](FakePrinter& p) {
+                        if (p.full_after_canvas)
+                            p.full = *std::exchange(p.full_after_canvas, std::nullopt);
+                        return std::exchange(p.delta_on_canvas, std::nullopt);
+                    });
+                    if (delta)
+                        publish(root + "api_status", {{"method", 6000}, {"id", ++delta_id}, {"result", *delta}});
                     result = printer->refuse_canvas ? nlohmann::json{{"error_code", 1}} : printer->locked([](FakePrinter& p) { return p.canvas; });
                     break;
+                }
                 case 1020: {
                     const auto answer = printer->locked([&](FakePrinter& p) {
                         p.starts.push_back(request.value("params", nlohmann::json::object()));
                         if (p.full_after_start)
                             p.full = *p.full_after_start;
+                        if (p.canvas_after_start)
+                            p.canvas = *std::exchange(p.canvas_after_start, std::nullopt);
                         std::optional<nlohmann::json> next = nlohmann::json{{"error_code", 0}};
                         if (!p.start_answers.empty()) {
                             next = p.start_answers.front();
@@ -1289,15 +1335,17 @@ struct AgentRig
     std::shared_ptr<std::atomic<bool>> flag      = std::make_shared<std::atomic<bool>>(true);
     std::shared_ptr<std::atomic<unsigned>> flag_reads = std::make_shared<std::atomic<unsigned>>(0);
     std::vector<std::string> tokens              = {"tok"}; // what the preset holds at each lookup; empty: no CC2 preset
+    std::optional<std::string> target_port;                   // the preset's HTTP port; nullopt: the fake printer's
     unsigned resolves                            = 0;
     std::vector<std::tuple<int, std::string, std::string>> connects;
     std::vector<nlohmann::json> messages;
     std::vector<std::pair<const Slic3r::MachineObject*, std::string>> notes;
     std::unique_ptr<ElegooCC2PrinterAgent> agent;
 
-    explicit AgentRig(std::shared_ptr<FakePrinter> p = std::make_shared<FakePrinter>(),
-                      unsigned connections             = 1,
-                      std::chrono::milliseconds check = 10s)
+    explicit AgentRig(std::shared_ptr<FakePrinter> p                         = std::make_shared<FakePrinter>(),
+                      unsigned connections                                   = 1,
+                      std::chrono::milliseconds check                        = 10s,
+                      std::function<void(Slic3r::ElegooCC2Timings&)> tune = {})
         : printer(p), http(printer_http(p)), broker(printer_broker(p), FakeMqttBroker::Handshake::Accept, connections)
     {
         auto timings           = std::make_shared<Slic3r::ElegooCC2Timings>();
@@ -1313,13 +1361,15 @@ struct AgentRig
         timings->file_sending_limit = 1s;
         timings->outcome_poll       = 10ms;
         timings->outcome_limit      = 600ms;
+        if (tune)
+            tune(*timings);
 
         ElegooCC2PrinterAgent::TestConnection connection;
         connection.resolve = [this](const std::string& dev_id) -> std::optional<ElegooCC2PrinterAgent::Target> {
             if (tokens.empty())
                 return std::nullopt;
             const std::string token = tokens[std::min<std::size_t>(resolves++, tokens.size() - 1)];
-            return ElegooCC2PrinterAgent::Target{dev_id, "127.0.0.1", http.port(), token};
+            return ElegooCC2PrinterAgent::Target{dev_id, "127.0.0.1", target_port.value_or(http.port()), token};
         };
         connection.mqtt_port  = broker.port();
         connection.timings    = timings;
@@ -1362,6 +1412,8 @@ struct AgentRig
     bool connected() { return pump([&] { return !connects.empty() && !messages.empty(); }); }
     int send(const nlohmann::json& envelope, const std::string& dev_id = agent_dev_id)
     { return agent->send_message_to_printer(dev_id, envelope.dump(), 1, 0); }
+    // The session has no live generation: a pushall then fails without a status to deliver.
+    bool session_down() { return send({{"pushing", {{"command", "pushall"}}}}) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED; }
     // Waits until the session has applied a delta the GUI has not been shown yet.
     void hidden_delta(nlohmann::json result)
     {
@@ -2243,44 +2295,68 @@ TEST_CASE("Another refusal of 1020 ends the job without a retry", "[ElegooCC2Pri
 
 TEST_CASE("A lost answer to 1020 is resolved from status without a second start", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
-    const bool started = GENERATE(true, false);
-    CAPTURE(started);
+    // Only a new job of our file counts: not the old (empty) job, not another file, not an idle printer.
+    const int after = GENERATE(0, 1, 2, 3);
+    CAPTURE(after);
+    const nlohmann::json statuses[] = {printer_status(2, 2075, "job-new", upload_name), idle, printer_status(2, 2075, "job-new", "other.gcode"),
+                                       printer_status(2, 2075, "", upload_name)};
     ScopedTemporaryDir dir("cc2-print");
     auto printer              = idle_printer();
     printer->start_answers    = {std::nullopt};
-    printer->full_after_start = started ? printer_status(2, 2075, "job-new", upload_name) : idle;
+    printer->full_after_start = statuses[after];
     AgentRig rig(printer);
     REQUIRE(dialog_ready(rig));
+    const auto params = print_params(project(dir.path()));
 
-    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    const auto run = run_job(*rig.agent, params, true);
     CHECK(starts(*rig.printer).size() == 1);
-    if (started) {
+    if (after == 0) {
         CHECK(run.result == BAMBU_NETWORK_SUCCESS);
         CHECK(run.errors().empty());
     } else {
         CHECK(run.errors() == std::vector<std::string>{unconfirmed});
+    }
+    if (after == 1) {
+        // The printer started after all. Printing again, as the GUI's generic failure text suggests, is refused
+        // before any upload.
+        rig.printer->locked([](FakePrinter& p) { return p.full = printer_status(2, 2075, "job-new", upload_name); });
+        const auto again = run_job(*rig.agent, params, true);
+        CHECK(again.errors() == std::vector<std::string>{printing});
+        CHECK(rig.printer->puts == 1);
     }
     rig.finish();
 }
 
 TEST_CASE("A session lost during upload aborts before 1020", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
+    // Print with two chunks stops before the second; Send with one chunk fails after it.
+    const bool start = GENERATE(true, false);
+    CAPTURE(start);
     ScopedTemporaryDir dir("cc2-print");
-    auto printer    = idle_printer();
-    printer->on_put = [p = printer.get()](std::size_t chunk) -> std::optional<HttpServer::Response> {
-        // The session drops at its next packet; the first chunk is accepted once the connection is gone.
+    auto printer     = idle_printer();
+    printer->storage = nlohmann::json{{"internal", {{"total_bytes", 8 * 1048576}, {"used_bytes", 0}}}};
+    auto released    = std::make_shared<std::atomic<bool>>(false);
+    // The first chunk drops the session and is accepted only once the test saw the session go down.
+    printer->on_put = [p = printer.get(), released](std::size_t chunk) -> std::optional<HttpServer::Response> {
         if (chunk == 0) {
             p->drop = true;
-            until([&] { return p->closed > 0; });
+            until([&] { return released->load(); });
         }
         return std::nullopt;
     };
-    printer->storage = nlohmann::json{{"internal", {{"total_bytes", 8 * 1048576}, {"used_bytes", 0}}}};
     AgentRig rig(printer, 2);
     REQUIRE(dialog_ready(rig));
+    const auto params = print_params(project(dir.path(), {1}, start ? 1048577 : 64));
 
-    // Two chunks, so the upload looks at the session again before the second.
-    const auto run = run_job(*rig.agent, print_params(project(dir.path(), {1}, 1048577)), true);
+    JobRun run;
+    std::thread job([&] { run = run_job(*rig.agent, params, start); });
+    const bool uploading = until([&] { return rig.printer->puts == 1; });
+    const bool down      = until([&] { return rig.session_down(); });
+    *released            = true;
+    job.join();
+
+    REQUIRE(uploading);
+    REQUIRE(down);
     CHECK(run.errors() == std::vector<std::string>{not_connected});
     CHECK(rig.printer->puts == 1);
     CHECK(starts(*rig.printer).empty());
@@ -2364,7 +2440,7 @@ TEST_CASE("A second Print on the same printer is refused while one runs", "[Eleg
     JobRun first;
     std::thread job([&] { first = run_job(*rig.agent, params, true); });
     // The first job waits for the printer to file its upload.
-    const bool waiting = until([&] { return rig.printer->puts == 1; });
+    const bool waiting = until([&] { return rig.printer->filing_reads > 0; });
     const auto second  = run_job(*rig.agent, params, true);
     rig.printer->locked([](FakePrinter& p) { return p.full = idle; });
     job.join();
@@ -2515,17 +2591,315 @@ TEST_CASE("Releasing the agent while a job waits does not free the session under
 
     JobRun run;
     std::thread job([&] { run = run_job(*rig.agent, params, true); });
-    // Once the printer files the upload, the job polls its status.
-    const bool waiting = until([&] { return rig.printer->puts == 1; });
-    const auto polls   = rig.printer->count(1002);
-    const bool polling = until([&] { return rig.printer->count(1002) > polls; });
+    // The job polls the status while the printer files the upload.
+    const bool waiting = until([&] { return rig.printer->filing_reads > 0; });
     rig.agent.reset();
     job.join();
 
     REQUIRE(waiting);
-    REQUIRE(polling);
     CHECK(run.result != BAMBU_NETWORK_SUCCESS);
     CHECK(run.errors() == std::vector<std::string>{not_connected});
     CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+namespace {
+constexpr char not_this_printer[] = "The printer at the preset address is not the connected printer.";
+} // namespace
+
+TEST_CASE("The upload goes only to the printer the session is connected to", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const bool start = GENERATE(true, false);
+    CAPTURE(start);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    // Another CC2 answers HTTP at the preset's address now.
+    rig.printer->other_serial = true;
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), start);
+    CHECK(run.errors() == std::vector<std::string>{not_this_printer});
+    CHECK(rig.printer->puts == 0);
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("An access code the receiver refuses stops the job before the upload", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    rig.printer->refuse_token = true;
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
+    CHECK(run.errors() == std::vector<std::string>{bad_access_code});
+    CHECK(rig.printer->puts == 0);
+    rig.finish();
+}
+
+TEST_CASE("A retry after 1026 checks the start conditions again", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // While the first start waits for its 1026: a used slot changes colour, the job is cancelled, or the printer leaves
+    // the start state without a job.
+    const int change = GENERATE(0, 1, 2);
+    CAPTURE(change);
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer           = idle_printer();
+    printer->start_answers = {nlohmann::json{{"error_code", 1026}}};
+    if (change == 0) {
+        auto white = printer->canvas;
+        white["canvas_info"]["canvas_list"][0]["tray_list"][0]["filament_color"] = "#FFFFFF";
+        printer->canvas_after_start                                               = white;
+    } else if (change == 2) {
+        printer->full_after_start = file_sending;
+    }
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true,
+                             [&, change] { return change == 1 && !starts(*rig.printer).empty(); });
+    CHECK(starts(*rig.printer).size() == 1);
+    if (change == 1) {
+        CHECK(run.result == BAMBU_NETWORK_ERR_CANCELED);
+        CHECK(run.errors().empty());
+    } else {
+        CHECK(run.errors() == std::vector<std::string>{change == 0 ? remap : printing});
+    }
+    rig.finish();
+}
+
+TEST_CASE("A start refused where it is queued ends the job even when the status later shows our file",
+          "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer = idle_printer();
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+    // Between the last CANVAS read and the start the printer leaves the start state, then reports a job of our file.
+    rig.printer->locked([](FakePrinter& p) {
+        p.delta_on_canvas   = nlohmann::json{{"machine_status", {{"status", 11}, {"sub_status", 3000}}}};
+        p.full_after_canvas = printer_status(2, 2075, "job-new", upload_name);
+        return 0;
+    });
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.result != BAMBU_NETWORK_SUCCESS);
+    CHECK(run.errors() == std::vector<std::string>{printing});
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("A job that starts our file during the storage read stops the upload", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const bool start = GENERATE(true, false);
+    CAPTURE(start);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    rig.printer->locked([](FakePrinter& p) { return p.delta_on_storage = printer_status(2, 2075, "job-Z", upload_name); });
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), start);
+    CHECK(run.errors() == std::vector<std::string>{start ? printing : name_printing});
+    CHECK(rig.printer->puts == 0);
+    rig.finish();
+}
+
+TEST_CASE("Send waits for a running job whose file name is unknown", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer  = std::make_shared<FakePrinter>();
+    printer->full = printer_status(2, 2075, "job-A", "");
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
+    CHECK(run.errors() == std::vector<std::string>{printing});
+    CHECK(rig.printer->puts == 0);
+    rig.finish();
+}
+
+TEST_CASE("A dotted project name keeps every dot in the uploaded name", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // Print passes the project name, Send the project name with .gcode.3mf.
+    const bool start = GENERATE(true, false);
+    CAPTURE(start);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+
+    auto params         = print_params(project(dir.path()));
+    params.project_name = start ? "Cube.v2" : "Cube.v2.gcode.3mf";
+    const auto run      = run_job(*rig.agent, params, start);
+    CHECK(run.errors().empty());
+    const auto requests = rig.http.requests();
+    REQUIRE_FALSE(requests.empty());
+    CHECK(requests.back()["X-File-Name"] == "Cube.v2.gcode");
+    if (start) {
+        const auto sent = starts(*rig.printer);
+        REQUIRE(sent.size() == 1);
+        CHECK(sent[0].at("filename") == "Cube.v2.gcode");
+        const auto details = rig.printer->locked([](FakePrinter& p) { return p.details; });
+        REQUIRE_FALSE(details.empty());
+        CHECK(details.back().at("filename") == "Cube.v2.gcode");
+    }
+    rig.finish();
+}
+
+TEST_CASE("A printer that answers Idle only after the filing limit does not start", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer               = idle_printer();
+    printer->full_after_upload = file_sending;
+    printer->idle_late         = 250ms;
+    AgentRig rig(printer, 1, 10s, [](Slic3r::ElegooCC2Timings& t) { t.file_sending_limit = 150ms; });
+    REQUIRE(dialog_ready(rig));
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == std::vector<std::string>{not_answered});
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("Releasing the agent while the start's outcome is unknown ends the job at once", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer              = idle_printer();
+    printer->start_answers    = {std::nullopt};
+    printer->full_after_start = idle;
+    AgentRig rig(printer, 1, 10s, [](Slic3r::ElegooCC2Timings& t) { t.outcome_limit = 5s; });
+    REQUIRE(dialog_ready(rig));
+    const auto params = print_params(project(dir.path()));
+
+    JobRun run;
+    std::thread job([&] { run = run_job(*rig.agent, params, true); });
+    // The start went out, then the job asks for the status to learn its outcome.
+    const bool sent    = until([&] { return starts(*rig.printer).size() == 1; });
+    const auto reads   = rig.printer->count(1002);
+    const bool polling = until([&] { return rig.printer->count(1002) > reads; });
+    const auto released_at = Clock::now();
+    rig.agent.reset();
+    job.join();
+    const auto ended_after = Clock::now() - released_at;
+
+    REQUIRE(sent);
+    REQUIRE(polling);
+    CHECK(ended_after < 2s);
+    CHECK(run.errors() == std::vector<std::string>{unconfirmed});
+    CHECK(starts(*rig.printer).size() == 1);
+    rig.finish();
+}
+
+TEST_CASE("Releasing the agent right after a job takes its state does not touch the agent", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    const auto params = print_params(project(dir.path()));
+
+    // The job's first question to its caller holds it until the agent is gone.
+    std::atomic<bool> entered{false}, released{false};
+    JobRun run;
+    std::thread job([&] {
+        run = run_job(*rig.agent, params, true, [&] {
+            entered = true;
+            until([&] { return released.load(); });
+            return false;
+        });
+    });
+    const bool in_job = until([&] { return entered.load(); });
+    rig.agent.reset();
+    released = true;
+    job.join();
+
+    REQUIRE(in_job);
+    CHECK(run.errors() == std::vector<std::string>{not_connected});
+    CHECK(rig.printer->puts == 0);
+    rig.finish();
+}
+
+TEST_CASE("A bad filament list is reported even when CANVAS cannot be read", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    rig.printer->locked([](FakePrinter& p) { return p.color_map = nlohmann::json::array(); });
+    rig.printer->silent_canvas = true;
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == std::vector<std::string>{unreadable_colours});
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("An unanswered CANVAS read before the start asks for a new mapping", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    rig.printer->silent_canvas = true;
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == std::vector<std::string>{remap});
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+namespace {
+Slic3r::PrintParams verify_params(const boost::filesystem::path& dir, const std::string& dev_ip)
+{
+    Slic3r::PrintParams params{};
+    params.dev_id       = agent_dev_id;
+    params.project_name = "verify_job";
+    params.filename     = (dir / "check_access_code.txt").string();
+    params.password     = "from-dialog";
+    params.dev_ip       = dev_ip;
+    return params;
+}
+constexpr char address_mismatch[] = "The printer address does not match the printer preset. Fix the preset and try again.";
+} // namespace
+
+TEST_CASE("A verify job logs why the address or access code fails", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    const auto requests = rig.http.requests().size();
+    LogCapture log;
+
+    // A secure address is refused before any request, like any other address the preset does not hold.
+    const std::string address = GENERATE(as<std::string>{}, "https://127.0.0.1:", "192.0.2.77:");
+    CAPTURE(address);
+    auto params = verify_params(dir.path(), address + rig.http.port());
+    CHECK(rig.agent->start_send_gcode_to_sdcard(params, nullptr, nullptr, nullptr) != BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.http.requests().size() == requests);
+    CHECK(log.count(address_mismatch) == 1);
+
+    // The right address with an access code the printer refuses.
+    rig.printer->refuse_token = true;
+    params.dev_ip             = "127.0.0.1:" + rig.http.port();
+    CHECK(rig.agent->start_send_gcode_to_sdcard(params, nullptr, nullptr, nullptr) != BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.http.requests().size() == requests + 1);
+    CHECK(log.count(bad_access_code) == 1);
+    rig.finish();
+}
+
+TEST_CASE("A verify job treats port 80 as the default port", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig;
+    const std::string port = GENERATE(as<std::string>{}, "80", "");
+    CAPTURE(port);
+    rig.target_port = port;
+    // The session cannot reach port 80 of the fake printer; the verify job needs only the preset's target.
+    REQUIRE(rig.connect());
+    LogCapture log;
+
+    for (const char* written : {"127.0.0.1", "127.0.0.1:80", "http://127.0.0.1:80/"}) {
+        CAPTURE(written);
+        static_cast<void>(rig.agent->start_send_gcode_to_sdcard(verify_params(dir.path(), written), nullptr, nullptr, nullptr));
+    }
+    CHECK(log.count(address_mismatch) == 0);
     rig.finish();
 }

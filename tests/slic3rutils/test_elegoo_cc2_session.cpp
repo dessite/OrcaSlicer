@@ -234,6 +234,9 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     }
                     break;
                 case 9006: result["error_code"] = 0.0; break;
+                case 9008: // The printer files an upload, without a job.
+                    delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
+                    break;
                 }
                 publish(peer, client + "api_response",
                         {{"id", req.at("id")}, {"method", method == 9007 ? 9999 : method}, {"result", result}});
@@ -568,7 +571,7 @@ TEST_CASE("A guarded call is sent only while its generation, job and deadline ho
     p.finish();
 }
 
-TEST_CASE("A guard that allows no job is sent only while the printer's job equals it, empty included", "[ElegooCC2Session]")
+TEST_CASE("A start guard is sent only while the printer's job equals it, empty included", "[ElegooCC2Session]")
 {
     Printer p;
     REQUIRE(p.connected());
@@ -577,7 +580,7 @@ TEST_CASE("A guard that allows no job is sent only while the printer's job equal
     const auto later = Clock::now() + 5s;
     auto guarded     = [&](std::string job) {
         Session::Guard guard{gen, std::move(job), later};
-        guard.allow_empty_job = true;
+        guard.start = true;
         return p.session->rpc(9000, json::object(), 5s, guard);
     };
 
@@ -595,6 +598,56 @@ TEST_CASE("A guard that allows no job is sent only while the printer's job equal
     CHECK_THROWS_AS(late.get(), Session::Stale);
     CHECK_FALSE(until([&] { return p.seen->unanswered > 1; }, 200ms));
     p.finish();
+}
+
+TEST_CASE("A start guard is not sent while the printer may not start, even with the same job", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    const auto gen = p.session->generation();
+    (void) p.call(9008).get(); // the printer files an upload: status 11, still without a job
+    REQUIRE(until([&] { return p.session->status_snapshot().raw_status() == 11; }));
+    REQUIRE(p.session->status_snapshot().job_uuid().empty());
+
+    Session::Guard guard{gen, "", Clock::now() + 5s};
+    guard.start = true;
+    auto start = p.session->rpc(9000, json::object(), 5s, guard);
+    REQUIRE(start.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(start.get(), Session::Stale);
+    // Nothing was sent.
+    CHECK_FALSE(until([&] { return p.seen->unanswered > 0; }, 200ms));
+    p.finish();
+}
+
+TEST_CASE("A call tells a request that never reached the printer from one that may have", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    const auto gen = p.session->generation();
+
+    // Passed deadline: nothing was sent, and it still counts as a timeout.
+    auto expired = p.session->rpc(9000, json::object(), 5s, Session::Guard{gen, "", Clock::now() - 1ms, true});
+    REQUIRE(expired.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(expired.get(), Session::Expired);
+
+    // Queued, then the connection drops: the printer may have received it.
+    auto dropped = p.call(9003);
+    REQUIRE(dropped.wait_for(2s) == std::future_status::ready);
+    bool maybe_sent = false;
+    try {
+        (void) dropped.get();
+    } catch (const Session::NotSent&) {
+    } catch (const std::runtime_error&) {
+        maybe_sent = true;
+    }
+    CHECK(maybe_sent);
+
+    // No live connection: nothing was sent.
+    p.session->shutdown();
+    auto unsent = p.call(9000);
+    REQUIRE(unsent.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(unsent.get(), Session::NotSent);
+    CHECK_NOTHROW(p.broker.join());
 }
 
 TEST_CASE("A refused CANVAS read after a filament change is reported as null", "[ElegooCC2Session]")

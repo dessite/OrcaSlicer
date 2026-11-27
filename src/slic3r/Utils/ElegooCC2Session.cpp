@@ -127,7 +127,7 @@ struct Connection
     {
         if (closed) {
             if (promise)
-                promise->set_exception(failure("Printer disconnected"));
+                promise->set_exception(std::make_exception_ptr(ElegooCC2Session::NotSent()));
             return;
         }
         const auto id = ++next_id;
@@ -143,7 +143,8 @@ struct Connection
         }
         if (!queued) {
             if (it->second.promise)
-                it->second.promise->set_exception(Clock::now() < deadline ? failure("Printer request could not be queued") : timed_out());
+                it->second.promise->set_exception(Clock::now() < deadline ? std::make_exception_ptr(ElegooCC2Session::NotSent()) :
+                                                                            std::make_exception_ptr(ElegooCC2Session::Expired()));
             calls.erase(it);
             if (purpose != Purpose::Caller)
                 close();
@@ -572,13 +573,13 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
     std::lock_guard<std::mutex> lock(m_state->mutex);
     const auto& link = m_state->connection;
     if (!link || !link->ready())
-        promise.set_exception(failure("Printer disconnected"));
+        promise.set_exception(std::make_exception_ptr(NotSent()));
     // The status model changes only under this mutex, so the guard holds while the request is encoded and queued.
     // Bytes already queued are written by the transport right after; that window is accepted.
     else if (guard && Clock::now() >= guard->deadline)
-        promise.set_exception(timed_out());
-    else if (guard && (guard->generation != m_state->generation || (guard->job_uuid.empty() && !guard->allow_empty_job) ||
-                       link->status.job_uuid() != guard->job_uuid))
+        promise.set_exception(std::make_exception_ptr(Expired()));
+    else if (guard && (guard->generation != m_state->generation || link->status.job_uuid() != guard->job_uuid ||
+                       (guard->start ? !link->status.start_allowed() : guard->job_uuid.empty())))
         promise.set_exception(std::make_exception_ptr(Stale()));
     else
         link->request(method, params, guard ? guard->deadline : Clock::now() + timeout, Connection::Purpose::Caller, std::move(promise));

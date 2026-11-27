@@ -52,6 +52,14 @@ public:
     {
         Timeout() : std::runtime_error("Printer request timed out") {}
     };
+    // Nothing was sent: there was no live connection to queue the request on.
+    struct NotSent : std::runtime_error
+    {
+        NotSent() : std::runtime_error("Printer disconnected") {}
+    };
+    // Nothing was sent: the deadline passed before the request was queued.
+    struct Expired : Timeout
+    {};
     // The guard no longer held when the request was about to be queued, so nothing was sent.
     struct Stale : std::runtime_error
     {
@@ -64,8 +72,9 @@ public:
         std::uint64_t generation = 0;
         std::string job_uuid;
         std::chrono::steady_clock::time_point deadline{};
-        // For a print start: an idle printer reports no job, so the job must equal job_uuid even when both are empty.
-        bool allow_empty_job = false;
+        // A print start: an idle printer reports no job, so the job must equal job_uuid even when both are empty, and the
+        // printer must also allow a start.
+        bool start = false;
     };
 
     static std::shared_ptr<ElegooCC2Session> start(
@@ -80,8 +89,9 @@ public:
     std::optional<ElegooCC2PrinterAgent::SystemInfo> system_info() const;
     // Returns the matching reply's result. A device refusal fails the future with PrinterError, a malformed reply with
     // BadReply, no answer before the deadline with Timeout, a guard whose job or generation no longer holds with Stale,
-    // and shutdown or disconnect with a plain std::runtime_error. With a guard its deadline replaces the timeout, and a
-    // deadline already passed or a Stale guard sends nothing.
+    // and shutdown or disconnect with a plain std::runtime_error. With a guard its deadline replaces the timeout. A
+    // request that was never handed to the connection fails with Stale, Expired (a Timeout) or NotSent (a
+    // std::runtime_error); every other failure may follow a request the printer received.
     std::future<nlohmann::json> rpc(int method,
                                     nlohmann::json params,
                                     std::chrono::milliseconds timeout,
