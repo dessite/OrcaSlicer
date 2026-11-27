@@ -61,9 +61,15 @@ private:
     std::string m_job_uuid;
     std::string m_job_name;
     int m_job_layers = 0;
-    // FINISH latch: the uuid of the job that ended ("" when none was known), from the end of a print until
-    // the next job.
-    std::optional<std::string> m_finished_job;
+    // FINISH latch: the job that ended ("" uuid when none was known), with the name and layers it had when
+    // the end was reported, from the end of a print until the next job.
+    struct FinishedJob
+    {
+        std::string uuid;
+        std::string name;
+        int layers = 0;
+    };
+    std::optional<FinishedJob> m_finished_job;
     std::optional<int> m_running_stage; // of m_job_uuid
     std::optional<std::int64_t> m_storage_total;
     std::optional<std::int64_t> m_storage_used;

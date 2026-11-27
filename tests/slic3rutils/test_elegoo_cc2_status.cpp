@@ -504,6 +504,39 @@ TEST_CASE("A failure after a finished print shows none of its data", "[ElegooCC2
     CHECK_FALSE(print.contains("total_layer_num"));
 }
 
+TEST_CASE("A running status split over two frames releases a finished print", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, job_status(1, 2077, ""));
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+
+    // Status 2 while 2077 is still current is how the end sequence itself looks.
+    status.apply_delta(2, {{"machine_status", {{"status", 2}}}});
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    status.apply_delta(3, {{"machine_status", {{"sub_status", 2075}}}});
+    CHECK(status.gcode_state() == GcodeState::Running);
+}
+
+TEST_CASE("A finished print keeps the name and layers it ended with", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full({{"machine_status", {{"status", 2}, {"sub_status", 2075}}},
+                       {"print_status", {{"uuid", "job-a"}, {"filename", "a.gcode"}, {"state", "printing"}}}});
+    status.set_total_layers("job-a", 45);
+    status.apply_delta(1, machine_status(2, 2077));
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+
+    status.set_total_layers("job-a", 46);
+    CHECK(status.push_status().at("print").at("total_layer_num") == 45);
+
+    status.apply_delta(2, {{"print_status", {{"filename", "b.gcode"}}}});
+    const json print = status.push_status().at("print");
+    CHECK(print.at("subtask_name") == "a.gcode");
+    CHECK(print.at("gcode_file") == "a.gcode");
+    CHECK(print.at("total_layer_num") == 45);
+}
+
 TEST_CASE("A delta out of order is not applied", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

@@ -179,13 +179,16 @@ void ElegooCC2Status::track_job(const json& frame)
         m_job_name = name;
 
     // The latch holds FINISH through the end sequence (2077, the job cleared, Idle, "complete"), which the
-    // printer spreads over separate frames: set by a frame carrying 2077 or "complete", released by a
-    // running frame or a new job.
-    const int sub_status = sub_status_of(m_status);
-    if (int_at(frame, {"machine_status", "status"}) == 2 && sub_status != 2077)
+    // printer spreads over separate frames: set by a frame carrying 2077 or "complete", released by a new job
+    // or by a frame changing the status or sub status to running (2 without 2077, which may come in two frames).
+    const int  sub_status    = sub_status_of(m_status);
+    const bool status_change = find(frame, {"machine_status", "status"}) || find(frame, {"machine_status", "sub_status"});
+    if (status_change && raw_status() == 2 && sub_status != 2077)
         m_finished_job.reset();
+    // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
+    // do not change what the finished print shows.
     if (int_at(frame, {"machine_status", "sub_status"}) == 2077 || string_at(frame, {"print_status", "state"}) == "complete")
-        m_finished_job = m_job_uuid; // the current job, or the last one once the printer has cleared it
+        m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
     if (gcode_state() == GcodeState::Running)
         if (const std::optional<int> stage = running_stage(sub_status))
@@ -216,7 +219,7 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
         return GcodeState::Failed;
     if (status == 15 || sub_status == 2501 || sub_status == 2502 || sub_status == 2505)
         return GcodeState::Pause;
-    if (m_finished_job && (uuid.empty() || uuid == *m_finished_job))
+    if (m_finished_job && (uuid.empty() || uuid == m_finished_job->uuid))
         return GcodeState::Finish;
     if (status == 2 || (!uuid.empty() && active_phase(sub_status)))
         return GcodeState::Running;
@@ -265,16 +268,20 @@ json ElegooCC2Status::push_status() const
     if (const std::optional<int> layer = int_at(m_status, {"print_status", "current_layer"}))
         p["layer_num"] = *layer;
 
-    // A job shows the name and layers read for it; FINISH shows the job that ended, which the printer clears
-    // right after the end of a print. Idle without a job shows the printer's file name, "" included.
+    // A job shows the name and layers read for it; FINISH shows the job that ended as the latch captured it
+    // (the printer clears the job right after the end of a print). Idle without a job shows the printer's
+    // file name, "" included.
     const std::string uuid = job_uuid();
     if (state == GcodeState::Finish || !uuid.empty()) {
-        if (!m_job_name.empty()) {
-            p["subtask_name"] = m_job_name;
-            p["gcode_file"]   = m_job_name;
+        const bool         finished = state == GcodeState::Finish;
+        const std::string& name     = finished ? m_finished_job->name : m_job_name;
+        const int          layers   = finished ? m_finished_job->layers : m_job_layers;
+        if (!name.empty()) {
+            p["subtask_name"] = name;
+            p["gcode_file"]   = name;
         }
-        if (m_job_layers > 0)
-            p["total_layer_num"] = m_job_layers;
+        if (layers > 0)
+            p["total_layer_num"] = layers;
     } else if (const json* name = find(m_status, {"print_status", "filename"});
                state == GcodeState::Idle && name && name->is_string()) {
         p["subtask_name"] = *name;
