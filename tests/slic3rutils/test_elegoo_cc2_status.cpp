@@ -193,6 +193,7 @@ TEST_CASE("A printing status reports temperatures, fans, light and speed", "[Ele
     CHECK(print.at("bed_target_temper") == 30);
     CHECK(print.at("chamber_temper") == 28);
     CHECK(print.at("support_chamber_temp_display") == true);
+    CHECK(print.at("orca_chamber_temp_display") == true);
     // Bytes: 0 part fan (255), 1 aux fan (0), 2 box fan (25.5 rounds to 26).
     CHECK(print.at("fan_gear").get<std::uint32_t>() == (255u | (0u << 8) | (26u << 16)));
     CHECK(print.at("lights_report") == json::parse(R"([{"node":"chamber_light","mode":"on"}])"));
@@ -214,8 +215,9 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
     status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
 
     const json print = status.push_status().at("print");
-    for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display", "fan_gear",
-                            "lights_report", "spd_lvl", "mc_percent", "layer_num", "subtask_name", "ams"}) {
+    for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display",
+                            "orca_chamber_temp_display", "fan_gear", "lights_report", "spd_lvl", "mc_percent", "layer_num",
+                            "subtask_name", "ams"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }

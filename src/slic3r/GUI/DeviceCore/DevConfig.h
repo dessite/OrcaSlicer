@@ -61,6 +61,7 @@ private:
     // chamber
     bool m_has_chamber = false; // whether the machine has a chamber
     std::optional<bool> m_support_chamber_temp_display;
+    std::optional<bool> m_orca_chamber_temp_display;
     bool m_support_chamber_edit = false;
     int  m_chamber_temp_edit_min = 0;
     int  m_chamber_temp_edit_max = 60;

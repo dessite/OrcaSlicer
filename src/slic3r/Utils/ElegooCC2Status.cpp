@@ -320,6 +320,7 @@ json ElegooCC2Status::push_status() const
     if (const json* n = find_number(m_status, {"ztemperature_sensor", "temperature"})) {
         p["chamber_temper"]               = *n;
         p["support_chamber_temp_display"] = true;
+        p["orca_chamber_temp_display"]    = true;
     }
 
     // fan_gear bytes as DevFan reads them: 0 part fan, 1 aux fan, 2 box (chamber) fan; only with all three read,

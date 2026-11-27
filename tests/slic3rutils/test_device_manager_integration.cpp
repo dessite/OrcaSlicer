@@ -19,6 +19,8 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <slic3r/GUI/DeviceCore/DevConfig.h>
+#include <slic3r/GUI/DeviceCore/DevConfigUtil.h>
+#include <slic3r/GUI/DeviceCore/DevDefs.h>
 #include <slic3r/GUI/DeviceCore/DevManager.h>
 #include <slic3r/GUI/DeviceCore/DevFirmware.h>
 #include <slic3r/GUI/DeviceCore/DevStorage.h>
@@ -27,6 +29,8 @@
 #include <slic3r/GUI/Operations/Outcome.hpp>
 #include <slic3r/GUI/Operations/PrinterOps.hpp>
 #include <libslic3r/AppConfig.hpp>
+#include <libslic3r/Utils.hpp>
+#include <boost/filesystem/path.hpp>
 #include "catch2/catch_message.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/CloudProvider.hpp"
@@ -645,6 +649,19 @@ std::string refusal_code(MachineObject* printer, GUI::Ops::JobCommand command)
     return refusal ? refusal->code : "";
 }
 
+// Points DevPrinterConfigUtil at the source tree's resources/printers/*.json for the test's scope.
+struct ScopedPrinterResources
+{
+    ScopedPrinterResources()
+    {
+        DevPrinterConfigUtil::InitFilePath(boost::filesystem::path(PROFILES_DIR).parent_path().string());
+    }
+    ~ScopedPrinterResources()
+    {
+        DevPrinterConfigUtil::InitFilePath(resources_dir());
+    }
+};
+
 } // namespace
 
 TEST_CASE("A job command is refused unless the printer's state allows it", "[DeviceManager][Printer]")
@@ -759,7 +776,9 @@ TEST_CASE("The printer's status is read from the machine, publishes nothing and 
 TEST_CASE("A status without the chamber display flag does not show chamber temperature", "[DeviceManager]")
 {
     ConnectedPrinter p("IDLE");
+    ScopedPrinterResources resources;
     p.printer.printer_type = "C12"; // Bambu P1S: enclosed chamber, no chamber temperature sensor
+    REQUIRE(p.printer.get_printer_series() == PrinterSeries::SERIES_P1P);
     p.printer.chamber_temp = 32.0f;
 
     // Default state before any config payload.
@@ -768,7 +787,7 @@ TEST_CASE("A status without the chamber display flag does not show chamber tempe
     REQUIRE(status.has_value());
     CHECK_FALSE(status->chamber.current.has_value());
 
-    // P1S-like config: support_chamber is true, without support_chamber_temp_display.
+    // P1S-like config: support_chamber is true, without the Orca-only opt-in key.
     p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}});
     CHECK(p.printer.GetConfig()->HasChamber());
     CHECK(p.printer.GetConfig()->SupportChamberTempDisplay());
@@ -777,8 +796,16 @@ TEST_CASE("A status without the chamber display flag does not show chamber tempe
     REQUIRE(status.has_value());
     CHECK_FALSE(status->chamber.current.has_value());
 
-    // Explicit false also stays off.
-    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}, {"support_chamber_temp_display", false}});
+    // Bambu firmware's own support_chamber_temp_display flag alone must not opt a non-X1 printer in.
+    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}, {"support_chamber_temp_display", true}});
+    CHECK(p.printer.GetConfig()->SupportChamberTempDisplay());
+    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    status = GUI::Ops::printer_status(&p.printer);
+    REQUIRE(status.has_value());
+    CHECK_FALSE(status->chamber.current.has_value());
+
+    // Explicit false on the Orca-only key also stays off.
+    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}, {"orca_chamber_temp_display", false}});
     CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
     status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
@@ -792,13 +819,30 @@ TEST_CASE("An explicit chamber display flag shows chamber temperature", "[Device
     p.printer.chamber_temp        = 28.0f;
     p.printer.chamber_temp_target = 0.0f;
 
-    p.printer.GetConfig()->ParseConfig(json{{"support_chamber_temp_display", true}});
+    p.printer.GetConfig()->ParseConfig(json{{"orca_chamber_temp_display", true}});
     CHECK(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
 
     const auto status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
     REQUIRE(status->chamber.current.has_value());
     CHECK_THAT(*status->chamber.current, Catch::Matchers::WithinAbs(28.0f, 1e-4f));
+    CHECK_FALSE(status->chamber.target.has_value());
+}
+
+TEST_CASE("An X1 printer shows chamber temperature without the explicit display flag", "[DeviceManager][Printer]")
+{
+    ConnectedPrinter p("RUNNING");
+    ScopedPrinterResources resources;
+    p.printer.printer_type        = "BL-P001"; // Bambu Lab X1 Carbon (series_x1)
+    REQUIRE(p.printer.get_printer_series() == PrinterSeries::SERIES_X1);
+    p.printer.chamber_temp        = 41.0f;
+    p.printer.chamber_temp_target = 0.0f;
+
+    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    const auto status = GUI::Ops::printer_status(&p.printer);
+    REQUIRE(status.has_value());
+    REQUIRE(status->chamber.current.has_value());
+    CHECK_THAT(*status->chamber.current, Catch::Matchers::WithinAbs(41.0f, 1e-4f));
     CHECK_FALSE(status->chamber.target.has_value());
 }
 
