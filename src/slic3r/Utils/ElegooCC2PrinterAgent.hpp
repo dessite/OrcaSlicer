@@ -101,6 +101,10 @@ public:
     // Leaves the trays alone; only the readiness of the snapshot is withdrawn.
     static void mark_snapshot_failed(MachineObject& obj);
 
+    // The address as the user may write it, for comparing: lower case, without the http scheme, a trailing slash or
+    // port 80. No name is resolved.
+    static std::string normalize_address(std::string address);
+
     // "pause", "resume", "stop", "pushall", "push_start", "push_stop" or "get_version" for the envelopes the agent serves.
     static std::optional<std::string> job_command(const std::string& json_str);
 
@@ -112,6 +116,8 @@ public:
         std::string mqtt_port;
         std::shared_ptr<const ElegooCC2Timings> timings; // a pointer only because ElegooCC2Session.hpp includes this header
         std::chrono::milliseconds flag_check{10000};
+        // Runs on the job thread after a Print or Send took the agent's state, before it reads any of it.
+        std::function<void()> job_entered;
     };
 
     explicit ElegooCC2PrinterAgent(std::string log_dir);
