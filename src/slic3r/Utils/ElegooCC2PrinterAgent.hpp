@@ -153,7 +153,8 @@ public:
     FilamentSyncMode get_filament_sync_mode() const override { return FilamentSyncMode::pull; }
     // Runs on the GUI thread and returns within about three seconds.
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) override;
-    // The CANVAS units of the last filament read at use_printer_agents on; nullopt when that read failed.
+    // The CANVAS units of the last filament read at use_printer_agents on that returned true; nullopt after any other
+    // read. Without the application (unit tests) a parsed read counts as that success.
     std::optional<std::vector<CanvasUnit>> dialog_canvas() const;
 
 private:
@@ -170,6 +171,7 @@ private:
 
     mutable std::mutex m_mutex;
     std::string m_selected_machine;
+    // Task 7 decides whether its final check before a start compares against this or the job's own mapping data.
     std::optional<std::vector<CanvasUnit>> m_dialog_canvas;
 };
 

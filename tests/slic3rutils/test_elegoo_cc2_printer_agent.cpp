@@ -1016,8 +1016,13 @@ constexpr char not_answered[]  = "The printer did not answer in time.";
 // the broker thread under the mutex.
 struct FakePrinter
 {
-    unsigned unauthorized_requests             = 0; // the first n /system/info requests answer 401
-    std::optional<int> job_command_error_code = 0;  // nullopt leaves pause, resume and stop unanswered
+    unsigned unauthorized_requests = 0; // the first n /system/info requests answer 401
+    std::string machine_model      = "Centauri Carbon 2";
+    std::string registration       = "ok";
+    bool answer_full               = true; // false leaves 1002 unanswered, so the session never becomes ready
+    // The result for pause, resume and stop; nullopt leaves them unanswered.
+    std::optional<nlohmann::json> job_command_result = nlohmann::json{{"error_code", 0}};
+    std::atomic<bool> refuse_canvas{false}; // later CANVAS reads answer with an error code
 
     std::mutex mutex;
     std::vector<int> methods;           // every requested method, in order
@@ -1043,8 +1048,10 @@ HttpServer::Script printer_http(std::shared_ptr<FakePrinter> printer)
     return [printer](const HttpServer::Request&, std::size_t index) {
         const auto status = index < printer->unauthorized_requests ? boost::beast::http::status::unauthorized :
                                                                      boost::beast::http::status::ok;
+        auto body                             = nlohmann::json::parse(cc2_system_info_body);
+        body["system_info"]["machine_model"] = printer->machine_model;
         HttpServer::Response response{status, 11};
-        response.body() = cc2_system_info_body;
+        response.body() = body.dump();
         return response;
     };
 }
@@ -1099,7 +1106,7 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     publish(root + "api_status", {{"method", 6000}, {"id", ++delta_id}, {"result", delta}});
 
                 if (message->topic == root + "api_register") {
-                    publish(topic + "register_response", {{"client_id", client}, {"error", "ok"}});
+                    publish(topic + "register_response", {{"client_id", client}, {"error", printer->registration}});
                     continue;
                 }
                 const auto request = nlohmann::json::parse(message->payload);
@@ -1115,18 +1122,22 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                 nlohmann::json result = {{"error_code", 0}};
                 switch (method) {
                 case 1002:
+                    if (!printer->answer_full)
+                        continue;
                     result["machine_status"] = {{"status", 2}, {"sub_status", 0}};
                     result["print_status"]   = {{"uuid", "job-A"}, {"filename", "a.gcode"}};
                     break;
                 case 1046: result["layer"] = 10; break;
                 case 1048: result["internal"] = {{"total_bytes", 1024000}, {"used_bytes", 1024}}; break;
-                case 2005: result = nlohmann::json::parse(cc2_canvas_result_fixture); break;
+                case 2005:
+                    result = printer->refuse_canvas ? nlohmann::json{{"error_code", 1}} : nlohmann::json::parse(cc2_canvas_result_fixture);
+                    break;
                 case 1021:
                 case 1022:
                 case 1023:
-                    if (!printer->job_command_error_code)
+                    if (!printer->job_command_result)
                         continue;
-                    result["error_code"] = *printer->job_command_error_code;
+                    result = *printer->job_command_result;
                     break;
                 }
                 publish(topic + "api_response", {{"id", request.at("id")}, {"method", method}, {"result", result}});
@@ -1184,7 +1195,8 @@ struct AgentRig
     FakeMqttBroker broker;
     std::shared_ptr<GuiQueue> gui                = std::make_shared<GuiQueue>();
     std::shared_ptr<std::atomic<bool>> flag      = std::make_shared<std::atomic<bool>>(true);
-    std::vector<std::string> tokens              = {"tok"}; // what the preset holds at each lookup
+    std::shared_ptr<std::atomic<unsigned>> flag_reads = std::make_shared<std::atomic<unsigned>>(0);
+    std::vector<std::string> tokens              = {"tok"}; // what the preset holds at each lookup; empty: no CC2 preset
     unsigned resolves                            = 0;
     std::vector<std::tuple<int, std::string, std::string>> connects;
     std::vector<nlohmann::json> messages;
@@ -1206,15 +1218,21 @@ struct AgentRig
         timings->reconnect_max = 50ms;
 
         ElegooCC2PrinterAgent::TestConnection connection;
-        connection.resolve = [this](const std::string& dev_id) {
+        connection.resolve = [this](const std::string& dev_id) -> std::optional<ElegooCC2PrinterAgent::Target> {
+            if (tokens.empty())
+                return std::nullopt;
             const std::string token = tokens[std::min<std::size_t>(resolves++, tokens.size() - 1)];
-            return std::optional<ElegooCC2PrinterAgent::Target>(ElegooCC2PrinterAgent::Target{dev_id, "127.0.0.1", http.port(), token});
+            return ElegooCC2PrinterAgent::Target{dev_id, "127.0.0.1", http.port(), token};
         };
         connection.mqtt_port  = broker.port();
         connection.timings    = timings;
         connection.flag_check = check;
         agent                 = std::make_unique<ElegooCC2PrinterAgent>(
-            "", [flag = flag] { return flag->load(); },
+            "",
+            [flag = flag, reads = flag_reads] {
+                ++*reads;
+                return flag->load();
+            },
             [this](const Slic3r::MachineObject* obj, const std::string& msg) { notes.emplace_back(obj, msg); }, connection);
         agent->set_queue_on_main_fn([gui = gui](std::function<void()> fn) { gui->push(std::move(fn)); });
         agent->set_on_local_connect_fn([this](int status, std::string dev_id, std::string msg) { connects.emplace_back(status, dev_id, msg); });
@@ -1245,11 +1263,20 @@ struct AgentRig
     }
     void settle(std::chrono::milliseconds time = 200ms) { pump([] { return false; }, time); }
     bool connected() { return pump([&] { return !connects.empty() && !messages.empty(); }); }
-    int send(const nlohmann::json& envelope) { return agent->send_message_to_printer(agent_dev_id, envelope.dump(), 1, 0); }
+    int send(const nlohmann::json& envelope, const std::string& dev_id = agent_dev_id)
+    { return agent->send_message_to_printer(dev_id, envelope.dump(), 1, 0); }
+    // Waits until the session has applied a delta the GUI has not been shown yet.
+    void hidden_delta(nlohmann::json result)
+    {
+        const auto queued = gui->size();
+        printer->push_delta(std::move(result));
+        REQUIRE(until([&] { return gui->size() > queued; }));
+    }
 
     void finish()
     {
-        agent->disconnect_printer();
+        if (agent)
+            agent->disconnect_printer();
         CHECK_NOTHROW(broker.join());
     }
 };
@@ -1365,7 +1392,7 @@ TEST_CASE("Pause sends 1021 for the current job and is dropped when the job chan
 TEST_CASE("A failed pause shows one notification", "[ElegooCC2PrinterAgent]")
 {
     auto printer                    = std::make_shared<FakePrinter>();
-    printer->job_command_error_code = 1;
+    printer->job_command_result = nlohmann::json{{"error_code", 1}};
     AgentRig rig(printer);
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
@@ -1399,7 +1426,7 @@ TEST_CASE("Resume and stop send 1023 and 1022", "[ElegooCC2PrinterAgent]")
 TEST_CASE("An unanswered pause reports that the printer did not answer in time", "[ElegooCC2PrinterAgent]")
 {
     auto printer                    = std::make_shared<FakePrinter>();
-    printer->job_command_error_code = std::nullopt;
+    printer->job_command_result = std::nullopt;
     AgentRig rig(printer);
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
@@ -1416,7 +1443,7 @@ TEST_CASE("An unanswered pause reports that the printer did not answer in time",
 TEST_CASE("A second pause while the first waits for its answer is ignored", "[ElegooCC2PrinterAgent]")
 {
     auto printer                    = std::make_shared<FakePrinter>();
-    printer->job_command_error_code = std::nullopt;
+    printer->job_command_result = std::nullopt;
     AgentRig rig(printer);
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
@@ -1457,8 +1484,11 @@ TEST_CASE("Get version answers with the firmware of the live session", "[ElegooC
     REQUIRE(rig.connected());
 
     CHECK(rig.send(get_version) == BAMBU_NETWORK_SUCCESS);
-    CHECK(rig.pump([&] { return rig.messages.back().contains("info"); }));
-    const auto& module = rig.messages.back().at("info").at("module").at(0);
+    const auto version = [&] {
+        return std::find_if(rig.messages.begin(), rig.messages.end(), [](const nlohmann::json& m) { return m.contains("info"); });
+    };
+    REQUIRE(rig.pump([&] { return version() != rig.messages.end(); }));
+    const auto module = version()->at("info").at("module").at(0);
     CHECK(module.at("name") == "ota");
     CHECK(module.at("sw_ver") == "02.01.01.13");
     CHECK(module.at("product_name") == "Centauri Carbon 2");
@@ -1516,8 +1546,8 @@ TEST_CASE("At flag true the CANVAS read goes through the session", "[ElegooCC2Pr
     REQUIRE(rig.connected());
     const auto reads = rig.printer->count(2005);
 
-    // No application here, so there is no machine to apply the slots to; the read itself still counts.
-    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    // No application here, so there is no machine to apply the slots to: the parsed read is the success.
+    CHECK(rig.agent->fetch_filament_info(agent_dev_id));
     CHECK(rig.printer->count(2005) == reads + 1);
     CHECK(rig.printer->connections == 1);
     const auto canvas = rig.agent->dialog_canvas();
@@ -1533,7 +1563,7 @@ TEST_CASE("A CANVAS read without a live session fails at once and forgets the pr
     AgentRig rig;
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
-    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(rig.agent->fetch_filament_info(agent_dev_id));
     REQUIRE(rig.agent->dialog_canvas());
 
     rig.finish();
@@ -1593,6 +1623,12 @@ TEST_CASE("Turning the flag off shuts the session down at the next check", "[Ele
 
     *rig.flag = false;
     CHECK(rig.pump([&] { return rig.printer->closed == 1; }, 2s));
+    // The check that found the flag off was the last one.
+    rig.settle();
+    const unsigned reads = *rig.flag_reads;
+    rig.settle();
+    CHECK(*rig.flag_reads == reads);
+    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
 }
 
@@ -1606,5 +1642,225 @@ TEST_CASE("Disconnecting stops the flag check without waiting for its interval",
     CHECK(rig.agent->disconnect_printer() == BAMBU_NETWORK_SUCCESS);
     CHECK(Clock::now() - start < 1s);
     CHECK(rig.pump([&] { return rig.printer->closed == 1; }, 1s));
+    rig.finish();
+}
+
+TEST_CASE("A stop for a named job writes nothing while the printer runs another", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    // The GUI sees job-B, but the Stop button still names job-A.
+    rig.hidden_delta({{"print_status", {{"uuid", "job-B"}}}});
+    rig.settle();
+    REQUIRE(rig.messages.back().at("print").at("job_id") == "job-B");
+
+    CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+
+    CHECK(rig.printer->count(1022) == 0);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == "The printer did not stop the print.");
+    rig.finish();
+}
+
+TEST_CASE("A pause targets the job of the last status the GUI received", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    CHECK(rig.send(nlohmann::json{{"pushing", {{"command", "stop"}}}}) == BAMBU_NETWORK_SUCCESS);
+    // With pushing off the GUI keeps showing job-A while the printer moves to job-B.
+    rig.hidden_delta({{"print_status", {{"uuid", "job-B"}}}});
+    rig.settle();
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+
+    CHECK(rig.printer->count(1021) == 0);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == pause_failed);
+    rig.finish();
+}
+
+TEST_CASE("Commands and CANVAS reads for another printer are refused", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    const auto reads = rig.printer->count(2005);
+
+    CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}}}}, "other-cc2") == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    CHECK_FALSE(rig.agent->fetch_filament_info("other-cc2"));
+    rig.settle();
+
+    CHECK(rig.printer->count(1022) == 0);
+    CHECK(rig.printer->count(2005) == reads);
+    CHECK_FALSE(rig.agent->dialog_canvas());
+    rig.finish();
+}
+
+TEST_CASE("A malformed answer to a job command shows the command's own message", "[ElegooCC2PrinterAgent]")
+{
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    const bool missing_code   = GENERATE(true, false);
+    CAPTURE(command, missing_code);
+    auto printer                = std::make_shared<FakePrinter>();
+    printer->job_command_result = missing_code ? nlohmann::json::object() : nlohmann::json{{"error_code", "0"}};
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(print_command(command)) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+
+    const std::map<std::string, std::string> expected = {{"pause", "The printer did not pause the print."},
+                                                         {"resume", "The printer did not resume the print."},
+                                                         {"stop", "The printer did not stop the print."}};
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == expected.at(command));
+    rig.finish();
+}
+
+TEST_CASE("A pause for a new job is sent while the pause for the old one waits", "[ElegooCC2PrinterAgent]")
+{
+    auto printer                = std::make_shared<FakePrinter>();
+    printer->job_command_result = std::nullopt;
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    REQUIRE(until([&] { return rig.printer->count(1021) == 1; }));
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS); // job-A again: still waiting
+    rig.printer->push_delta({{"print_status", {{"uuid", "job-B"}}}});
+    REQUIRE(rig.pump([&] { return rig.messages.back().at("print").value("job_id", "") == "job-B"; }));
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(until([&] { return rig.printer->count(1021) == 2; }));
+    rig.settle();
+    CHECK(rig.printer->count(1021) == 2);
+    rig.finish();
+}
+
+TEST_CASE("A supported command without a live session fails and an unknown one is unsupported", "[ElegooCC2PrinterAgent]")
+{
+    auto printer         = std::make_shared<FakePrinter>();
+    printer->answer_full = false;
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(until([&] { return rig.printer->connections == 1; }));
+    rig.settle();
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    CHECK(rig.send(nlohmann::json{{"info", {{"command", "get_version"}}}}) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    CHECK(rig.send(print_command("gcode_line", "M140 S60")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    rig.finish();
+}
+
+TEST_CASE("Turning the flag off then syncing filaments closes the session first", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig; // the ten-second check does not run during the test
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    *rig.flag = false;
+    // No application here: the PR-1 read has no preset, so it fails after the session is gone.
+    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(until([&] { return rig.printer->closed == 1; }, 500ms));
+    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    rig.finish();
+}
+
+TEST_CASE("A full client list or another model fails with its neutral reason and no retry", "[ElegooCC2PrinterAgent]")
+{
+    const bool full_list = GENERATE(true, false);
+    CAPTURE(full_list);
+    auto printer = std::make_shared<FakePrinter>();
+    if (full_list)
+        printer->registration = "too many clients";
+    else
+        printer->machine_model = "Centauri Carbon";
+    AgentRig rig(printer, 1, 20ms);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.pump([&] { return !rig.connects.empty(); }));
+    rig.settle(300ms);
+
+    REQUIRE(rig.connects.size() == 1);
+    CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusFailed);
+    CHECK(std::get<2>(rig.connects[0]) == (full_list ? "too_many_clients" : "not_cc2"));
+    CHECK(rig.http.requests().size() == 1);
+    // Out of session mode: no flag checks and no session left behind.
+    const unsigned reads = *rig.flag_reads;
+    rig.settle();
+    CHECK(*rig.flag_reads == reads);
+    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    rig.finish();
+}
+
+TEST_CASE("Connecting without a CC2 preset for the printer starts nothing", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig(std::make_shared<FakePrinter>(), 1, 20ms);
+    rig.tokens.clear();
+    CHECK_FALSE(rig.connect());
+    rig.settle();
+    CHECK(rig.http.requests().empty());
+    CHECK(rig.connects.empty());
+    CHECK(*rig.flag_reads == 1);
+    rig.finish();
+}
+
+TEST_CASE("A failed CANVAS read after a filament change keeps the dialog snapshot", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    REQUIRE(rig.agent->fetch_filament_info(agent_dev_id));
+    const auto reads = rig.printer->count(2005);
+
+    rig.printer->refuse_canvas = true;
+    rig.printer->push_delta({{"machine_status", {{"sub_status", 1150}}}});
+    rig.printer->push_delta({{"machine_status", {{"sub_status", 0}}}});
+    REQUIRE(until([&] { return rig.printer->count(2005) == reads + 1; }));
+    rig.settle();
+
+    const auto canvas = rig.agent->dialog_canvas();
+    REQUIRE(canvas);
+    CHECK((*canvas)[0][0].type == "PLA");
+    rig.finish();
+}
+
+TEST_CASE("Destroying the agent drops its queued GUI work", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(until([&] { return rig.gui->size() >= 3; }));
+
+    rig.agent.reset();
+    rig.gui->run();
+    CHECK(rig.connects.empty());
+    CHECK(rig.messages.empty());
+    rig.finish();
+}
+
+TEST_CASE("Destroying the agent with a pause in flight ends it without a notification", "[ElegooCC2PrinterAgent]")
+{
+    auto printer                = std::make_shared<FakePrinter>();
+    printer->job_command_result = std::nullopt;
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    REQUIRE(until([&] { return rig.printer->count(1021) == 1; }));
+
+    const auto start = Clock::now();
+    rig.agent.reset();
+    CHECK(Clock::now() - start < 1s);
+    rig.settle(600ms); // past the pause's deadline
+    CHECK(rig.notes.empty());
     rig.finish();
 }

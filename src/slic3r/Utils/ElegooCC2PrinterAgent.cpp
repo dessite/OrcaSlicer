@@ -33,8 +33,8 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -42,6 +42,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -466,8 +467,17 @@ MachineObject* find_machine(GUI::GUI_App* app, const std::string& dev_id)
     return manager ? manager->get_my_machine(dev_id) : nullptr;
 }
 
+// Rounded up, so the session's deadline is never earlier than the caller's.
 std::chrono::milliseconds remaining(Clock::time_point deadline)
-{ return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()); }
+{ return std::max(std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()), std::chrono::milliseconds(0)); }
+
+// The job a pause, resume or stop envelope names, if any (MachineObject::command_task_cancel sends one).
+std::string envelope_job_id(const std::string& json_str)
+{
+    const nlohmann::json doc = nlohmann::json::parse(json_str, nullptr, false);
+    const auto print         = doc.is_object() ? doc.find("print") : doc.end();
+    return doc.is_object() && print != doc.end() && print->is_object() ? read_string(*print, "job_id").value_or("") : "";
+}
 
 } // namespace
 
@@ -483,8 +493,11 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         , resolve(std::move(connection.resolve))
         , mqtt_port(std::move(connection.mqtt_port))
         , timings(connection.timings ? *connection.timings : ElegooCC2Timings{})
-        , flag_check(connection.flag_check)
+        , flag_check(std::max(connection.flag_check, std::chrono::milliseconds(1)))
     {}
+
+    // A pause, resume or stop in flight: the command, the job it is meant for and the generation it was accepted in.
+    using CommandKey = std::tuple<std::string, std::string, std::uint64_t>;
 
     const std::string client_id;
     // These three run on the GUI thread only: AppConfig, the preset and the notification are not thread-safe.
@@ -499,19 +512,33 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     OnLocalConnectedFn on_local_connect;
     OnMessageFn on_local_message;
     QueueOnMainFn queue_on_main;
-    std::string dev_id;
-    std::string token; // of the running session, to tell whether the preset changed it
+    std::string dev_id; // the printer of the running session
+    std::string token;  // of the running session, to tell whether the preset changed it
     bool token_refreshed = false;
     // Raised by every start and stop, so callbacks of an earlier session are dropped even while generations read zero.
     std::uint64_t attempt = 0;
     std::shared_ptr<ElegooCC2Session> session;
     bool pushing = true;
     std::string shown_job; // the job of the last status the GUI received: the job a pause, resume or stop is meant for
-    std::set<std::string> commands_in_flight;
-    std::map<std::string, std::future<void>> commands;
+    std::set<CommandKey> commands_in_flight;
+    std::vector<std::future<void>> commands;
     std::condition_variable timer_wake;
     bool timer_stop = false;
     std::thread timer;
+
+    // Holds a command's key in the in-flight set for as long as anyone owns it, whatever ends the command.
+    struct InFlight
+    {
+        std::weak_ptr<Shared> owner;
+        CommandKey key;
+        ~InFlight()
+        {
+            if (auto self = owner.lock()) {
+                std::lock_guard<std::mutex> lock(self->mutex);
+                self->commands_in_flight.erase(key);
+            }
+        }
+    };
 
     // Runs fn on the GUI thread; without a GUI queue it is dropped rather than run on the caller's thread.
     void post(std::function<void()> fn)
@@ -543,6 +570,20 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         std::lock_guard<std::mutex> lock(mutex);
         ++attempt;
         return std::move(session);
+    }
+
+    // GUI thread, outside every mutex: back to the PR-1 behaviour, with no session, timer or command left running.
+    void leave()
+    {
+        stop_timer();
+        if (auto stopped = release())
+            stopped->shutdown();
+        // The session is down, so every command task ends at once.
+        std::vector<std::future<void>> finished;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            finished = std::move(commands);
+        }
     }
 
     // GUI thread, with no session running.
@@ -581,6 +622,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     // GUI thread.
     void connected(std::uint64_t id, std::uint64_t gen, bool ok, const std::string& reason)
     {
+        GUI::GUI_App* app = running_app();
+        if (app && app->is_closing())
+            return;
         OnLocalConnectedFn callback;
         std::string device;
         bool refresh = false;
@@ -615,6 +659,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 return;
             }
         }
+        // The session has given up for good.
+        leave();
         // Neutral reasons only: the GUI clears the access code on "5" and shows a network hint on "-1".
         if (callback)
             callback(ConnectStatusFailed, device, reason);
@@ -629,23 +675,26 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         std::string device;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (const auto print = message.find("print"); print != message.end() && print->is_object())
-                shown_job = print->value("job_id", "");
-            if (!always && !pushing)
+            if ((!always && !pushing) || !on_local_message)
                 return;
             callback = on_local_message;
             device   = dev_id;
+            // Only what the GUI actually receives: it is the job the user acts on.
+            if (const auto print = message.find("print"); print != message.end() && print->is_object())
+                shown_job = read_string(*print, "job_id").value_or("");
         }
-        if (callback)
-            callback(device, message.dump());
+        callback(device, message.dump());
     }
 
-    // GUI thread. A CANVAS read the session made on its own (after a reconnect or a filament change) updates the slots.
+    // GUI thread. A CANVAS read the session made on its own (after a reconnect or a filament change) updates the slots;
+    // a failed one (null) withdraws their readiness.
     void canvas(std::uint64_t id, std::uint64_t gen, const nlohmann::json& result)
     {
         if (!current(id, gen))
             return;
         GUI::GUI_App* app = running_app();
+        if (!app || app->is_closing())
+            return;
         std::string device;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -654,11 +703,16 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         MachineObject* obj = find_machine(app, device);
         if (!obj || !app->preset_bundle)
             return;
-        std::vector<CanvasUnit> units;
-        if (parse_canvas_info(result, units) == Error::None)
-            apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
-        else
-            mark_snapshot_failed(*obj);
+        try {
+            std::vector<CanvasUnit> units;
+            if (parse_canvas_info(result, units) == Error::None) {
+                apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
+                return;
+            }
+        } catch (const std::exception& e) {
+            BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 CANVAS update failed: " << e.what();
+        }
+        mark_snapshot_failed(*obj);
     }
 
     // GUI thread.
@@ -686,56 +740,68 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         notify(find_machine(app, device), message);
     }
 
-    // GUI thread. Sends pause (1021), resume (1023) or stop (1022) without waiting for the answer.
-    void job_command(const std::shared_ptr<ElegooCC2Session>& live, std::uint64_t id, std::uint64_t gen, const std::string& command)
+    // GUI thread. Sends pause (1021), resume (1023) or stop (1022) for the job without waiting for the answer;
+    // the session sends it only while that job and generation are still the printer's.
+    void job_command(const std::shared_ptr<ElegooCC2Session>& live,
+                     std::uint64_t id,
+                     std::uint64_t gen,
+                     const std::string& command,
+                     const std::string& named_job)
     {
         const int method = command == "pause" ? 1021 : command == "resume" ? 1023 : 1022;
         std::string job;
-        std::future<void> previous;
+        std::vector<std::future<void>> finished;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!commands_in_flight.insert(command).second)
-                return; // the same command is still waiting for its answer
-            job      = shown_job;
-            previous = std::move(commands[command]);
+            job = named_job.empty() ? shown_job : named_job;
+            if (!commands_in_flight.emplace(command, job, gen).second)
+                return; // the same command for the same job is still waiting for its answer
+            const auto done = std::partition(commands.begin(), commands.end(), [](const std::future<void>& task) {
+                return task.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+            });
+            std::move(done, commands.end(), std::back_inserter(finished));
+            commands.erase(done, commands.end());
         }
-        // The previous one already left the in-flight set, so this waits only for the end of its task.
-        if (previous.valid())
-            previous.wait();
+        // Built in place: a moved-from InFlight would erase the key when it goes.
+        std::shared_ptr<InFlight> in_flight(new InFlight{weak_from_this(), CommandKey{command, job, gen}});
         const auto deadline = Clock::now() + timings.rpc_default;
-        auto run = [weak = weak_from_this(), live, id, gen, command, method, job, deadline] {
-            bool failed = false, timed_out = false;
-            // After a disconnect or a new generation the command fails without a notification.
-            if (live->generation() == gen) {
-                if (job.empty() || live->status_snapshot().job_uuid() != job) {
-                    BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " dropped: the printer's job changed";
-                    failed = true;
-                } else {
-                    try {
-                        static_cast<void>(live->rpc(method, nlohmann::json::object(), remaining(deadline)).get());
-                    } catch (const ElegooCC2Session::PrinterError& e) {
-                        BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused, error code " << e.error_code;
-                        failed = true;
-                    } catch (const std::exception&) {
-                        timed_out = Clock::now() >= deadline;
-                        failed    = timed_out || live->generation() == gen;
-                        BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << (timed_out ? " timed out" : " failed");
-                    }
+        auto run            = [weak = weak_from_this(), live, id, gen, command, method, job, deadline, in_flight]() mutable {
+            const auto keep_key = std::move(in_flight);
+            enum class Notice { None, Refused, Late } notice = Notice::None;
+            if (Clock::now() >= deadline) {
+                notice = Notice::Late;
+            } else {
+                try {
+                    const ElegooCC2Session::Guard guard{gen, job};
+                    static_cast<void>(live->rpc(method, nlohmann::json::object(), remaining(deadline), guard).get());
+                } catch (const ElegooCC2Session::Stale&) {
+                    // Also a new generation; the GUI drops the notice then.
+                    BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " not sent: the printer's job is not the one shown";
+                    notice = Notice::Refused;
+                } catch (const ElegooCC2Session::PrinterError& e) {
+                    BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused, error code " << e.error_code;
+                    notice = Notice::Refused;
+                } catch (const ElegooCC2Session::BadReply&) {
+                    BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " got an invalid answer";
+                    notice = Notice::Refused;
+                } catch (const ElegooCC2Session::Timeout&) {
+                    notice = Notice::Late;
+                } catch (const std::exception& e) {
+                    // Shutdown, disconnect or a new generation: nobody waits for this command any more.
+                    BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 " << command << " ended: " << e.what();
                 }
             }
-            if (auto self = weak.lock()) {
-                if (failed)
-                    self->post([weak, id, gen, command, timed_out] {
-                        if (auto self = weak.lock())
-                            self->notify_failure(id, gen, command, timed_out);
-                    });
-                std::lock_guard<std::mutex> lock(self->mutex);
-                self->commands_in_flight.erase(command);
-            }
+            if (notice == Notice::None)
+                return;
+            if (auto self = weak.lock())
+                self->post([weak, id, gen, command, late = notice == Notice::Late] {
+                    if (auto self = weak.lock())
+                        self->notify_failure(id, gen, command, late);
+                });
         };
         auto task = std::async(std::launch::async, std::move(run));
         std::lock_guard<std::mutex> lock(mutex);
-        commands[command] = std::move(task);
+        commands.push_back(std::move(task));
     }
 
     // GUI thread.
@@ -745,16 +811,24 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (timer.joinable())
             return;
         timer_stop = false;
-        // The agent joins this thread before it releases Shared.
-        timer = std::thread([this, weak = weak_from_this()] {
-            std::unique_lock<std::mutex> lock(mutex);
-            while (!timer_wake.wait_for(lock, flag_check, [this] { return timer_stop; })) {
-                lock.unlock();
-                post([weak] {
-                    if (auto self = weak.lock())
-                        self->check_flag();
-                });
-                lock.lock();
+        timer      = std::thread([weak = weak_from_this(), period = flag_check] {
+            try {
+                for (;;) {
+                    // The agent joins this thread before it releases its state, so the lock always succeeds.
+                    const auto self = weak.lock();
+                    if (!self)
+                        return;
+                    std::unique_lock<std::mutex> lock(self->mutex);
+                    if (self->timer_wake.wait_for(lock, period, [&] { return self->timer_stop; }))
+                        return;
+                    lock.unlock();
+                    self->post([weak] {
+                        if (auto self = weak.lock())
+                            self->check_flag();
+                    });
+                }
+            } catch (const std::exception& e) {
+                BOOST_LOG_TRIVIAL(error) << "Elegoo CC2 flag check stopped: " << e.what();
             }
         });
     }
@@ -773,15 +847,13 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             stopped.join();
     }
 
-    // GUI thread: use_printer_agents switched off closes the session.
+    // GUI thread: use_printer_agents switched off ends session mode.
     void check_flag()
     {
         if (read_flag())
             return;
-        if (auto stopped = release()) {
-            BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 session closed: use_printer_agents is off";
-            stopped->shutdown();
-        }
+        BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 session closed: use_printer_agents is off";
+        leave();
     }
 };
 
@@ -800,16 +872,8 @@ ElegooCC2PrinterAgent::ElegooCC2PrinterAgent(std::string /*log_dir*/,
     , m_shared(std::make_shared<Shared>(m_client_id, std::move(read_flag), std::move(notify), std::move(connection)))
 {}
 
-ElegooCC2PrinterAgent::~ElegooCC2PrinterAgent()
-{
-    disconnect_printer();
-    // The session is down, so every command task ends at once; none may outlive the agent's state.
-    std::map<std::string, std::future<void>> commands;
-    {
-        std::lock_guard<std::mutex> lock(m_shared->mutex);
-        commands = std::move(m_shared->commands);
-    }
-}
+// No command task, timer or session callback may outlive the agent's state.
+ElegooCC2PrinterAgent::~ElegooCC2PrinterAgent() { m_shared->leave(); }
 
 std::optional<std::string> ElegooCC2PrinterAgent::job_command(const std::string& json_str)
 {
@@ -857,8 +921,7 @@ int ElegooCC2PrinterAgent::send_message(std::string, std::string, int, int) { re
 int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params)
 {
     const bool use_session = m_shared->read_flag();
-    if (auto previous = m_shared->release())
-        previous->shutdown();
+    m_shared->leave();
     if (!use_session)
         return BAMBU_NETWORK_SUCCESS;
 
@@ -882,28 +945,31 @@ int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params
 
 int ElegooCC2PrinterAgent::disconnect_printer()
 {
-    m_shared->stop_timer();
-    if (auto stopped = m_shared->release())
-        stopped->shutdown();
+    m_shared->leave();
     return BAMBU_NETWORK_SUCCESS;
 }
 
 // Runs on the GUI thread. Answers come back through the local message callback, like a printer's own.
-int ElegooCC2PrinterAgent::send_message_to_printer(std::string, std::string json_str, int, int)
+int ElegooCC2PrinterAgent::send_message_to_printer(std::string dev_id, std::string json_str, int, int)
 {
     const auto command = job_command(json_str);
+    if (!command)
+        return ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED;
     std::shared_ptr<ElegooCC2Session> live;
     std::uint64_t id = 0;
+    std::string session_dev_id;
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
-        live = m_shared->session;
-        id   = m_shared->attempt;
+        live           = m_shared->session;
+        id             = m_shared->attempt;
+        session_dev_id = m_shared->dev_id;
     }
-    if (!command || !live)
+    // Outside session mode (use_printer_agents off) the agent answers as in PR-1.
+    if (!live)
         return ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED;
-    // Without a live generation there is nothing true to answer with.
+    // The session belongs to one printer; nothing true can be answered for another or without a live generation.
     const std::uint64_t gen = live->generation();
-    if (gen == 0)
+    if (dev_id != session_dev_id || gen == 0)
         return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
 
     if (*command == "push_start" || *command == "push_stop") {
@@ -924,7 +990,7 @@ int ElegooCC2PrinterAgent::send_message_to_printer(std::string, std::string json
                 self->deliver(id, gen, version, true);
         });
     } else {
-        m_shared->job_command(live, id, gen, *command);
+        m_shared->job_command(live, id, gen, *command, envelope_job_id(json_str));
     }
     return BAMBU_NETWORK_SUCCESS;
 }
@@ -1001,30 +1067,55 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
         std::lock_guard<std::mutex> lock(m_mutex);
         m_dialog_canvas.reset();
     }
-    // A short session with the same client id would make the printer drop the persistent one.
-    const auto live = session();
-    std::vector<CanvasUnit> units;
-    Error error = Error::ConnectFailed;
-    if (live && live->ready()) {
-        try {
-            auto answer = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
-            error       = answer.wait_until(deadline) != std::future_status::ready ? Error::Timeout :
-                                                                                     parse_canvas_info(answer.get(), units);
-        } catch (const std::exception&) {
-            error = Error::BadResponse;
-        }
+    std::shared_ptr<ElegooCC2Session> live;
+    std::string session_dev_id;
+    {
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        live           = m_shared->session;
+        session_dev_id = m_shared->dev_id;
     }
+    // A short session with the same client id would make the printer drop the persistent one, and the persistent one
+    // belongs to its own printer only.
+    std::vector<CanvasUnit> units;
+    Error error = !live ? Error::ConnectFailed : session_dev_id != dev_id ? Error::NoTarget : Error::None;
+    if (error == Error::None && !live->ready())
+        error = Error::ConnectFailed;
     if (error == Error::None) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_dialog_canvas = units;
+        auto answer = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
+        if (answer.wait_until(deadline) != std::future_status::ready) {
+            error = Error::Timeout;
+        } else {
+            try {
+                error = parse_canvas_info(answer.get(), units);
+            } catch (const ElegooCC2Session::Timeout&) {
+                error = Error::Timeout;
+            } catch (const ElegooCC2Session::PrinterError&) {
+                error = Error::BadResponse;
+            } catch (const ElegooCC2Session::BadReply&) {
+                error = Error::BadResponse;
+            } catch (const std::exception&) {
+                error = Error::ConnectFailed;
+            }
+        }
     }
 
     GUI::GUI_App* app  = running_app();
     MachineObject* obj = find_machine(app, dev_id);
-    if (error == Error::None && !(obj && app->preset_bundle))
-        error = Error::NoTarget;
+    // Without the application (unit tests only) there is nothing to apply the slots to.
+    if (error == Error::None && app) {
+        if (!obj || !app->preset_bundle) {
+            error = Error::NoTarget;
+        } else {
+            try {
+                apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
+            } catch (const std::exception&) {
+                error = Error::Exception;
+            }
+        }
+    }
     if (error == Error::None) {
-        apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_dialog_canvas = std::move(units);
         return true;
     }
     BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 filament sync through the session failed: " << error_name(error);
@@ -1037,6 +1128,11 @@ bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
 {
     if (m_shared->read_flag())
         return fetch_from_session(dev_id);
+    // The short session below must not overlap a persistent one with the same client id.
+    m_shared->leave();
+    // Without the application (unit tests only) the read below has no preset or machine to work with.
+    if (!running_app())
+        return false;
 
     // One budget for the whole read, so the GUI thread waits at most this long.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);

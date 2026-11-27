@@ -52,6 +52,7 @@ template<class T> std::optional<T> integer(const json& object, const char* key)
 }
 
 std::exception_ptr failure(const char* reason) { return std::make_exception_ptr(std::runtime_error(reason)); }
+std::exception_ptr timed_out() { return std::make_exception_ptr(ElegooCC2Session::Timeout()); }
 
 struct Events
 {
@@ -141,7 +142,7 @@ struct Connection
         }
         if (!queued) {
             if (it->second.promise)
-                it->second.promise->set_exception(failure("Printer request could not be queued"));
+                it->second.promise->set_exception(Clock::now() < deadline ? failure("Printer request could not be queued") : timed_out());
             calls.erase(it);
             if (purpose != Purpose::Caller)
                 close();
@@ -211,6 +212,7 @@ struct Connection
             }
         } else if (call.method == 2005) {
             std::optional<int> tray;
+            json canvas; // null reports a read that failed: no answer, a refusal or a malformed one
             if (!error) {
                 std::vector<Agent::CanvasUnit> units;
                 const auto parsed = Agent::parse_canvas_info(*result, units);
@@ -218,12 +220,14 @@ struct Connection
                     tray = integer<int>(result->at("canvas_info"), "active_tray_id");
                     if (tray && (*tray < -1 || *tray > 3))
                         tray.reset();
-                    if (call.purpose == Purpose::InitialCanvas)
-                        initial_canvas = *result;
-                    else
-                        events.canvas = *result;
+                    canvas = *result;
                 }
             }
+            // Only the reads the session makes on its own; a caller's read answers through its future.
+            if (call.purpose == Purpose::InitialCanvas)
+                initial_canvas = canvas;
+            else if (call.purpose == Purpose::Canvas)
+                events.canvas = std::move(canvas);
             status.set_tray_now(tray);
             if (ready())
                 events.status = status.push_status();
@@ -270,11 +274,11 @@ struct Connection
         const auto result = message.find("result");
         std::exception_ptr error;
         if (Clock::now() >= call.deadline)
-            error = failure("Printer request timed out");
+            error = timed_out();
         else if (integer<int>(message, "method") != call.method || result == message.end())
-            error = failure("Invalid printer response");
+            error = std::make_exception_ptr(ElegooCC2Session::BadReply());
         else if (const auto code = integer<int>(*result, "error_code"); !code)
-            error = failure("Invalid printer error code");
+            error = std::make_exception_ptr(ElegooCC2Session::BadReply());
         else if (*code != 0)
             error = std::make_exception_ptr(ElegooCC2Session::PrinterError(*code));
         complete(std::move(call), result == message.end() ? nullptr : &*result, error, events);
@@ -334,7 +338,7 @@ struct Connection
                 continue;
             }
             auto node = calls.extract(it++);
-            complete(std::move(node.mapped()), nullptr, failure("Printer request timed out"), events);
+            complete(std::move(node.mapped()), nullptr, timed_out(), events);
             if (closed)
                 return;
         }
@@ -560,15 +564,21 @@ std::string ElegooCC2Session::sn() const
     return info ? info->sn : std::string{};
 }
 
-std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::milliseconds timeout)
+std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::milliseconds timeout, std::optional<Guard> guard)
 {
     std::promise<json> promise;
     auto future = promise.get_future();
     std::lock_guard<std::mutex> lock(m_state->mutex);
-    if (!m_state->connection || !m_state->connection->ready())
+    const auto& link = m_state->connection;
+    if (!link || !link->ready())
         promise.set_exception(failure("Printer disconnected"));
+    // The status model changes only under this mutex, so the guard holds while the request is encoded and queued.
+    // Bytes already queued are written by the transport right after; that window is accepted.
+    else if (guard && (guard->generation != m_state->generation || guard->job_uuid.empty() ||
+                       link->status.job_uuid() != guard->job_uuid || timeout <= 0ms))
+        promise.set_exception(std::make_exception_ptr(Stale()));
     else
-        m_state->connection->request(method, params, timeout, Connection::Purpose::Caller, std::move(promise));
+        link->request(method, params, timeout, Connection::Purpose::Caller, std::move(promise));
     return future;
 }
 

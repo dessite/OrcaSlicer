@@ -40,6 +40,26 @@ public:
         explicit PrinterError(int code) : std::runtime_error("The printer refused the request"), error_code(code) {}
         int error_code;
     };
+    // The answer is not a reply to the request: no integer error code or another method.
+    struct BadReply : std::runtime_error
+    {
+        BadReply() : std::runtime_error("Invalid printer response") {}
+    };
+    struct Timeout : std::runtime_error
+    {
+        Timeout() : std::runtime_error("Printer request timed out") {}
+    };
+    // The guard no longer held when the request was about to be queued, so nothing was sent.
+    struct Stale : std::runtime_error
+    {
+        Stale() : std::runtime_error("The printer changed before the request was sent") {}
+    };
+    // What must still hold when a request is queued: the generation and the printer's current, non-empty job.
+    struct Guard
+    {
+        std::uint64_t generation = 0;
+        std::string job_uuid;
+    };
 
     static std::shared_ptr<ElegooCC2Session> start(
         ElegooCC2PrinterAgent::Target target, std::string mqtt_port, std::string client_id, Callbacks cb, ElegooCC2Timings t = {});
@@ -51,9 +71,13 @@ public:
     std::string sn() const;
     bool ready() const;
     std::optional<ElegooCC2PrinterAgent::SystemInfo> system_info() const;
-    // Returns the matching reply's result. A device refusal carries its code in PrinterError.
-    // Malformed replies, timeout and disconnect fail the future with std::runtime_error.
-    std::future<nlohmann::json> rpc(int method, nlohmann::json params, std::chrono::milliseconds timeout);
+    // Returns the matching reply's result. A device refusal fails the future with PrinterError, a malformed reply with
+    // BadReply, no answer before the timeout with Timeout, a guard that no longer holds with Stale (nothing is sent), and
+    // shutdown or disconnect with a plain std::runtime_error.
+    std::future<nlohmann::json> rpc(int method,
+                                    nlohmann::json params,
+                                    std::chrono::milliseconds timeout,
+                                    std::optional<Guard> guard = std::nullopt);
     ElegooCC2Status status_snapshot() const;
 
 private:

@@ -68,6 +68,7 @@ struct Options
     bool gap_during_initial_reads = false;
     bool delta_after_resync       = false;
     bool wait_for_storage_release = false;
+    bool refuse_later_canvas      = false; // every CANVAS read after the first answers with an error code
 };
 
 struct Observations
@@ -81,7 +82,7 @@ struct Observations
     std::vector<std::string> passwords;
     std::vector<std::string> filters;
     std::vector<json> layer_params;
-    std::atomic<unsigned> canvases{0};
+    std::atomic<unsigned> canvases{0}, null_canvases{0};
     std::atomic<unsigned> storage_reads{0}, release_storage{0};
 
     std::string failure()
@@ -201,6 +202,10 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     ++seen->canvas_reads;
                     if (!options.answer_optional)
                         continue;
+                    if (options.refuse_later_canvas && seen->canvas_reads > 1) {
+                        result["error_code"] = 1;
+                        break;
+                    }
                     result["canvas_info"] = {{"active_tray_id", -1}, {"canvas_list", json::array({{{"connected", 0}}})}};
                     break;
                 case 1046: {
@@ -287,10 +292,12 @@ struct Printer
                 s->failures.push_back(std::move(reason));
             }
         };
-        cb.on_canvas = [s = seen](std::uint64_t gen, json) {
+        cb.on_canvas = [s = seen](std::uint64_t gen, json canvas) {
             std::lock_guard<std::mutex> lock(s->mutex);
             s->callbacks[gen].push_back("canvas");
             ++s->canvases;
+            if (canvas.is_null())
+                ++s->null_canvases;
         };
         session = Session::start({"device", "127.0.0.1", http.port(), token}, broker.port(), client_id, std::move(cb), t);
     }
@@ -349,8 +356,8 @@ TEST_CASE("Each generation announces connection before its initial CANVAS and st
     auto t                     = timings();
     t.rpc_default              = 650ms;
     Printer p(o, 2, t);
-    const std::vector<std::string> expected = o.answer_optional ? std::vector<std::string>{"connect", "canvas", "status"} :
-                                                                  std::vector<std::string>{"connect", "status"};
+    // An unanswered initial CANVAS read is reported too, as null.
+    const std::vector<std::string> expected{"connect", "canvas", "status"};
     for (unsigned attempt = 1; attempt <= 2; ++attempt) {
         REQUIRE(until([&] { return p.seen->storage_reads == attempt; }));
         CHECK_FALSE(p.session->ready());
@@ -409,7 +416,8 @@ TEST_CASE("A session requires full status and tolerates unanswered optional read
         options.answer_optional = false;
         Printer p(options);
         REQUIRE(p.connected());
-        CHECK(p.seen->canvases == 0);
+        REQUIRE(until([&] { return p.seen->canvases == 1; }));
+        CHECK(p.seen->null_canvases == 1);
         p.finish();
     }
 }
@@ -512,13 +520,56 @@ TEST_CASE("A call times out and an invalid error code or mismatched method fails
     REQUIRE(p.connected());
     auto pending = p.call(9000, 90ms);
     REQUIRE(pending.wait_for(500ms) == std::future_status::ready);
-    CHECK_THROWS_AS(pending.get(), std::runtime_error);
+    CHECK_THROWS_AS(pending.get(), Session::Timeout);
     for (const int method : {9001, 9006, 9007}) {
+        CAPTURE(method);
         auto invalid = p.call(method);
         REQUIRE(invalid.wait_for(300ms) == std::future_status::ready);
-        CHECK_THROWS_AS(invalid.get(), std::runtime_error);
+        CHECK_THROWS_AS(invalid.get(), Session::BadReply);
     }
     CHECK(p.call(9010).get() == json{{"error_code", 0}});
+    p.finish();
+}
+
+TEST_CASE("A guarded call is sent only while its generation, job and deadline hold", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    (void) p.call(9005).get(); // the printer reports job1
+    REQUIRE(until([&] { return p.session->status_snapshot().job_uuid() == "job1"; }));
+    const auto gen = p.session->generation();
+    auto guarded   = [&](Session::Guard guard, std::chrono::milliseconds timeout) {
+        return p.session->rpc(9000, json::object(), timeout, std::move(guard));
+    };
+
+    auto sent = guarded({gen, "job1"}, 1s);
+    REQUIRE(until([&] { return p.seen->unanswered == 1; }));
+
+    const Session::Guard other_job{gen, "job0"}, no_job{gen, ""}, other_generation{gen + 1, "job1"};
+    for (const auto& guard : {other_job, no_job, other_generation}) {
+        CAPTURE(guard.generation, guard.job_uuid);
+        auto stale = guarded(guard, 1s);
+        REQUIRE(stale.wait_for(0ms) == std::future_status::ready);
+        CHECK_THROWS_AS(stale.get(), Session::Stale);
+    }
+    auto expired = guarded({gen, "job1"}, 0ms);
+    REQUIRE(expired.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(expired.get(), Session::Stale);
+    CHECK_FALSE(until([&] { return p.seen->unanswered > 1; }, 200ms));
+    p.finish();
+}
+
+TEST_CASE("A refused CANVAS read after a filament change is reported as null", "[ElegooCC2Session]")
+{
+    Options o;
+    o.refuse_later_canvas = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvases == 1; }));
+    CHECK(p.seen->null_canvases == 0);
+    (void) p.call(9005).get(); // leaves sub status 1150-1166
+    REQUIRE(until([&] { return p.seen->canvases == 2; }));
+    CHECK(p.seen->null_canvases == 1);
     p.finish();
 }
 
