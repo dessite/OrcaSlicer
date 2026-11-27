@@ -482,6 +482,25 @@ TEST_CASE("Failure logs keep the HTTP status from headers and the exact integer 
     CHECK(has_line_with(lines, {auth, "chunk 1/1", "finished: Rejected", "http=200", "error_code=18446744073709551615"}));
 }
 
+TEST_CASE("A truncated HTTP response returns a network error and logs its status", "[ElegooCC2Print]")
+{
+    LogCapture capture;
+    ScopedTemporaryDir temp("elegoo-cc2-truncated-resp");
+    const auto file = write_file(temp.path(), "plate.gcode", "G28\n");
+
+    HttpServer server([](const HttpServer::Request&, std::size_t) {
+        return HttpServer::truncated_response(http::status::service_unavailable, R"({"error_code":)", 64);
+    });
+
+    const std::string auth = authority_of(server);
+    CHECK(Upload::upload(auth, test_token, file, "plate.gcode", {}, {}) == Upload::Result::NetworkError);
+    CHECK(server.errors().empty());
+    CHECK(server.requests().size() == 1);
+
+    const auto lines = split_lines(capture.text());
+    CHECK(has_line_with(lines, {auth, "chunk 1/1", "finished: NetworkError", "http=503", "curl="}));
+}
+
 TEST_CASE("No log line contains the token", "[ElegooCC2Print]")
 {
     LogCapture capture;

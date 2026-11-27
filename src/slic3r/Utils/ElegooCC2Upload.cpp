@@ -146,24 +146,20 @@ ChunkOutcome upload_chunk(const std::string& url,
         .perform_sync();
 
     ChunkOutcome outcome;
-    outcome.http_status = http_status;
+    outcome.http_status = (http_status == 0 && !received_headers.empty()) ? last_header_status(received_headers) : http_status;
     outcome.curl_error  = std::move(curl_error);
     if (error_called && http_status == 0) {
         outcome.result = Result::NetworkError;
         return outcome;
     }
-    if (http_status == 0 && !received_headers.empty()) {
-        http_status         = last_header_status(received_headers);
-        outcome.http_status = http_status;
-    }
     const auto parsed_code = parse_error_code(response_body);
     if (parsed_code)
         outcome.error_code = parsed_code->text;
-    if (http_status == 401) {
+    if (outcome.http_status == 401) {
         outcome.result = Result::Unauthorized;
         return outcome;
     }
-    if (completed && http_status == 200 && parsed_code && parsed_code->is_zero) {
+    if (completed && outcome.http_status == 200 && parsed_code && parsed_code->is_zero) {
         outcome.result = Result::Ok;
         return outcome;
     }

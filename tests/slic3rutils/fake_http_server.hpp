@@ -1,9 +1,11 @@
 #pragma once
 
+#include <boost/asio/buffer.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/beast/core/error.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/error.hpp>
@@ -21,6 +23,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -49,6 +52,16 @@ public:
 
     // Returning this from a Script closes the connection without sending an HTTP response.
     static Response drop_connection() { return Response{boost::beast::http::status::unknown, 11}; }
+
+    // Returning this from a Script sends headers declaring declared_length bytes, writes body, and closes the connection.
+    static Response truncated_response(boost::beast::http::status status, std::string body, std::size_t declared_length)
+    {
+        Response response{status, 11};
+        response.set(boost::beast::http::field::content_type, "application/json");
+        response.content_length(declared_length);
+        response.body() = std::move(body);
+        return response;
+    }
 
     explicit FakeHttpServer(Script script)
         : m_script(std::move(script)), m_thread([this] {
@@ -89,6 +102,17 @@ private:
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_errors.push_back(std::move(message));
+    }
+
+    void finish_response()
+    {
+        boost::beast::error_code ignored;
+        m_socket.shutdown(tcp::socket::shutdown_send, ignored);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            ++m_handled;
+        }
+        accept();
     }
 
     void accept()
@@ -138,16 +162,20 @@ private:
                     return accept();
                 }
                 m_response.keep_alive(false);
+                if (m_response.has_content_length()) {
+                    std::ostringstream raw;
+                    raw << "HTTP/" << (m_response.version() / 10) << '.' << (m_response.version() % 10) << ' ' << m_response.result_int()
+                        << ' ' << m_response.reason() << "\r\n";
+                    for (const auto& field : m_response)
+                        raw << field.name_string() << ": " << field.value() << "\r\n";
+                    raw << "\r\n" << m_response.body();
+                    m_raw_response = raw.str();
+                    boost::asio::async_write(m_socket, boost::asio::buffer(m_raw_response),
+                                             [this](boost::beast::error_code, std::size_t) { finish_response(); });
+                    return;
+                }
                 m_response.prepare_payload();
-                boost::beast::http::async_write(m_socket, m_response, [this](boost::beast::error_code, std::size_t) {
-                    boost::beast::error_code ignored;
-                    m_socket.shutdown(tcp::socket::shutdown_send, ignored);
-                    {
-                        std::lock_guard<std::mutex> lock(m_mutex);
-                        ++m_handled;
-                    }
-                    accept();
-                });
+                boost::beast::http::async_write(m_socket, m_response, [this](boost::beast::error_code, std::size_t) { finish_response(); });
             });
         });
     }
@@ -160,6 +188,7 @@ private:
     boost::beast::flat_buffer m_buffer;
     std::optional<boost::beast::http::request_parser<boost::beast::http::string_body>> m_parser;
     Response m_response;
+    std::string m_raw_response;
     mutable std::mutex m_mutex;
     std::vector<Request> m_requests;
     std::vector<std::string> m_errors;
