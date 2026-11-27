@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -63,6 +64,10 @@ struct Options
     bool answer_full         = true;
     bool answer_optional     = true;
     bool hold_resync         = false;
+
+    bool gap_during_initial_reads = false;
+    bool delta_after_resync       = false;
+    bool wait_for_storage_release = false;
 };
 
 struct Observations
@@ -70,12 +75,14 @@ struct Observations
     std::atomic<unsigned> registrations{0}, connects{0}, pings{0}, full_reads{0}, canvas_reads{0}, layer_reads{0}, unanswered{0};
     std::mutex mutex;
     std::vector<json> statuses;
+    std::map<std::uint64_t, std::vector<std::string>> callbacks;
     std::vector<std::string> failures;
     std::vector<std::string> mqtt_clients;
     std::vector<std::string> passwords;
     std::vector<std::string> filters;
     std::vector<json> layer_params;
     std::atomic<unsigned> canvases{0};
+    std::atomic<unsigned> storage_reads{0}, release_storage{0};
 
     std::string failure()
     {
@@ -87,6 +94,12 @@ struct Observations
     {
         std::lock_guard<std::mutex> lock(mutex);
         return statuses;
+    }
+
+    std::vector<std::string> events_for(std::uint64_t generation)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return callbacks.at(generation);
     }
 };
 
@@ -138,6 +151,9 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
         ++seen->registrations;
         publish(peer, client + "register_response", {{"error", options.registration}});
         int delta_id = 100;
+        auto delta   = [&](int id, const json& result) {
+            publish(peer, root + "api_status", {{"method", 6000}, {"id", id}, {"result", result}});
+        };
         try {
             for (;;) {
                 const auto packet = peer.read_packet();
@@ -166,10 +182,19 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         continue;
                     result["machine_status"] = {{"status", 1}, {"sub_status", 0}};
                     result["heater_bed"]     = {{"temperature", 34}};
+                    if (options.delta_after_resync && seen->full_reads > 1)
+                        result["heater_bed"]["temperature"] = seen->full_reads == 2 ? 35 : 42;
                     break;
                 case 1048:
+                    ++seen->storage_reads;
+                    if (options.gap_during_initial_reads) {
+                        delta(101, {{"heater_bed", {{"temperature", 34}}}});
+                        delta(103, {{"heater_bed", {{"temperature", 35}}}});
+                    }
                     if (!options.answer_optional)
                         continue;
+                    if (options.wait_for_storage_release && !until([&] { return seen->release_storage == seen->storage_reads; }))
+                        throw std::runtime_error("Test did not release the storage reply");
                     result["internal"] = {{"total_bytes", 1024000}, {"used_bytes", 1024}};
                     break;
                 case 2005:
@@ -190,14 +215,11 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 case 9002: result["error_code"] = 1026; break;
                 case 9003: return; // Drop the connection without an answer.
                 case 9004:         // A delta followed by a gap. An attribute change has its own sequence.
-                    publish(peer, root + "api_status",
-                            {{"method", 6000}, {"id", ++delta_id}, {"result", {{"heater_bed", {{"temperature", 35}}}}}});
+                    delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
                     publish(peer, root + "api_status", {{"method", 6008}, {"id", 1}, {"result", json::object()}});
                     delta_id += 2;
-                    publish(peer, root + "api_status",
-                            {{"method", 6000}, {"id", delta_id}, {"result", {{"heater_bed", {{"temperature", 36}}}}}});
-                    publish(peer, root + "api_status",
-                            {{"method", 6000}, {"id", ++delta_id}, {"result", {{"heater_bed", {{"temperature", 37}}}}}});
+                    delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
+                    delta(++delta_id, {{"heater_bed", {{"temperature", 42}}}});
                     break;
                 case 9005:
                     for (const int sub_status : {1150, 1166, 2075}) {
@@ -210,6 +232,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 }
                 publish(peer, client + "api_response",
                         {{"id", req.at("id")}, {"method", method == 9007 ? 9999 : method}, {"result", result}});
+                if (options.delta_after_resync && method == 1002 && seen->full_reads == 2)
+                    delta(++delta_id, {{"extruder", {{"temperature", 61}}}});
             }
         } catch (const boost::system::system_error&) {
             // shutdown() ends the WebSocket without waiting for the fake printer.
@@ -237,7 +261,7 @@ struct Printer
     Broker broker;
     std::shared_ptr<Session> session;
 
-    explicit Printer(Options o = {}, unsigned connections = 1)
+    explicit Printer(Options o = {}, unsigned connections = 1, Slic3r::ElegooCC2Timings t = timings())
         : http([o](const auto&, std::size_t n) {
             json info = {{"sn", n && o.replace_serial ? new_serial : serial}, {"machine_model", o.model}};
             if (o.version != "omit")
@@ -249,23 +273,34 @@ struct Printer
         , broker(broker_script(o, seen), Broker::Handshake::Accept, connections)
     {
         Session::Callbacks cb;
-        cb.on_status = [s = seen](std::uint64_t, json status) {
+        cb.on_status = [s = seen](std::uint64_t gen, json status) {
             std::lock_guard<std::mutex> lock(s->mutex);
+            s->callbacks[gen].push_back("status");
             s->statuses.push_back(std::move(status));
         };
-        cb.on_connect = [s = seen](std::uint64_t, bool ok, std::string reason) {
+        cb.on_connect = [s = seen](std::uint64_t gen, bool ok, std::string reason) {
+            std::lock_guard<std::mutex> lock(s->mutex);
             if (ok) {
+                s->callbacks[gen].push_back("connect");
                 ++s->connects;
             } else {
-                std::lock_guard<std::mutex> lock(s->mutex);
                 s->failures.push_back(std::move(reason));
             }
         };
-        cb.on_canvas = [s = seen](std::uint64_t, json) { ++s->canvases; };
-        session      = Session::start({"device", "127.0.0.1", http.port(), token}, broker.port(), client_id, std::move(cb), timings());
+        cb.on_canvas = [s = seen](std::uint64_t gen, json) {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->callbacks[gen].push_back("canvas");
+            ++s->canvases;
+        };
+        session = Session::start({"device", "127.0.0.1", http.port(), token}, broker.port(), client_id, std::move(cb), t);
     }
 
     ~Printer() { session->shutdown(); }
+    void finish()
+    {
+        session->shutdown();
+        CHECK_NOTHROW(broker.join());
+    }
     bool connected() const
     {
         return until([&] { return seen->connects > 0 && session->ready(); });
@@ -274,7 +309,7 @@ struct Printer
 };
 } // namespace
 
-TEST_CASE("A session connects, registers and reports ready after the first full status", "[ElegooCC2Session]")
+TEST_CASE("A session connects, registers and exposes the validated printer identity", "[ElegooCC2Session]")
 {
     Printer p;
     REQUIRE(p.connected());
@@ -303,6 +338,58 @@ TEST_CASE("A session connects, registers and reports ready after the first full 
     CHECK_FALSE(p.session->system_info());
     CHECK(p.session->generation() == 0);
     CHECK(p.session->status_snapshot().raw_status() == -1);
+    p.finish();
+}
+
+TEST_CASE("Each generation announces connection before its initial CANVAS and status callbacks", "[ElegooCC2Session]")
+{
+    Options o;
+    o.answer_optional          = GENERATE(true, false);
+    o.wait_for_storage_release = true;
+    auto t                     = timings();
+    t.rpc_default              = 650ms;
+    Printer p(o, 2, t);
+    const std::vector<std::string> expected = o.answer_optional ? std::vector<std::string>{"connect", "canvas", "status"} :
+                                                                  std::vector<std::string>{"connect", "status"};
+    for (unsigned attempt = 1; attempt <= 2; ++attempt) {
+        REQUIRE(until([&] { return p.seen->storage_reads == attempt; }));
+        CHECK_FALSE(p.session->ready());
+        CHECK(p.session->generation() == 0);
+        CHECK(p.session->status_snapshot().raw_status() == -1);
+        auto premature = p.call(9010);
+        CHECK(premature.wait_for(0ms) == std::future_status::ready);
+        p.seen->release_storage = attempt;
+        CHECK_THROWS_AS(premature.get(), std::runtime_error);
+        REQUIRE(until([&] { return p.seen->connects == attempt; }));
+        const auto gen = p.session->generation();
+        REQUIRE(gen != 0);
+        REQUIRE(until([&] { return p.seen->events_for(gen).size() >= expected.size(); }));
+        auto events = p.seen->events_for(gen);
+        events.resize(expected.size());
+        CHECK(events == expected);
+        if (attempt == 1)
+            CHECK_THROWS_AS(p.call(9003).get(), std::runtime_error);
+    }
+    p.finish();
+}
+
+TEST_CASE("A full status timeout in the tick that settles the initial reads suppresses connection and status callbacks",
+          "[ElegooCC2Session]")
+{
+    Options o;
+    o.answer_optional          = false;
+    o.gap_during_initial_reads = true;
+    o.hold_resync              = true;
+    // All three pending reads expire before the first tick. The required resync has the last request ID.
+    auto t         = timings();
+    t.tick         = 750ms;
+    t.pong_timeout = 3s;
+    Printer p(o, 1, t);
+    REQUIRE(until([&] { return p.seen->full_reads == 2; }));
+    REQUIRE(until([&] { return p.http.requests().size() >= 2; }));
+    CHECK(p.seen->connects == 0);
+    CHECK(p.seen->pushes().empty());
+    p.finish();
 }
 
 TEST_CASE("A session requires full status and tolerates unanswered optional reads", "[ElegooCC2Session]")
@@ -315,6 +402,7 @@ TEST_CASE("A session requires full status and tolerates unanswered optional read
         REQUIRE(until([&] { return p.http.requests().size() >= 2; }));
         CHECK_FALSE(p.session->ready());
         CHECK(p.seen->pushes().empty());
+        p.finish();
     }
     SECTION("Unanswered storage and CANVAS reads allow connection")
     {
@@ -322,6 +410,7 @@ TEST_CASE("A session requires full status and tolerates unanswered optional read
         Printer p(options);
         REQUIRE(p.connected());
         CHECK(p.seen->canvases == 0);
+        p.finish();
     }
 }
 
@@ -333,6 +422,7 @@ TEST_CASE("Already registered counts as registered and too many clients stops re
         options.registration = "already registered";
         Printer p(options);
         CHECK(p.connected());
+        p.finish();
     }
     SECTION("A full client list ends the session")
     {
@@ -342,6 +432,7 @@ TEST_CASE("Already registered counts as registered and too many clients stops re
         CHECK_FALSE(until([&] { return p.http.requests().size() > 1; }, 3 * timings().reconnect_max));
         CHECK(p.seen->registrations == 1);
         CHECK_FALSE(p.session->ready());
+        p.finish();
     }
 }
 
@@ -353,6 +444,7 @@ TEST_CASE("A 401 is terminal and reported as unauthorized", "[ElegooCC2Session]"
     REQUIRE(until([&] { return p.seen->failure() == "unauthorized"; }));
     CHECK_FALSE(until([&] { return p.http.requests().size() > 1; }, 3 * timings().reconnect_max));
     CHECK(p.seen->registrations == 0);
+    p.finish();
 }
 
 TEST_CASE("An incompatible model or missing firmware ends the session before registration", "[ElegooCC2Session]")
@@ -364,6 +456,7 @@ TEST_CASE("An incompatible model or missing firmware ends the session before reg
     Printer p(o);
     REQUIRE(until([&] { return p.seen->failure() == "not_cc2"; }));
     CHECK(p.seen->registrations == 0);
+    p.finish();
 }
 
 TEST_CASE("Application PING uses the client topic and PONG keeps the session alive", "[ElegooCC2Session]")
@@ -374,6 +467,7 @@ TEST_CASE("Application PING uses the client topic and PONG keeps the session ali
     CHECK_FALSE(until([&] { return !p.session->ready(); }, 2 * timings().pong_timeout));
     CHECK(p.session->generation() == gen);
     CHECK(p.seen->pings >= 3);
+    p.finish();
 }
 
 TEST_CASE("A missing PONG reconnects with the same client id", "[ElegooCC2Session]")
@@ -385,9 +479,12 @@ TEST_CASE("A missing PONG reconnects with the same client id", "[ElegooCC2Sessio
     const auto gen = p.session->generation();
     REQUIRE(until([&] { return p.seen->connects == 2; }));
     CHECK(p.session->generation() > gen);
-    std::lock_guard<std::mutex> lock(p.seen->mutex);
-    const std::vector<std::string> expected{client_id, client_id};
-    CHECK(p.seen->mqtt_clients == expected);
+    {
+        std::lock_guard<std::mutex> lock(p.seen->mutex);
+        const std::vector<std::string> expected{client_id, client_id};
+        CHECK(p.seen->mqtt_clients == expected);
+    }
+    p.finish();
 }
 
 TEST_CASE("A reconnect to another serial number starts a new generation and fails pending calls", "[ElegooCC2Session]")
@@ -406,6 +503,7 @@ TEST_CASE("A reconnect to another serial number starts a new generation and fail
     CHECK(p.session->sn() == new_serial);
     CHECK(p.seen->canvas_reads == 2);
     CHECK(p.seen->unanswered == 1);
+    p.finish();
 }
 
 TEST_CASE("A call times out and an invalid error code or mismatched method fails the call", "[ElegooCC2Session]")
@@ -421,6 +519,7 @@ TEST_CASE("A call times out and an invalid error code or mismatched method fails
         CHECK_THROWS_AS(invalid.get(), std::runtime_error);
     }
     CHECK(p.call(9010).get() == json{{"error_code", 0}});
+    p.finish();
 }
 
 TEST_CASE("A printer rejection preserves its numeric error code", "[ElegooCC2Session]")
@@ -433,6 +532,7 @@ TEST_CASE("A printer rejection preserves its numeric error code", "[ElegooCC2Ses
     } catch (const Session::PrinterError& error) {
         CHECK(error.error_code == 1026);
     }
+    p.finish();
 }
 
 TEST_CASE("A delta gap requests a full status", "[ElegooCC2Session]")
@@ -442,6 +542,21 @@ TEST_CASE("A delta gap requests a full status", "[ElegooCC2Session]")
     (void) p.call(9004).get();
     REQUIRE(until([&] { return p.seen->full_reads >= 2; }));
     CHECK(p.seen->full_reads == 2);
+    p.finish();
+}
+
+TEST_CASE("A delta that overtakes the full status reply triggers another read on the next gap", "[ElegooCC2Session]")
+{
+    Options o;
+    o.delta_after_resync = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.call(9004).get();
+    // 103 reveals the gap; 104 arrives before the stale 1002. Delta 105 changes only the extruder.
+    CHECK(until([&] { return p.session->status_snapshot().push_status().at("print").value("bed_temper", 0) == 42; }));
+    CHECK(p.seen->full_reads == 3);
+    CHECK(p.session->status_snapshot().push_status().at("print").at("bed_temper") == 42);
+    p.finish();
 }
 
 TEST_CASE("Heartbeats keep the last confirmed status while a delta gap is being repaired", "[ElegooCC2Session]")
@@ -455,6 +570,7 @@ TEST_CASE("Heartbeats keep the last confirmed status while a delta gap is being 
     const auto n = p.seen->pushes().size();
     REQUIRE(until([&] { return p.seen->pushes().size() > n; }));
     CHECK(p.seen->pushes().back().at("print").at("bed_temper") == 35);
+    p.finish();
 }
 
 TEST_CASE("A new job reads its layers once and leaving a filament change refreshes CANVAS", "[ElegooCC2Session]")
@@ -465,8 +581,11 @@ TEST_CASE("A new job reads its layers once and leaving a filament change refresh
     REQUIRE(until([&] { return p.session->status_snapshot().push_status().at("print").value("total_layer_num", 0) == 37; }));
     REQUIRE(until([&] { return p.seen->canvases == 2; }));
     CHECK(p.seen->layer_reads == 1);
-    std::lock_guard<std::mutex> lock(p.seen->mutex);
-    CHECK(p.seen->layer_params == std::vector<json>{json{{"filename", "sample.gcode"}, {"storage_media", "local"}}});
+    {
+        std::lock_guard<std::mutex> lock(p.seen->mutex);
+        CHECK(p.seen->layer_params == std::vector<json>{json{{"filename", "sample.gcode"}, {"storage_media", "local"}}});
+    }
+    p.finish();
 }
 
 TEST_CASE("Heartbeat repeats the last status only while the session is alive", "[ElegooCC2Session]")
@@ -475,13 +594,15 @@ TEST_CASE("Heartbeat repeats the last status only while the session is alive", "
     o.pong = false;
     Printer p(o);
     REQUIRE(p.connected());
+    const auto gen = p.session->generation();
     REQUIRE(until([&] { return p.seen->pushes().size() >= 3; }));
     const auto pushes = p.seen->pushes();
     CHECK(pushes.back() == pushes[pushes.size() - 2]);
     CHECK(pushes.back()["print"]["bed_temper"] == 34);
-    REQUIRE(until([&] { return p.session->generation() == 0; }));
-    const auto count = p.seen->pushes().size();
-    CHECK_FALSE(until([&] { return p.seen->pushes().size() != count; }, 3 * timings().heartbeat));
+    REQUIRE(until([&] { return p.http.requests().size() >= 2; }));
+    const auto count = p.seen->events_for(gen).size();
+    CHECK_FALSE(until([&] { return p.seen->events_for(gen).size() != count; }, 3 * timings().heartbeat));
+    p.finish();
 }
 
 TEST_CASE("Shutdown with a pending call fails it and joins in under a second", "[ElegooCC2Session]")
@@ -496,6 +617,7 @@ TEST_CASE("Shutdown with a pending call fails it and joins in under a second", "
     REQUIRE(pending.wait_for(0ms) == std::future_status::ready);
     CHECK_THROWS_AS(pending.get(), std::runtime_error);
     CHECK_FALSE(p.session->ready());
+    p.finish();
 }
 
 TEST_CASE("The token and full serial number stay out of log lines", "[ElegooCC2Session]")
@@ -517,12 +639,14 @@ TEST_CASE("The token and full serial number stay out of log lines", "[ElegooCC2S
         Printer p;
         REQUIRE(p.connected());
         (void) p.call(9004).get();
+        p.finish();
     }
     Options o;
     o.version.clear();
     {
         Printer p(o);
         REQUIRE(until([&] { return p.seen->failure() == "not_cc2"; }));
+        p.finish();
     }
     capture.sink->flush();
     const auto log = capture.stream->str();

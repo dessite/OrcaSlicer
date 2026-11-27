@@ -46,7 +46,7 @@ public:
     ~ElegooCC2Session();
     // Invalidate the generation and fail pending calls before joining the worker. Call from outside its callbacks.
     void shutdown();
-    // Zero until full status arrives and after the connection expires.
+    // Zero until full status arrives and the initial CANVAS and storage reads settle, and after the connection expires.
     std::uint64_t generation() const;
     std::string sn() const;
     bool ready() const;

@@ -97,11 +97,12 @@ struct Connection
     bool received_pong     = false;
     int initial_reads      = 0;
     bool changing_filament = false;
+    std::optional<json> initial_canvas;
     std::string layer_uuid;
     std::string terminal_reason;
     Clock::time_point registration_deadline, last_pong, next_ping, next_heartbeat;
 
-    bool ready() const { return !closed && full_received && Clock::now() - last_pong < timings.pong_timeout; }
+    bool ready() const { return !closed && announced && Clock::now() - last_pong < timings.pong_timeout; }
 
     void close()
     {
@@ -121,6 +122,11 @@ struct Connection
                  std::optional<std::promise<json>> promise = {},
                  std::string uuid                          = {})
     {
+        if (closed) {
+            if (promise)
+                promise->set_exception(failure("Printer disconnected"));
+            return;
+        }
         const auto deadline = Clock::now() + timeout;
         const auto id       = ++next_id;
         auto it             = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid)}).first;
@@ -153,14 +159,10 @@ struct Connection
     void status_frame(const json& frame, std::optional<int> delta_id, Events& events)
     {
         if (delta_id) {
-            if (!full_received)
+            // A delta may overtake the full reply on the other MQTT topic. Leave the counter
+            // at the gap so the next delta can detect a change missing from that full status.
+            if (!full_received || awaiting_full)
                 return;
-            if (awaiting_full) {
-                // Keep the sequence aligned until 1002 restores the baseline. Applying the
-                // contents would expose an incomplete merge through a snapshot or heartbeat.
-                status.apply_delta(*delta_id, nullptr);
-                return;
-            }
             if (status.apply_delta(*delta_id, frame) != ElegooCC2Status::Delta::Applied) {
                 request_full();
                 return;
@@ -216,7 +218,10 @@ struct Connection
                     tray = integer<int>(result->at("canvas_info"), "active_tray_id");
                     if (tray && (*tray < -1 || *tray > 3))
                         tray.reset();
-                    events.canvas = *result;
+                    if (call.purpose == Purpose::InitialCanvas)
+                        initial_canvas = *result;
+                    else
+                        events.canvas = *result;
                 }
             }
             status.set_tray_now(tray);
@@ -238,9 +243,12 @@ struct Connection
                 events.status = status.push_status();
             }
         }
-        if ((call.purpose == Purpose::InitialCanvas || call.purpose == Purpose::InitialStorage) && --initial_reads == 0 && ready()) {
+        if ((call.purpose == Purpose::InitialCanvas || call.purpose == Purpose::InitialStorage) && --initial_reads == 0) {
             announced        = true;
             events.connected = true;
+            events.canvas    = std::move(initial_canvas);
+            events.status    = status.push_status();
+            next_heartbeat   = Clock::now() + timings.heartbeat;
         }
         if (call.promise) {
             if (error)
@@ -438,6 +446,10 @@ struct ElegooCC2Session::State
                 if (stopping || link->closed)
                     return;
                 apply(events);
+                // Processing a message or expiring several requests in one tick can close the link.
+                // Only a live generation whose initial reads have settled may publish its events.
+                if (stopping || !link->ready())
+                    return;
             }
             emit(gen, std::move(events));
         };
@@ -563,6 +575,6 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
 ElegooCC2Status ElegooCC2Session::status_snapshot() const
 {
     std::lock_guard<std::mutex> lock(m_state->mutex);
-    return m_state->connection ? m_state->connection->status : ElegooCC2Status{};
+    return m_state->connection && m_state->connection->ready() ? m_state->connection->status : ElegooCC2Status{};
 }
 } // namespace Slic3r
