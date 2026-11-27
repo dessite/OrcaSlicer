@@ -181,8 +181,9 @@ void ElegooCC2Status::track_job(const json& frame)
     // The latch holds FINISH through the end sequence (2077, the job cleared, Idle, "complete"), which the
     // printer spreads over separate frames: set by a frame carrying 2077 or "complete", released by a new job
     // or by a frame changing the status or sub status to running (2 without 2077, which may come in two frames).
+    // A field that is not a valid integer counts as missing, so it changes nothing.
     const int  sub_status    = sub_status_of(m_status);
-    const bool status_change = find(frame, {"machine_status", "status"}) || find(frame, {"machine_status", "sub_status"});
+    const bool status_change = int_at(frame, {"machine_status", "status"}) || int_at(frame, {"machine_status", "sub_status"});
     if (status_change && raw_status() == 2 && sub_status != 2077)
         m_finished_job.reset();
     // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job

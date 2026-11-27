@@ -518,6 +518,21 @@ TEST_CASE("A running status split over two frames releases a finished print", "[
     CHECK(status.gcode_state() == GcodeState::Running);
 }
 
+TEST_CASE("A malformed status field does not release a finished print", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2077));
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+
+    status.apply_delta(2, {{"machine_status", {{"sub_status", "bad"}}}});
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    status.apply_delta(3, {{"machine_status", {{"status", "x"}}}});
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    status.apply_delta(4, machine_status(2, 2075));
+    CHECK(status.gcode_state() == GcodeState::Running);
+}
+
 TEST_CASE("A finished print keeps the name and layers it ended with", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;
