@@ -15,7 +15,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_all.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <slic3r/GUI/DeviceCore/DevConfig.h>
 #include <slic3r/GUI/DeviceCore/DevManager.h>
 #include <slic3r/GUI/DeviceCore/DevFirmware.h>
 #include <slic3r/GUI/DeviceCore/DevStorage.h>
@@ -750,4 +752,50 @@ TEST_CASE("The printer's status is read from the machine, publishes nothing and 
     // A model the tab names without a bundle.
     p.printer.printer_type = "orcasonar";
     CHECK(GUI::Ops::printer_model_name(p.printer, nullptr) == "OrcaSonar Printer");
+}
+
+TEST_CASE("A status without the chamber display flag does not show chamber temperature", "[DeviceManager]")
+{
+    ConnectedPrinter p("IDLE");
+    p.printer.printer_type = "C12"; // Bambu P1S: enclosed chamber, no chamber temperature sensor
+    p.printer.chamber_temp = 32.0f;
+
+    // Default state before any config payload.
+    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    auto status = GUI::Ops::printer_status(&p.printer);
+    REQUIRE(status.has_value());
+    CHECK_FALSE(status->chamber.current.has_value());
+
+    // P1S-like config: support_chamber is true, without support_chamber_temp_display.
+    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}});
+    CHECK(p.printer.GetConfig()->HasChamber());
+    CHECK(p.printer.GetConfig()->SupportChamberTempDisplay());
+    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    status = GUI::Ops::printer_status(&p.printer);
+    REQUIRE(status.has_value());
+    CHECK_FALSE(status->chamber.current.has_value());
+
+    // Explicit false also stays off.
+    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}, {"support_chamber_temp_display", false}});
+    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    status = GUI::Ops::printer_status(&p.printer);
+    REQUIRE(status.has_value());
+    CHECK_FALSE(status->chamber.current.has_value());
+}
+
+TEST_CASE("An explicit chamber display flag shows chamber temperature", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    p.printer.printer_type        = "Elegoo-CC2";
+    p.printer.chamber_temp        = 28.0f;
+    p.printer.chamber_temp_target = 0.0f;
+
+    p.printer.GetConfig()->ParseConfig(json{{"support_chamber_temp_display", true}});
+    CHECK(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+
+    const auto status = GUI::Ops::printer_status(&p.printer);
+    REQUIRE(status.has_value());
+    REQUIRE(status->chamber.current.has_value());
+    CHECK_THAT(*status->chamber.current, Catch::Matchers::WithinAbs(28.0f, 1e-4f));
+    CHECK_FALSE(status->chamber.target.has_value());
 }

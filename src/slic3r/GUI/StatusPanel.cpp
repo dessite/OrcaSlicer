@@ -3293,7 +3293,8 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
     }
 
     // support current temp for chamber
-    if (obj->get_printer_series() == PrinterSeries::SERIES_X1)
+    // why: non-X1 printers opt in to chamber temperature display through the explicit status flag rather than SERIES_X1.
+    if (obj->get_printer_series() == PrinterSeries::SERIES_X1 || obj->GetConfig()->HasExplicitChamberTempDisplay())
     {
         m_tempCtrl_chamber->SetCurrTemp(obj->chamber_temp);
     }

@@ -17,6 +17,11 @@ bool DevConfig::SupportChamberTempDisplay() const
     return m_support_chamber_temp_display.value();
 }
 
+bool DevConfig::HasExplicitChamberTempDisplay() const
+{
+    return m_support_chamber_temp_display.value_or(false);
+}
+
 void DevConfig::ParseConfig(const json& print_json)
 {
     ParseChamberConfig(print_json);

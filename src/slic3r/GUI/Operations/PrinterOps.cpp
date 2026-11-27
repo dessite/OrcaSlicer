@@ -252,15 +252,18 @@ std::optional<PrinterStatus> printer_status(MachineObject* printer)
     status.file              = printer->subtask_name;
     status.error_code        = printer->print_error;
     // The Device tab's temperature fields: a nozzle per extruder, the bed, and the chamber's current temperature on the
-    // X1 series and its target where the printer lets it be set, blank otherwise.
+    // X1 series or where the printer opts in, and its target where the printer lets it be set, blank otherwise.
     if (const DevExtderSystem* extruders = printer->GetExtderSystem())
         for (int id = 0; id < extruders->GetTotalExtderCount(); ++id)
             status.nozzles.push_back({float(extruders->GetNozzleTempCurrent(id)), float(extruders->GetNozzleTempTarget(id))});
     if (DevBed* bed = printer->GetBed())
         status.bed = {bed->GetBedTemp(), bed->GetBedTempTarget()};
-    if (printer->get_printer_series() == PrinterSeries::SERIES_X1)
+    const DevConfig* config = printer->GetConfig();
+    // why: mirror StatusPanel so printers that explicitly opt in to chamber temperature display report it in printer_status too.
+    if (printer->get_printer_series() == PrinterSeries::SERIES_X1 ||
+        (config != nullptr && config->HasExplicitChamberTempDisplay()))
         status.chamber.current = printer->chamber_temp;
-    if (const DevConfig* config = printer->GetConfig(); config != nullptr && config->SupportChamberEdit())
+    if (config != nullptr && config->SupportChamberEdit())
         status.chamber.target = printer->chamber_temp_target;
     return status;
 }
