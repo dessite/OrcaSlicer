@@ -2968,8 +2968,10 @@ TEST_CASE("Cancelling during the last reads before a start writes no start", "[E
 
 TEST_CASE("A job that starts our file or a cancel during the receiver check stops the upload", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
-    const bool cancel_it = GENERATE(false, true);
-    CAPTURE(cancel_it);
+    // 0: a job of our file starts; 1: the user cancels; 2: the user cancels and the held answer is then a 401.
+    const int variant = GENERATE(0, 1, 2);
+    CAPTURE(variant);
+    const bool cancel_it = variant > 0;
     ScopedTemporaryDir dir("cc2-print");
     AgentRig rig(idle_printer());
     REQUIRE(dialog_ready(rig));
@@ -2984,6 +2986,7 @@ TEST_CASE("A job that starts our file or a cancel during the receiver check stop
     bool applied        = true;
     if (cancel_it) {
         cancel = true;
+        rig.printer->refuse_token = variant == 2;
     } else {
         const auto queued = rig.gui->size();
         rig.printer->push_delta(printer_status(2, 2075, "job-Z", upload_name));
@@ -3057,24 +3060,71 @@ TEST_CASE("A printer that files the upload while it arrives does not stop the up
     ScopedTemporaryDir dir("cc2-print");
     auto printer     = idle_printer();
     printer->storage = nlohmann::json{{"internal", {{"total_bytes", 8 * 1048576}, {"used_bytes", 0}}}};
-    auto gui         = std::make_shared<std::atomic<GuiQueue*>>(nullptr);
-    // After the first chunk the printer reports status 11, and the session has applied it before the second chunk.
-    printer->on_put = [p = printer.get(), gui](std::size_t chunk) -> std::optional<HttpServer::Response> {
-        if (chunk == 0 && gui->load()) {
-            const auto queued = gui->load()->size();
-            p->push_delta(file_sending);
-            until([&] { return gui->load()->size() > queued; });
+    // After the first chunk the printer reports status 11, marked by a bed temperature no other status carries; the
+    // chunk is accepted once the test saw the session apply it.
+    auto filing = file_sending;
+    filing["heater_bed"] = {{"temperature", 77}};
+    auto released        = std::make_shared<std::atomic<bool>>(false);
+    printer->on_put      = [p = printer.get(), filing, released](std::size_t chunk) -> std::optional<HttpServer::Response> {
+        if (chunk == 0) {
+            p->push_delta(filing);
+            until([&] { return released->load(); });
         }
         return std::nullopt;
     };
     AgentRig rig(printer);
-    *gui = rig.gui.get();
     REQUIRE(dialog_ready(rig));
+    const auto params = print_params(project(dir.path(), {1}, 1048577));
 
-    const auto run = run_job(*rig.agent, print_params(project(dir.path(), {1}, 1048577)), true);
+    JobRun run;
+    std::thread job([&] { run = run_job(*rig.agent, params, true); });
+    const bool first_chunk = until([&] { return rig.printer->puts == 1; });
+    // The session's own status, as pushall delivers it to the GUI.
+    const bool filing_seen = until([&] {
+        rig.send({{"pushing", {{"command", "pushall"}}}});
+        rig.gui->run();
+        return !rig.messages.empty() && rig.messages.back().at("print").value("bed_temper", 0.0) == 77.0;
+    });
+    *released = true;
+    job.join();
+
+    REQUIRE(first_chunk);
+    CHECK(filing_seen);
+    CHECK(rig.printer->puts == 2);
     CHECK(run.errors().empty());
     CHECK(run.result == BAMBU_NETWORK_SUCCESS);
-    CHECK(rig.printer->puts == 2);
     CHECK(starts(*rig.printer).size() == 1);
+    rig.finish();
+}
+
+TEST_CASE("A job whose session ended before the upload sends no receiver check", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    const auto params        = print_params(project(dir.path()));
+    const auto storage_reads = rig.printer->count(1048);
+
+    // The job asks whether it is cancelled after its storage read; there it waits until the agent disconnected.
+    std::atomic<bool> paused{false}, released{false};
+    auto cancelled = [&] {
+        if (!paused && rig.printer->count(1048) > storage_reads) {
+            paused = true;
+            until([&] { return released.load(); });
+        }
+        return false;
+    };
+    JobRun run;
+    std::thread job([&] { run = run_job(*rig.agent, params, true, cancelled); });
+    const bool at_upload = until([&] { return paused.load(); });
+    const auto requests  = rig.http.requests().size();
+    rig.agent->disconnect_printer();
+    released = true;
+    job.join();
+
+    REQUIRE(at_upload);
+    CHECK(run.errors() == std::vector<std::string>{not_connected});
+    CHECK(rig.http.requests().size() == requests);
+    CHECK(rig.printer->puts == 0);
     rig.finish();
 }

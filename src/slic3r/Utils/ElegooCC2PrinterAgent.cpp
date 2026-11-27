@@ -1184,18 +1184,32 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                     update_fn(PrintingStageUpload, percent, std::to_string(percent) + "%");
             },
             [&] {
+                // A cancelled job stops, and so does a stale one: a new generation may be another printer at the same
+                // address. Nothing is sent for either, the receiver check included.
+                if (cancelled() || live->generation() != gen)
+                    return true;
+                if (!std::exchange(first_chunk, false))
+                    return false;
                 // Right before the first chunk, after the slow reads and the checksum, the HTTP receiver at the preset's
-                // address must be the printer the session talks to. That check waits for the network, so the local
-                // checks come after it. The state is checked only there: the printer may report the upload itself.
-                const bool first = std::exchange(first_chunk, false);
+                // address must be the printer the session talks to. That check waits for the network: a cancel during
+                // it wins over its outcome, and the connection and the state are checked again after it. The state is
+                // checked only here, since the printer may report the upload itself.
+                std::optional<std::string> receiver;
                 try {
-                    if (first)
-                        check_receiver(printer, sn);
-                    // A new generation may be another printer at the same address.
-                    if (cancelled() || live->generation() != gen)
-                        return true;
-                    if (first)
-                        check_state(live->status_snapshot(), start, name);
+                    check_receiver(printer, sn);
+                } catch (const JobFailed& failure) {
+                    receiver = failure.message;
+                }
+                if (cancelled())
+                    return true;
+                if (receiver) {
+                    refusal = std::move(receiver);
+                    return true;
+                }
+                if (live->generation() != gen)
+                    return true;
+                try {
+                    check_state(live->status_snapshot(), start, name);
                 } catch (const JobFailed& failure) {
                     refusal = failure.message;
                     return true;
@@ -1288,6 +1302,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
 
         if (cancelled())
             throw JobCancelled{};
+        // A start the 1002 already refuses (another job began) is refused for that, before a failed CANVAS read.
         if (!status.start_allowed() || status.job_uuid() != uuid)
             throw JobFailed{printer_printing()};
         std::vector<CanvasUnit> now;
