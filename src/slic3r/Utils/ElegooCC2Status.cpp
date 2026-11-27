@@ -348,17 +348,16 @@ json ElegooCC2Status::push_status() const
     // carry it (1 = HAS_SDCARD_NORMAL), every other bit stays 0.
     p["home_flag"] = 1 << 8;
     p["sdcard"]    = true;
-    p["support_send_to_sd"]     = true;
-    p["support_timelapse"]      = true;
-    p["support_bed_leveling"]   = 1;
-    p["support_ota_sn_display"] = true;
+    p["support_send_to_sd"]   = true;
+    p["support_timelapse"]    = true;
+    p["support_bed_leveling"] = 1;
 
     return {{"print", p}};
 }
 
 void ElegooCC2Status::clear() { *this = ElegooCC2Status(); }
 
-json ElegooCC2Status::version_info(const std::string& ota_version, const std::string& machine_model, const std::string& sn)
+json ElegooCC2Status::version_info(const std::string& ota_version, const std::string& machine_model)
 {
     if (ota_version.empty())
         throw std::invalid_argument("The printer reported no firmware version");
@@ -366,8 +365,6 @@ json ElegooCC2Status::version_info(const std::string& ota_version, const std::st
     module["name"]         = "ota";
     module["product_name"] = machine_model;
     module["sw_ver"]       = ota_version;
-    if (!sn.empty())
-        module["sn"] = sn;
     json info;
     info["command"] = "get_version";
     info["module"]  = json::array({module});

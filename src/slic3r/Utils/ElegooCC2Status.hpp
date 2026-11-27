@@ -47,9 +47,7 @@ public:
     void clear();
 
     // The get_version answer for MachineObject; throws std::invalid_argument for an empty ota_version.
-    static nlohmann::json version_info(const std::string& ota_version,
-                                       const std::string& machine_model,
-                                       const std::string& sn = {});
+    static nlohmann::json version_info(const std::string& ota_version, const std::string& machine_model);
 
 private:
     // Follows the job, latches and releases FINISH and keeps the running stage, from the fields the incoming

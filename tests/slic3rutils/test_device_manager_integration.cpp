@@ -36,6 +36,7 @@
 #include <slic3r/Utils/OrcaPrinterAgent.hpp>
 
 #include <nlohmann/json.hpp>
+#include <wx/string.h>
 
 #include <chrono>
 #include <memory>
@@ -801,55 +802,20 @@ TEST_CASE("An explicit chamber display flag shows chamber temperature", "[Device
     CHECK_FALSE(status->chamber.target.has_value());
 }
 
-TEST_CASE("A printer that does not opt in to reported serial display keeps its device id", "[DeviceManager]")
+TEST_CASE("A printer agent does not report a display serial by default", "[DeviceManager]")
 {
-    // Bambu-like printer whose ota module carries a serial number, without the explicit opt-in flag.
-    ConnectedPrinter bambu("IDLE");
-    DevFirmwareVersionInfo bambu_ota;
-    bambu_ota.name   = "ota";
-    bambu_ota.sw_ver = "01.07.00.00";
-    bambu_ota.sn     = "OTA-MODULE-SN";
-    bambu.printer.store_version_info(bambu_ota);
-    CHECK_FALSE(bambu.printer.GetConfig()->SupportOtaSnDisplay());
-    CHECK(bambu.printer.get_display_serial() == "SERIAL-0123");
-    CHECK(bambu.printer.get_dev_id() == "SERIAL-0123");
-
-    // Explicit opt-out also keeps dev_id.
-    bambu.printer.GetConfig()->ParseConfig(json{{"support_ota_sn_display", false}});
-    CHECK_FALSE(bambu.printer.GetConfig()->SupportOtaSnDisplay());
-    CHECK(bambu.printer.get_display_serial() == "SERIAL-0123");
-
-    // Moonraker-like LAN printer keyed by host address with no ota serial number and no opt-in.
-    ConnectedPrinter moonraker("IDLE");
-    moonraker.printer.set_dev_id("192.0.2.20");
-    DevFirmwareVersionInfo moonraker_ota;
-    moonraker_ota.name   = "ota";
-    moonraker_ota.sw_ver = "v0.12.0";
-    moonraker.printer.store_version_info(moonraker_ota);
-    CHECK(moonraker.printer.get_display_serial() == "192.0.2.20");
+    TestPrinterAgent agent("integration-agent");
+    CHECK_FALSE(agent.display_serial("192.0.2.10").has_value());
+    CHECK_FALSE(agent.display_serial("SERIAL-0123").has_value());
 }
 
-TEST_CASE("An opted-in printer shows its ota module serial number while keeping dev_id as its key", "[DeviceManager]")
+TEST_CASE("Device info keeps a reported serial verbatim and uppercases dev_id without one", "[DeviceManager]")
 {
-    ConnectedPrinter cc2("IDLE");
-    cc2.printer.set_dev_id("192.0.2.10");
-    cc2.printer.GetConfig()->ParseConfig(json{{"support_ota_sn_display", true}});
-    CHECK(cc2.printer.GetConfig()->SupportOtaSnDisplay());
-
-    // Before version info arrives, fall back to dev_id.
-    CHECK(cc2.printer.get_display_serial() == "192.0.2.10");
-
-    // An ota module without a serial number also falls back to dev_id.
-    DevFirmwareVersionInfo ota;
-    ota.name   = "ota";
-    ota.sw_ver = "02.01.01.13";
-    cc2.printer.store_version_info(ota);
-    CHECK(cc2.printer.get_display_serial() == "192.0.2.10");
-
-    // Once the ota module reports a serial number, display it while dev_id stays the address key.
-    ota.sn = "CC2SERIAL42";
-    cc2.printer.clear_version_info();
-    cc2.printer.store_version_info(ota);
-    CHECK(cc2.printer.get_display_serial() == "CC2SERIAL42");
-    CHECK(cc2.printer.get_dev_id() == "192.0.2.10");
+    // A serial reported by an opting-in agent keeps its original case.
+    CHECK(MachineObject::format_display_serial("192.0.2.10", std::optional<std::string>("Abc-42xY")) == wxString("Abc-42xY"));
+    // Without a reported serial, dev_id is upper-cased as before (including lower-case hostnames).
+    CHECK(MachineObject::format_display_serial("serial-0123", std::nullopt) == wxString("SERIAL-0123"));
+    CHECK(MachineObject::format_display_serial("cc2.local:8080", std::nullopt) == wxString("CC2.LOCAL:8080"));
+    // An empty reported serial falls back to dev_id upper-cased.
+    CHECK(MachineObject::format_display_serial("printer.local", std::optional<std::string>("")) == wxString("PRINTER.LOCAL"));
 }

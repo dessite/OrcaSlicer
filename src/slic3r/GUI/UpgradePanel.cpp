@@ -19,6 +19,8 @@
 #include <wx/gdicmn.h>
 #include <wx/panel.h>
 #include <wx/sizer.h>
+#include <memory>
+#include <optional>
 #include <string>
 #include "slic3r/GUI/Widgets/StateColor.hpp"
 #include <utility>
@@ -26,6 +28,8 @@
 #include <wx/statline.h>
 #include "slic3r/GUI/DeviceTab/uiDeviceUpdateVersion.h"
 #include "slic3r/GUI/DeviceTab/wgtDeviceNozzleRackUpdate.h"
+#include "slic3r/Utils/IPrinterAgent.hpp"
+#include "slic3r/Utils/NetworkAgent.hpp"
 
 #include "DeviceManager.hpp"
 #include "GUI.hpp"
@@ -676,8 +680,12 @@ void MachineInfoPanel::update(MachineObject* obj)
 
         wxString model_id_text = obj->get_printer_type_display_str();
         m_staticText_model_id_val->SetLabelText(model_id_text);
-        wxString sn_text = from_u8(obj->get_display_serial());
-        m_staticText_sn_val->SetLabelText(sn_text.MakeUpper());
+        std::optional<std::string> reported_serial;
+        if (NetworkAgent* network = obj->get_agent()) {
+            if (const auto printer_agent = network->get_printer_agent())
+                reported_serial = printer_agent->display_serial(obj->get_dev_id());
+        }
+        m_staticText_sn_val->SetLabelText(MachineObject::format_display_serial(obj->get_dev_id(), reported_serial));
 
         this->Layout();
         this->Thaw();

@@ -1671,9 +1671,8 @@ TEST_CASE("Get version answers with the firmware of the live session", "[ElegooC
     CHECK(rig.messages.size() == messages);
 }
 
-TEST_CASE("Get version carries the live session serial number without logging it", "[ElegooCC2PrinterAgent]")
+TEST_CASE("Get version leaves the serial number out of the printer message", "[ElegooCC2PrinterAgent]")
 {
-    LogCapture log;
     AgentRig rig;
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
@@ -1685,10 +1684,38 @@ TEST_CASE("Get version carries the live session serial number without logging it
     REQUIRE(rig.pump([&] { return version() != rig.messages.end(); }));
     const auto module = version()->at("info").at("module").at(0);
     CHECK(module.at("name") == "ota");
-    REQUIRE(module.contains("sn"));
-    CHECK(module.at("sn") == "TESTSN01");
-    CHECK(log.count("TESTSN01") == 0);
+    CHECK_FALSE(module.contains("sn"));
     rig.finish();
+}
+
+TEST_CASE("Display serial returns the live session serial only for its own printer without logging it", "[ElegooCC2PrinterAgent]")
+{
+    LogCapture log;
+    AgentRig rig;
+
+    // Without a session, no serial is reported.
+    CHECK_FALSE(rig.agent->display_serial(agent_dev_id).has_value());
+
+    // Connecting with use_printer_agents off opens no session and reports no serial.
+    *rig.flag = false;
+    REQUIRE(rig.connect());
+    CHECK_FALSE(rig.agent->display_serial(agent_dev_id).has_value());
+
+    // Live session reports the serial only for its own dev_id while the flag stays on.
+    *rig.flag = true;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    CHECK(rig.agent->display_serial(agent_dev_id) == std::optional<std::string>("TESTSN01"));
+    CHECK_FALSE(rig.agent->display_serial("192.0.2.99").has_value());
+
+    *rig.flag = false;
+    CHECK_FALSE(rig.agent->display_serial(agent_dev_id).has_value());
+    *rig.flag = true;
+    CHECK(rig.agent->display_serial(agent_dev_id) == std::optional<std::string>("TESTSN01"));
+
+    rig.finish();
+    CHECK_FALSE(rig.agent->display_serial(agent_dev_id).has_value());
+    CHECK(log.count("TESTSN01") == 0);
 }
 
 TEST_CASE("Pushall delivers the current status at once", "[ElegooCC2PrinterAgent]")

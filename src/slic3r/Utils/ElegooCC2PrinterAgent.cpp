@@ -1514,7 +1514,7 @@ int ElegooCC2PrinterAgent::send_message_to_printer(std::string dev_id, std::stri
         if (!info || info->ota_version.empty())
             return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
         m_shared->post([weak = std::weak_ptr<Shared>(m_shared), id, gen,
-                        version = ElegooCC2Status::version_info(info->ota_version, info->machine_model, info->sn)] {
+                        version = ElegooCC2Status::version_info(info->ota_version, info->machine_model)] {
             if (auto self = weak.lock())
                 self->deliver(id, gen, version, true);
         });
@@ -1522,6 +1522,26 @@ int ElegooCC2PrinterAgent::send_message_to_printer(std::string dev_id, std::stri
         m_shared->job_command(live, id, gen, *command, envelope_job_id(json_str));
     }
     return BAMBU_NETWORK_SUCCESS;
+}
+
+// Runs on the GUI thread. Reads the live session's cached serial number without network I/O or blocking.
+std::optional<std::string> ElegooCC2PrinterAgent::display_serial(const std::string& dev_id) const
+{
+    std::shared_ptr<ElegooCC2Session> live;
+    std::string session_dev_id;
+    bool session_mode = false;
+    {
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        live           = m_shared->session;
+        session_dev_id = m_shared->dev_id;
+        session_mode   = m_shared->session_mode;
+    }
+    if (!session_mode || !live || dev_id != session_dev_id || !m_shared->read_flag())
+        return std::nullopt;
+    const auto info = live->system_info();
+    if (!info || info->sn.empty())
+        return std::nullopt;
+    return info->sn;
 }
 
 // No discovery: GUI_App::select_machine creates the machine from the preset's print_host.

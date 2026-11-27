@@ -9,6 +9,7 @@
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
 
+#include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "DeviceErrorDialog.hpp"
 #include "MainFrame.hpp"
@@ -492,14 +493,12 @@ std::string MachineObject::get_ftp_folder()
     return DevPrinterConfigUtil::get_ftp_folder(printer_type);
 }
 
-std::string MachineObject::get_display_serial() const
+wxString MachineObject::format_display_serial(const std::string& dev_id, const std::optional<std::string>& reported_serial)
 {
-    // why: LAN printers key MachineObject by host address; show the ota module's serial only when the printer opts in.
-    if (m_config != nullptr && m_config->SupportOtaSnDisplay()) {
-        if (const auto it = module_vers.find("ota"); it != module_vers.end() && !it->second.sn.empty())
-            return it->second.sn;
-    }
-    return dev_id;
+    // why: agents opt in to reporting the hardware serial verbatim; printers without one keep dev_id upper-cased.
+    if (reported_serial && !reported_serial->empty())
+        return GUI::from_u8(*reported_serial);
+    return GUI::from_u8(dev_id).MakeUpper();
 }
 
 std::string MachineObject::dev_id_from_address(const std::string& host, const std::string& port)

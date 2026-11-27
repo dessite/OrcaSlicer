@@ -206,8 +206,8 @@ public:
 
     std::string get_dev_id() const { return dev_id; }
     void set_dev_id(std::string val) { dev_id = val; }
-    // Serial number shown in device info: the ota module's sn when the printer opts in, otherwise dev_id.
-    std::string get_display_serial() const;
+    // Serial text for device info: a non-empty reported serial verbatim, else dev_id upper-cased as before.
+    static wxString format_display_serial(const std::string& dev_id, const std::optional<std::string>& reported_serial);
 
     // Generate consistent dev_id from host address and optional port
     // Returns "host:port" or "host" if port is empty

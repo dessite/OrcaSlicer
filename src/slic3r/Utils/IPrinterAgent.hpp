@@ -11,6 +11,7 @@
 #define ORCA_NETWORK_ERR_CAP_NOT_AVAILABLE -7020 // a translation exists; this printer lacks the capability
 #include <string>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <functional>
 #include <cmath>
@@ -476,6 +477,11 @@ public:
      * Only meaningful when get_camera_stream_mode() returns an HTTP, HTTPS, or RTSP mode.
      */
     virtual std::string get_camera_url() const { return {}; }
+
+    /**
+     * Hardware serial number reported by this agent for dev_id when the UI should display it instead of dev_id.
+     */
+    virtual std::optional<std::string> display_serial(const std::string& dev_id) const { (void) dev_id; return std::nullopt; }
 };
 
 } // namespace Slic3r
