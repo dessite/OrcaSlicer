@@ -1141,15 +1141,16 @@ bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
     }
     if (m_shared->read_flag())
         return fetch_from_session(dev_id);
-    // use_printer_agents was just turned off. The short session below must not overlap the persistent one with the same
-    // client id, and closing it may take the GUI thread's budget, so this read fails and the next one takes the PR-1 path.
-    bool session_mode = false;
+    // use_printer_agents is off: commands answer as in PR-1 from now on. If it was just turned off, the short session below
+    // must not overlap the persistent one with the same client id, and closing that may take the GUI thread's budget, so
+    // this read fails and the next one takes the PR-1 path. With nothing open the PR-1 read runs at once.
+    bool open = false;
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
-        session_mode = m_shared->session_mode;
+        m_shared->session_mode = false;
+        open = m_shared->session || m_shared->timer.joinable() || !m_shared->commands.empty();
     }
-    if (session_mode) {
-        m_shared->set_session_mode(false);
+    if (open) {
         m_shared->leave();
         BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 session closed before the filament read: use_printer_agents is off";
         if (MachineObject* obj = find_machine(running_app(), dev_id))

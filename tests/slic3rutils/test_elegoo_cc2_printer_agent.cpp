@@ -1807,7 +1807,8 @@ TEST_CASE("Turning the flag off then syncing filaments only closes the session i
     CHECK_FALSE(rig.agent->dialog_canvas());
     CHECK(log.count("session closed before the filament read") == 1);
 
-    // The next read takes the PR-1 path, which has no preset to read here.
+    // The next read takes the PR-1 path, which has no preset to read here. That it opens the short session is verified
+    // in the application check, where a CC2 preset exists.
     CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
     CHECK(log.count("session closed before the filament read") == 1);
     CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
@@ -1901,5 +1902,30 @@ TEST_CASE("Destroying the agent with a pause in flight ends it without a notific
     CHECK(Clock::now() - start < 1s);
     rig.settle(600ms); // past the pause's deadline
     CHECK(rig.notes.empty());
+    rig.finish();
+}
+
+TEST_CASE("Without a session to close the first flag-off sync takes the PR-1 path", "[ElegooCC2PrinterAgent]")
+{
+    const bool terminal_failure = GENERATE(false, true);
+    CAPTURE(terminal_failure);
+    auto printer = std::make_shared<FakePrinter>();
+    printer->registration = "too many clients";
+    AgentRig rig(printer);
+    if (terminal_failure) {
+        REQUIRE(rig.connect());
+        REQUIRE(rig.pump([&] { return !rig.connects.empty(); })); // the session is released
+    } else {
+        rig.tokens.clear(); // no CC2 preset: nothing starts
+        REQUIRE_FALSE(rig.connect());
+    }
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+
+    *rig.flag = false;
+    LogCapture log;
+    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(log.count("session closed before the filament read") == 0);
+    // The last flag read said off, so commands answer as in PR-1.
+    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
 }
