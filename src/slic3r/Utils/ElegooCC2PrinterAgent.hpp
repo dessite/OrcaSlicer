@@ -8,6 +8,7 @@
 
 #include <array>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -17,13 +18,16 @@
 namespace Slic3r {
 
 class DynamicPrintConfig;
+class ElegooCC2Session;
 class ICloudServiceAgent;
 class MachineObject;
 class Preset;
 class PresetBundle;
 class PresetCollection;
+struct ElegooCC2Timings;
 
-// Reads the CANVAS filament slots of an Elegoo Centauri Carbon 2 on demand, over LAN, read-only.
+// Reads the CANVAS filament slots of an Elegoo Centauri Carbon 2 on demand, over LAN. With use_printer_agents on it also
+// keeps a persistent session that reports the printer's status and pauses, resumes and stops its print.
 class ElegooCC2PrinterAgent final : public IPrinterAgent
 {
 public:
@@ -97,7 +101,26 @@ public:
     // Leaves the trays alone; only the readiness of the snapshot is withdrawn.
     static void mark_snapshot_failed(MachineObject& obj);
 
+    // "pause", "resume", "stop", "pushall", "push_start", "push_stop" or "get_version" for the envelopes the agent serves.
+    static std::optional<std::string> job_command(const std::string& json_str);
+
+    // Test-only: what the default constructor takes from the preset (resolve_target on the GUI thread), port 9001,
+    // the default session timings and a ten-second flag check.
+    struct TestConnection
+    {
+        std::function<std::optional<Target>(const std::string& dev_id)> resolve;
+        std::string mqtt_port;
+        std::shared_ptr<const ElegooCC2Timings> timings; // a pointer only because ElegooCC2Session.hpp includes this header
+        std::chrono::milliseconds flag_check{10000};
+    };
+
     explicit ElegooCC2PrinterAgent(std::string log_dir);
+    // Test-only: replaces the use_printer_agents read, the notification and the connection inputs.
+    ElegooCC2PrinterAgent(std::string log_dir,
+                          std::function<bool()> read_flag,
+                          std::function<void(const MachineObject*, const std::string&)> notify,
+                          TestConnection connection);
+    ~ElegooCC2PrinterAgent() override;
 
     static AgentInfo get_agent_info_static();
     AgentInfo get_agent_info() override { return get_agent_info_static(); }
@@ -130,13 +153,24 @@ public:
     FilamentSyncMode get_filament_sync_mode() const override { return FilamentSyncMode::pull; }
     // Runs on the GUI thread and returns within about three seconds.
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) override;
+    // The CANVAS units of the last filament read at use_printer_agents on; nullopt when that read failed.
+    std::optional<std::vector<CanvasUnit>> dialog_canvas() const;
 
 private:
+    // State that queued GUI work and session callbacks reach through a weak_ptr, so it outlives neither side.
+    struct Shared;
+
+    std::shared_ptr<ElegooCC2Session> session() const;
+    // The flag-true filament read: CANVAS (2005) through the persistent session.
+    bool fetch_from_session(const std::string& dev_id);
+
     // One id per agent, and the factory keeps one agent per application session.
     const std::string m_client_id;
+    const std::shared_ptr<Shared> m_shared;
 
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     std::string m_selected_machine;
+    std::optional<std::vector<CanvasUnit>> m_dialog_canvas;
 };
 
 } // namespace Slic3r

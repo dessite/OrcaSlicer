@@ -11,6 +11,7 @@
 
 #include "slic3r/Utils/ElegooCC2PrinterAgent.hpp"
 
+#include "fake_http_server.hpp"
 #include "fake_mqtt_broker.hpp"
 #include "filament_test_collection.hpp"
 
@@ -23,18 +24,23 @@
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/DeviceManager.hpp"
+#include "slic3r/Utils/ElegooCC2Session.hpp"
 #include "slic3r/Utils/FilamentSync.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/MqttWebSocketClient.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
 #include "slic3r/Utils/bambu_networking.hpp"
 
+#include <boost/beast/http/status.hpp>
+#include <boost/system/system_error.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -42,9 +48,12 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -994,4 +1003,608 @@ TEST_CASE("The factory creates the CC2 agent by its id", "[ElegooCC2PrinterAgent
     const auto agent = Slic3r::NetworkAgentFactory::create_printer_agent_by_id("elegoo_cc2", nullptr, "");
     REQUIRE(agent != nullptr);
     CHECK(agent->get_agent_info().id == "elegoo_cc2");
+}
+
+namespace {
+
+using HttpServer               = http_test::FakeHttpServer;
+constexpr char agent_dev_id[]  = "cc2-agent";
+constexpr char pause_failed[]  = "The printer did not pause the print.";
+constexpr char not_answered[]  = "The printer did not answer in time.";
+
+// A CC2 that the agent reaches over HTTP and MQTT: its script is set before the servers start, the rest is shared with
+// the broker thread under the mutex.
+struct FakePrinter
+{
+    unsigned unauthorized_requests             = 0; // the first n /system/info requests answer 401
+    std::optional<int> job_command_error_code = 0;  // nullopt leaves pause, resume and stop unanswered
+
+    std::mutex mutex;
+    std::vector<int> methods;           // every requested method, in order
+    std::vector<nlohmann::json> outbox; // delta results the broker publishes when the next packet arrives
+    std::atomic<unsigned> connections{0}, closed{0};
+    std::atomic<bool> drop{false}; // closes the connection at the next packet, so the session reconnects by itself
+
+    unsigned count(int method)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return static_cast<unsigned>(std::count(methods.begin(), methods.end(), method));
+    }
+
+    void push_delta(nlohmann::json result)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        outbox.push_back(std::move(result));
+    }
+};
+
+HttpServer::Script printer_http(std::shared_ptr<FakePrinter> printer)
+{
+    return [printer](const HttpServer::Request&, std::size_t index) {
+        const auto status = index < printer->unauthorized_requests ? boost::beast::http::status::unauthorized :
+                                                                     boost::beast::http::status::ok;
+        HttpServer::Response response{status, 11};
+        response.body() = cc2_system_info_body;
+        return response;
+    };
+}
+
+std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printer)
+{
+    return [printer](Session& peer) {
+        ++printer->connections;
+        struct CountClose
+        {
+            FakePrinter& printer;
+            ~CountClose() { ++printer.closed; }
+        } count_close{*printer};
+
+        const auto connect = peer.read_packet();
+        std::size_t pos    = 10;
+        const auto client  = read_mqtt_string(connect.body, pos);
+        peer.send({0x20, 2, 0, 0});
+        const auto subscribe = peer.read_packet();
+        std::vector<std::uint8_t> suback{0x90, 2, subscribe.body.at(0), subscribe.body.at(1)};
+        for (pos = 2; pos < subscribe.body.size(); ++pos) {
+            read_mqtt_string(subscribe.body, pos);
+            suback.push_back(1);
+            ++suback[1];
+        }
+        peer.send(suback);
+
+        const std::string root  = "elegoo/TESTSN01/";
+        const std::string topic = root + client + "/";
+        auto publish            = [&](const std::string& to, const nlohmann::json& value) {
+            peer.send(Slic3r::Mqtt::encode_publish(to, value.dump()));
+        };
+        int delta_id = 0;
+        try {
+            for (;;) {
+                const auto packet = peer.read_packet();
+                if (packet.type == 14 || printer->drop.exchange(false))
+                    return;
+                if (packet.type == 12) {
+                    peer.send({0xd0, 0});
+                    continue;
+                }
+                const auto message = Slic3r::Mqtt::parse_publish(packet);
+                if (!message)
+                    continue;
+                std::vector<nlohmann::json> deltas;
+                {
+                    std::lock_guard<std::mutex> lock(printer->mutex);
+                    deltas.swap(printer->outbox);
+                }
+                for (const auto& delta : deltas)
+                    publish(root + "api_status", {{"method", 6000}, {"id", ++delta_id}, {"result", delta}});
+
+                if (message->topic == root + "api_register") {
+                    publish(topic + "register_response", {{"client_id", client}, {"error", "ok"}});
+                    continue;
+                }
+                const auto request = nlohmann::json::parse(message->payload);
+                if (request.value("type", "") == "PING") {
+                    publish(topic + "api_response", {{"type", "PONG"}});
+                    continue;
+                }
+                const int method = request.at("method");
+                {
+                    std::lock_guard<std::mutex> lock(printer->mutex);
+                    printer->methods.push_back(method);
+                }
+                nlohmann::json result = {{"error_code", 0}};
+                switch (method) {
+                case 1002:
+                    result["machine_status"] = {{"status", 2}, {"sub_status", 0}};
+                    result["print_status"]   = {{"uuid", "job-A"}, {"filename", "a.gcode"}};
+                    break;
+                case 1046: result["layer"] = 10; break;
+                case 1048: result["internal"] = {{"total_bytes", 1024000}, {"used_bytes", 1024}}; break;
+                case 2005: result = nlohmann::json::parse(cc2_canvas_result_fixture); break;
+                case 1021:
+                case 1022:
+                case 1023:
+                    if (!printer->job_command_error_code)
+                        continue;
+                    result["error_code"] = *printer->job_command_error_code;
+                    break;
+                }
+                publish(topic + "api_response", {{"id", request.at("id")}, {"method", method}, {"result", result}});
+            }
+        } catch (const boost::system::system_error&) {
+            // Shutting the session down closes the WebSocket under the fake printer.
+        }
+    };
+}
+
+// Stands in for the GUI event loop: the agent queues work here and the test runs it when it says so.
+struct GuiQueue
+{
+    std::mutex mutex;
+    std::vector<std::function<void()>> pending;
+
+    void push(std::function<void()> fn)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        pending.push_back(std::move(fn));
+    }
+    std::vector<std::function<void()>> take()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return std::move(pending);
+    }
+    std::size_t size()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return pending.size();
+    }
+    void run()
+    {
+        for (auto& fn : take())
+            fn();
+    }
+};
+
+template<class Predicate> bool until(Predicate condition, std::chrono::milliseconds timeout = 3s)
+{
+    const auto end = Clock::now() + timeout;
+    while (!condition() && Clock::now() < end)
+        std::this_thread::sleep_for(2ms);
+    return condition();
+}
+
+nlohmann::json print_command(const std::string& command, const std::string& param = "")
+{ return {{"print", {{"command", command}, {"param", param}, {"sequence_id", "1"}}}}; }
+
+// An agent at flag true wired to a fake CC2, with every GUI callback recorded on the test thread.
+struct AgentRig
+{
+    std::shared_ptr<FakePrinter> printer;
+    HttpServer http;
+    FakeMqttBroker broker;
+    std::shared_ptr<GuiQueue> gui                = std::make_shared<GuiQueue>();
+    std::shared_ptr<std::atomic<bool>> flag      = std::make_shared<std::atomic<bool>>(true);
+    std::vector<std::string> tokens              = {"tok"}; // what the preset holds at each lookup
+    unsigned resolves                            = 0;
+    std::vector<std::tuple<int, std::string, std::string>> connects;
+    std::vector<nlohmann::json> messages;
+    std::vector<std::pair<const Slic3r::MachineObject*, std::string>> notes;
+    std::unique_ptr<ElegooCC2PrinterAgent> agent;
+
+    explicit AgentRig(std::shared_ptr<FakePrinter> p = std::make_shared<FakePrinter>(),
+                      unsigned connections             = 1,
+                      std::chrono::milliseconds check = 10s)
+        : printer(p), http(printer_http(p)), broker(printer_broker(p), FakeMqttBroker::Handshake::Accept, connections)
+    {
+        auto timings           = std::make_shared<Slic3r::ElegooCC2Timings>();
+        timings->tick          = 5ms;
+        timings->app_ping      = 25ms;
+        timings->pong_timeout  = 2000ms;
+        timings->heartbeat     = 60s;
+        timings->rpc_default   = 400ms;
+        timings->reconnect_min = 25ms;
+        timings->reconnect_max = 50ms;
+
+        ElegooCC2PrinterAgent::TestConnection connection;
+        connection.resolve = [this](const std::string& dev_id) {
+            const std::string token = tokens[std::min<std::size_t>(resolves++, tokens.size() - 1)];
+            return std::optional<ElegooCC2PrinterAgent::Target>(ElegooCC2PrinterAgent::Target{dev_id, "127.0.0.1", http.port(), token});
+        };
+        connection.mqtt_port  = broker.port();
+        connection.timings    = timings;
+        connection.flag_check = check;
+        agent                 = std::make_unique<ElegooCC2PrinterAgent>(
+            "", [flag = flag] { return flag->load(); },
+            [this](const Slic3r::MachineObject* obj, const std::string& msg) { notes.emplace_back(obj, msg); }, connection);
+        agent->set_queue_on_main_fn([gui = gui](std::function<void()> fn) { gui->push(std::move(fn)); });
+        agent->set_on_local_connect_fn([this](int status, std::string dev_id, std::string msg) { connects.emplace_back(status, dev_id, msg); });
+        agent->set_on_local_message_fn([this](std::string, std::string msg) { messages.push_back(nlohmann::json::parse(msg)); });
+    }
+
+    bool connect()
+    {
+        Slic3r::PrinterConnectionParams params;
+        params.dev_id   = agent_dev_id;
+        params.host     = "127.0.0.1";
+        params.password = "from-connection-params";
+        return agent->connect_printer(params) == BAMBU_NETWORK_SUCCESS;
+    }
+
+    // Runs the queued GUI work until the condition holds.
+    template<class Predicate> bool pump(Predicate condition, std::chrono::milliseconds timeout = 3s)
+    {
+        const auto end = Clock::now() + timeout;
+        for (;;) {
+            gui->run();
+            if (condition())
+                return true;
+            if (Clock::now() >= end)
+                return false;
+            std::this_thread::sleep_for(2ms);
+        }
+    }
+    void settle(std::chrono::milliseconds time = 200ms) { pump([] { return false; }, time); }
+    bool connected() { return pump([&] { return !connects.empty() && !messages.empty(); }); }
+    int send(const nlohmann::json& envelope) { return agent->send_message_to_printer(agent_dev_id, envelope.dump(), 1, 0); }
+
+    void finish()
+    {
+        agent->disconnect_printer();
+        CHECK_NOTHROW(broker.join());
+    }
+};
+
+} // namespace
+
+TEST_CASE("Job commands are recognised by their envelope", "[ElegooCC2PrinterAgent]")
+{
+    using nlohmann::json;
+    CHECK(ElegooCC2PrinterAgent::job_command(print_command("pause").dump()) == "pause");
+    CHECK(ElegooCC2PrinterAgent::job_command(print_command("resume").dump()) == "resume");
+    CHECK(ElegooCC2PrinterAgent::job_command(json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "7"}}}}.dump()) == "stop");
+    CHECK(ElegooCC2PrinterAgent::job_command(json{{"pushing", {{"command", "pushall"}, {"version", 1}, {"push_target", 1}}}}.dump()) ==
+          "pushall");
+    CHECK(ElegooCC2PrinterAgent::job_command(json{{"pushing", {{"command", "start"}}}}.dump()) == "push_start");
+    CHECK(ElegooCC2PrinterAgent::job_command(json{{"pushing", {{"command", "stop"}}}}.dump()) == "push_stop");
+    CHECK(ElegooCC2PrinterAgent::job_command(json{{"info", {{"command", "get_version"}}}}.dump()) == "get_version");
+
+    const std::string other = GENERATE(as<std::string>{}, "", "{}", "not json", R"({"print":{"command":5}})",
+                                       R"({"print":{"command":"gcode_line","param":"M140 S60"}})", R"({"info":{"command":"pause"}})",
+                                       R"({"system":{"command":"get_access_code"}})", R"(["print"])");
+    CAPTURE(other);
+    CHECK_FALSE(ElegooCC2PrinterAgent::job_command(other));
+}
+
+TEST_CASE("With the flag off no session starts", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    *rig.flag = false;
+    CHECK(rig.connect());
+    rig.settle(500ms);
+    CHECK(rig.http.requests().empty());
+    CHECK(rig.printer->connections == 0);
+    CHECK(rig.connects.empty());
+    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    rig.finish();
+}
+
+TEST_CASE("A connected session reports ok once and statuses through the local message callback", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+
+    REQUIRE(rig.connects.size() == 1);
+    CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusOk);
+    CHECK(std::get<1>(rig.connects[0]) == agent_dev_id);
+    CHECK(std::get<2>(rig.connects[0]).empty());
+    CHECK(rig.messages.back().at("print").at("command") == "push_status");
+    CHECK(rig.messages.back().at("print").at("job_id") == "job-A");
+    // The access code comes from the preset, not from the connection parameters.
+    REQUIRE_FALSE(rig.http.requests().empty());
+    CHECK(rig.http.requests().front().target() == "/system/info?X-Token=tok");
+    rig.finish();
+}
+
+TEST_CASE("A queued status of an old generation is dropped when it runs", "[ElegooCC2PrinterAgent]")
+{
+    const bool by_session = GENERATE(true, false);
+    CAPTURE(by_session);
+    AgentRig rig(std::make_shared<FakePrinter>(), 2);
+    REQUIRE(rig.connect());
+    // Connection, CANVAS and status of the first generation, held back.
+    REQUIRE(until([&] { return rig.gui->size() >= 3; }));
+    auto stale = rig.gui->take();
+
+    if (by_session) {
+        rig.printer->drop = true;
+    } else {
+        REQUIRE(rig.agent->disconnect_printer() == BAMBU_NETWORK_SUCCESS);
+        REQUIRE(rig.connect());
+    }
+    REQUIRE(rig.connected());
+    CHECK(rig.printer->connections == 2);
+    rig.settle();
+    const auto connects = rig.connects.size();
+    const auto messages = rig.messages.size();
+
+    for (auto& fn : stale)
+        fn();
+    CHECK(rig.connects.size() == connects);
+    CHECK(rig.messages.size() == messages);
+    CHECK(connects == 1);
+    rig.finish();
+}
+
+TEST_CASE("Pause sends 1021 for the current job and is dropped when the job changed", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(until([&] { return rig.printer->count(1021) == 1; }));
+    rig.settle();
+    CHECK(rig.notes.empty());
+
+    // The printer moves on to another job before the GUI has seen it.
+    const auto queued = rig.gui->size();
+    rig.printer->push_delta({{"print_status", {{"uuid", "job-B"}}}});
+    REQUIRE(until([&] { return rig.gui->size() > queued; }));
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+
+    CHECK(rig.printer->count(1021) == 1);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == pause_failed);
+    rig.finish();
+}
+
+TEST_CASE("A failed pause shows one notification", "[ElegooCC2PrinterAgent]")
+{
+    auto printer                    = std::make_shared<FakePrinter>();
+    printer->job_command_error_code = 1;
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+
+    CHECK(printer->count(1021) == 1);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].first == nullptr); // no application: no machine to name
+    CHECK(rig.notes[0].second == pause_failed);
+    rig.finish();
+}
+
+TEST_CASE("Resume and stop send 1023 and 1022", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(until([&] { return rig.printer->count(1023) == 1 && rig.printer->count(1022) == 1; }));
+    rig.settle();
+    CHECK(rig.printer->count(1021) == 0);
+    CHECK(rig.notes.empty());
+    rig.finish();
+}
+
+TEST_CASE("An unanswered pause reports that the printer did not answer in time", "[ElegooCC2PrinterAgent]")
+{
+    auto printer                    = std::make_shared<FakePrinter>();
+    printer->job_command_error_code = std::nullopt;
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == not_answered);
+    rig.finish();
+}
+
+TEST_CASE("A second pause while the first waits for its answer is ignored", "[ElegooCC2PrinterAgent]")
+{
+    auto printer                    = std::make_shared<FakePrinter>();
+    printer->job_command_error_code = std::nullopt;
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    REQUIRE(until([&] { return rig.printer->count(1021) == 1; }));
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+
+    CHECK(rig.printer->count(1021) == 1);
+    CHECK(rig.notes.size() == 1);
+    rig.finish();
+}
+
+TEST_CASE("Unsupported envelopes are refused", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    for (const auto& envelope : {print_command("gcode_line", "M140 S60"), print_command("print_speed", "2"),
+                                 print_command("ams_change_filament"), print_command("set_ctt")}) {
+        CAPTURE(envelope.dump());
+        CHECK(rig.send(envelope) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    }
+    rig.settle();
+    for (const int method : {1021, 1022, 1023})
+        CHECK(rig.printer->count(method) == 0);
+    rig.finish();
+}
+
+TEST_CASE("Get version answers with the firmware of the live session", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    const nlohmann::json get_version = {{"info", {{"command", "get_version"}, {"sequence_id", "2"}}}};
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK(rig.send(get_version) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return rig.messages.back().contains("info"); }));
+    const auto& module = rig.messages.back().at("info").at("module").at(0);
+    CHECK(module.at("name") == "ota");
+    CHECK(module.at("sw_ver") == "02.01.01.13");
+    CHECK(module.at("product_name") == "Centauri Carbon 2");
+
+    rig.finish();
+    const auto messages = rig.messages.size();
+    CHECK(rig.send(get_version) != BAMBU_NETWORK_SUCCESS);
+    rig.settle();
+    CHECK(rig.messages.size() == messages);
+}
+
+TEST_CASE("Pushall delivers the current status at once", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    rig.messages.clear();
+
+    CHECK(rig.send(nlohmann::json{{"pushing", {{"command", "pushall"}, {"version", 1}, {"push_target", 1}, {"sequence_id", "3"}}}}) ==
+          BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.messages.empty(); }, 1s));
+    REQUIRE(rig.messages.size() == 1);
+    CHECK(rig.messages[0].at("print").at("job_id") == "job-A");
+    rig.finish();
+}
+
+TEST_CASE("Pushing stop holds status updates until pushing start", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+
+    CHECK(rig.send(nlohmann::json{{"pushing", {{"command", "stop"}}}}) == BAMBU_NETWORK_SUCCESS);
+    rig.messages.clear();
+    const auto queued = rig.gui->size();
+    rig.printer->push_delta({{"print_status", {{"uuid", "job-B"}}}});
+    REQUIRE(until([&] { return rig.gui->size() > queued; }));
+    rig.settle();
+    CHECK(rig.messages.empty());
+
+    CHECK(rig.send(nlohmann::json{{"pushing", {{"command", "start"}}}}) == BAMBU_NETWORK_SUCCESS);
+    rig.printer->push_delta({{"print_status", {{"uuid", "job-C"}}}});
+    CHECK(rig.pump([&] { return !rig.messages.empty(); }));
+    REQUIRE_FALSE(rig.messages.empty());
+    CHECK(rig.messages.back().at("print").at("job_id") == "job-C");
+    rig.finish();
+}
+
+TEST_CASE("At flag true the CANVAS read goes through the session", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    const auto reads = rig.printer->count(2005);
+
+    // No application here, so there is no machine to apply the slots to; the read itself still counts.
+    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(rig.printer->count(2005) == reads + 1);
+    CHECK(rig.printer->connections == 1);
+    const auto canvas = rig.agent->dialog_canvas();
+    REQUIRE(canvas);
+    REQUIRE(canvas->size() == 1);
+    CHECK((*canvas)[0][0].type == "PLA");
+    CHECK((*canvas)[0][0].status == 1);
+    rig.finish();
+}
+
+TEST_CASE("A CANVAS read without a live session fails at once and forgets the previous read", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    REQUIRE(rig.agent->dialog_canvas());
+
+    rig.finish();
+    const auto start = Clock::now();
+    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(Clock::now() - start < 100ms);
+    CHECK_FALSE(rig.agent->dialog_canvas());
+    CHECK(rig.printer->connections == 1);
+}
+
+TEST_CASE("A 401 retries once with an access code changed in the preset", "[ElegooCC2PrinterAgent]")
+{
+    auto printer                   = std::make_shared<FakePrinter>();
+    printer->unauthorized_requests = 1;
+    AgentRig rig(printer);
+    rig.tokens = {"old", "new"};
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    REQUIRE(rig.connects.size() == 1);
+    CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusOk);
+    const auto requests = rig.http.requests();
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[0].target() == "/system/info?X-Token=old");
+    CHECK(requests[1].target() == "/system/info?X-Token=new");
+    rig.finish();
+}
+
+TEST_CASE("A 401 with an unchanged access code or a second 401 fails as unauthorized", "[ElegooCC2PrinterAgent]")
+{
+    const bool changed             = GENERATE(false, true);
+    auto printer                   = std::make_shared<FakePrinter>();
+    printer->unauthorized_requests = changed ? 2 : 1;
+    AgentRig rig(printer);
+    rig.tokens = changed ? std::vector<std::string>{"old", "new"} : std::vector<std::string>{"tok"};
+    CAPTURE(changed);
+    REQUIRE(rig.connect());
+    CHECK(rig.pump([&] { return !rig.connects.empty(); }));
+    rig.settle();
+
+    REQUIRE(rig.connects.size() == 1);
+    CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusFailed);
+    CHECK(std::get<1>(rig.connects[0]) == agent_dev_id);
+    CHECK(std::get<2>(rig.connects[0]) == "unauthorized");
+    CHECK(rig.http.requests().size() == (changed ? 2u : 1u));
+    CHECK(rig.printer->connections == 0);
+    rig.finish();
+}
+
+TEST_CASE("Turning the flag off shuts the session down at the next check", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig(std::make_shared<FakePrinter>(), 1, 50ms);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle(); // checks with the flag still on keep the session
+    CHECK(rig.printer->closed == 0);
+
+    *rig.flag = false;
+    CHECK(rig.pump([&] { return rig.printer->closed == 1; }, 2s));
+    rig.finish();
+}
+
+TEST_CASE("Disconnecting stops the flag check without waiting for its interval", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig; // the default ten-second check
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    const auto start = Clock::now();
+    CHECK(rig.agent->disconnect_printer() == BAMBU_NETWORK_SUCCESS);
+    CHECK(Clock::now() - start < 1s);
+    CHECK(rig.pump([&] { return rig.printer->closed == 1; }, 1s));
+    rig.finish();
 }
