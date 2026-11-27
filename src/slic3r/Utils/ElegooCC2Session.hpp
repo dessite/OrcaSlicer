@@ -22,6 +22,9 @@ struct ElegooCC2Timings
     std::chrono::milliseconds tick{250}, app_ping{10000}, pong_timeout{65000}, heartbeat{10000}, rpc_default{10000}, rpc_start{60000},
         reconnect_min{2000}, reconnect_max{60000};
     std::chrono::seconds keepalive{30};
+    // A print start polls the full status while the printer still files the upload (status 11), and again when the
+    // answer to the start is lost. Both limits are estimates until they are measured on the printer.
+    std::chrono::milliseconds file_sending_poll{500}, file_sending_limit{120000}, outcome_poll{500}, outcome_limit{30000};
 };
 
 class ElegooCC2Session : public std::enable_shared_from_this<ElegooCC2Session>
@@ -61,6 +64,8 @@ public:
         std::uint64_t generation = 0;
         std::string job_uuid;
         std::chrono::steady_clock::time_point deadline{};
+        // For a print start: an idle printer reports no job, so the job must equal job_uuid even when both are empty.
+        bool allow_empty_job = false;
     };
 
     static std::shared_ptr<ElegooCC2Session> start(

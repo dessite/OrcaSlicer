@@ -171,7 +171,7 @@ private:
 
     mutable std::mutex m_mutex;
     std::string m_selected_machine;
-    // Task 7 decides whether its final check before a start compares against this or the job's own mapping data.
+    // A Print takes this read when it begins and checks it against the dialog's mapping before the start.
     std::optional<std::vector<CanvasUnit>> m_dialog_canvas;
 };
 

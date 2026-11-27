@@ -577,7 +577,8 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
     // Bytes already queued are written by the transport right after; that window is accepted.
     else if (guard && Clock::now() >= guard->deadline)
         promise.set_exception(timed_out());
-    else if (guard && (guard->generation != m_state->generation || guard->job_uuid.empty() || link->status.job_uuid() != guard->job_uuid))
+    else if (guard && (guard->generation != m_state->generation || (guard->job_uuid.empty() && !guard->allow_empty_job) ||
+                       link->status.job_uuid() != guard->job_uuid))
         promise.set_exception(std::make_exception_ptr(Stale()));
     else
         link->request(method, params, guard ? guard->deadline : Clock::now() + timeout, Connection::Purpose::Caller, std::move(promise));

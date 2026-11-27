@@ -568,6 +568,35 @@ TEST_CASE("A guarded call is sent only while its generation, job and deadline ho
     p.finish();
 }
 
+TEST_CASE("A guard that allows no job is sent only while the printer's job equals it, empty included", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    REQUIRE(p.session->status_snapshot().job_uuid().empty());
+    const auto gen   = p.session->generation();
+    const auto later = Clock::now() + 5s;
+    auto guarded     = [&](std::string job) {
+        Session::Guard guard{gen, std::move(job), later};
+        guard.allow_empty_job = true;
+        return p.session->rpc(9000, json::object(), 5s, guard);
+    };
+
+    auto idle_start = guarded("");
+    REQUIRE(until([&] { return p.seen->unanswered == 1; }));
+
+    auto other = guarded("job1");
+    REQUIRE(other.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(other.get(), Session::Stale);
+
+    (void) p.call(9005).get(); // the printer starts job1
+    REQUIRE(until([&] { return p.session->status_snapshot().job_uuid() == "job1"; }));
+    auto late = guarded("");
+    REQUIRE(late.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(late.get(), Session::Stale);
+    CHECK_FALSE(until([&] { return p.seen->unanswered > 1; }, 200ms));
+    p.finish();
+}
+
 TEST_CASE("A refused CANVAS read after a filament change is reported as null", "[ElegooCC2Session]")
 {
     Options o;
