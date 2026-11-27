@@ -1,0 +1,149 @@
+#include "ElegooCC2Start.hpp"
+
+#include "ElegooCC2PrinterAgent.hpp"
+#include "bambu_networking.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace Slic3r::ElegooCC2Start {
+
+namespace {
+
+using CanvasTray = ElegooCC2PrinterAgent::CanvasTray;
+using CanvasUnit = ElegooCC2PrinterAgent::CanvasUnit;
+
+bool loaded(const CanvasTray& tray) { return tray.status == 1 || tray.status == 2; }
+
+// "#RRGGBB" from the printer and "RRGGBBAA" from the print dialog as upper-case RRGGBB; nullopt for anything else.
+std::optional<std::string> rgb(const std::string& colour)
+{
+    std::string hex = !colour.empty() && colour.front() == '#' ? colour.substr(1) : colour;
+    if ((hex.size() != 6 && hex.size() != 8) || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+        return std::nullopt;
+    hex.resize(6);
+    for (char& c : hex)
+        if (c >= 'a' && c <= 'f')
+            c = static_cast<char>(c - 'a' + 'A');
+    return hex;
+}
+
+std::optional<int> non_negative_int(const nlohmann::json& value)
+{
+    if (!value.is_number_integer())
+        return std::nullopt;
+    if (value.is_number_unsigned())
+        return value.get<std::uint64_t>() <= static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ?
+                   std::optional<int>(static_cast<int>(value.get<std::uint64_t>())) :
+                   std::nullopt;
+    const auto v = value.get<std::int64_t>();
+    return v >= 0 && v <= std::numeric_limits<int>::max() ? std::optional<int>(static_cast<int>(v)) : std::nullopt;
+}
+
+} // namespace
+
+std::string plate_side(const std::string& task_bed_type)
+{
+    // Side B is the smooth low-temperature side of the CC2 plate, side A the textured high-temperature one.
+    return task_bed_type == "cool_plate" || task_bed_type == "textured_cool_plate" || task_bed_type == "supertack_plate" ? "B" : "A";
+}
+
+MapError plan_slots(const nlohmann::json& color_map,
+                    const std::optional<std::vector<CanvasUnit>>& canvas,
+                    bool task_use_ams,
+                    const std::optional<std::vector<int>>& ams_mapping,
+                    SlotPlan& out)
+{
+    out = {};
+    if (!color_map.is_array() || color_map.empty())
+        return MapError::BadFile;
+    std::vector<int> filaments;
+    std::set<int> seen;
+    for (const auto& entry : color_map) {
+        const auto t = entry.is_object() && entry.contains("t") ? non_negative_int(entry.at("t")) : std::nullopt;
+        if (!t || !seen.insert(*t).second)
+            return MapError::BadFile;
+        filaments.push_back(*t);
+    }
+
+    // No CANVAS confirmed and none chosen in the dialog: the printer feeds from its external spool.
+    if (!canvas && !task_use_ams)
+        return MapError::None;
+    if (!canvas || canvas->empty() || !task_use_ams || !ams_mapping)
+        return MapError::NeedsRemap;
+
+    SlotPlan plan{true, {}};
+    for (const int t : filaments) {
+        if (static_cast<std::size_t>(t) >= ams_mapping->size())
+            return MapError::NeedsRemap;
+        const int tray = (*ams_mapping)[static_cast<std::size_t>(t)];
+        if (tray < 0 || tray > 3 || !loaded(canvas->front()[static_cast<std::size_t>(tray)]))
+            return MapError::NeedsRemap;
+        plan.t_to_tray.emplace_back(t, tray);
+    }
+    out = std::move(plan);
+    return MapError::None;
+}
+
+bool mapped_from(const SlotPlan& plan, const std::string& ams_mapping_info, const std::vector<CanvasUnit>& snapshot)
+{
+    if (plan.t_to_tray.empty())
+        return true;
+    const auto info = nlohmann::json::parse(ams_mapping_info, nullptr, false);
+    if (!info.is_array() || snapshot.empty())
+        return false;
+    return std::all_of(plan.t_to_tray.begin(), plan.t_to_tray.end(), [&](const std::pair<int, int>& slot) {
+        const auto [t, tray] = slot;
+        if (static_cast<std::size_t>(t) >= info.size() || !info[t].is_object())
+            return false;
+        const auto& entry = info[t];
+        const auto ams    = entry.contains("ams") ? non_negative_int(entry.at("ams")) : std::nullopt;
+        const auto target = entry.contains("targetColor") && entry.at("targetColor").is_string() ?
+                                rgb(entry.at("targetColor").get<std::string>()) :
+                                std::nullopt;
+        const auto colour = rgb(snapshot.front()[static_cast<std::size_t>(tray)].color);
+        return ams == tray && target && target == colour;
+    });
+}
+
+bool slots_unchanged(const SlotPlan& plan, const std::vector<CanvasUnit>& at_dialog, const std::vector<CanvasUnit>& now)
+{
+    if (plan.t_to_tray.empty())
+        return true;
+    if (at_dialog.empty() || now.empty())
+        return false;
+    return std::all_of(plan.t_to_tray.begin(), plan.t_to_tray.end(), [&](const std::pair<int, int>& slot) {
+        const CanvasTray& before = at_dialog.front()[static_cast<std::size_t>(slot.second)];
+        const CanvasTray& after  = now.front()[static_cast<std::size_t>(slot.second)];
+        const auto colour        = rgb(before.color);
+        return loaded(before) && loaded(after) && before.type == after.type && colour && colour == rgb(after.color);
+    });
+}
+
+nlohmann::json start_params(const std::string& filename, const PrintParams& p, const SlotPlan& plan, bool force_leveling)
+{
+    auto slot_map = nlohmann::json::array();
+    for (const auto& [t, tray] : plan.t_to_tray)
+        slot_map.push_back({{"canvas_id", 0}, {"t", t}, {"tray_id", tray}});
+    return {
+        {"filename", filename},
+        {"storage_media", "local"},
+        {"config",
+         {{"printer_check", p.task_bed_leveling},
+          {"bedlevel_force", force_leveling},
+          {"delay_video", p.task_record_timelapse},
+          {"print_layout", plate_side(p.task_bed_type)},
+          {"slot_map", std::move(slot_map)}}},
+    };
+}
+
+} // namespace Slic3r::ElegooCC2Start

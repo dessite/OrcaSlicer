@@ -1,7 +1,10 @@
 #include "fake_http_server.hpp"
 #include "libslic3r/Utils.hpp"
+#include "slic3r/Utils/ElegooCC2PrinterAgent.hpp"
+#include "slic3r/Utils/ElegooCC2Start.hpp"
 #include "slic3r/Utils/ElegooCC2Upload.hpp"
 #include "slic3r/Utils/Http.hpp"
+#include "slic3r/Utils/bambu_networking.hpp"
 #include "test_utils.hpp"
 
 #include <boost/asio/buffer.hpp>
@@ -24,6 +27,7 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -36,6 +40,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -537,4 +542,168 @@ TEST_CASE("No log line contains the token", "[ElegooCC2Print]")
     CHECK(has_line_with(lines, {auth, "chunk 1/1", "finished: NetworkError", "curl="}));
     CHECK(has_line_with(lines, {auth, "chunk 1/1", "finished: Cancelled"}));
     CHECK(has_line_with(lines, {auth, "chunk 0/0", "finished: ReadError"}));
+}
+
+namespace {
+namespace Start  = Slic3r::ElegooCC2Start;
+using CanvasUnit = Slic3r::ElegooCC2PrinterAgent::CanvasUnit;
+using CanvasTray = Slic3r::ElegooCC2PrinterAgent::CanvasTray;
+
+// A CANVAS with every tray loaded: tray i holds PLA of colour colours[i]; an empty colour leaves the tray empty.
+std::vector<CanvasUnit> canvas_with(const std::vector<std::string>& colours)
+{
+    CanvasUnit unit{};
+    for (std::size_t i = 0; i < colours.size() && i < unit.size(); ++i)
+        if (!colours[i].empty())
+            unit[i] = CanvasTray{1, "ELEGOO", "PLA+", "PLA", colours[i], 230};
+    return {unit};
+}
+
+nlohmann::json color_map(std::initializer_list<int> ts)
+{
+    auto map = nlohmann::json::array();
+    for (const int t : ts)
+        map.push_back({{"t", t}, {"color", "#09C299"}, {"name", "PLA"}});
+    return map;
+}
+
+nlohmann::json mapping_info(std::initializer_list<std::pair<int, std::string>> entries)
+{
+    auto info = nlohmann::json::array();
+    for (const auto& [tray, colour] : entries)
+        info.push_back({{"ams", tray}, {"targetColor", colour}, {"filamentType", "PLA"}});
+    return info;
+}
+} // namespace
+
+TEST_CASE("A cool plate prints on side B and every other plate on side A", "[ElegooCC2Print]")
+{
+    for (const char* cool : {"cool_plate", "textured_cool_plate", "supertack_plate"}) {
+        CAPTURE(cool);
+        CHECK(Start::plate_side(cool) == "B");
+    }
+    for (const char* other : {"eng_plate", "hot_plate", "textured_plate", "unknown", ""}) {
+        CAPTURE(other);
+        CHECK(Start::plate_side(other) == "A");
+    }
+}
+
+TEST_CASE("Leveling maps to printer_check and never forces", "[ElegooCC2Print]")
+{
+    const bool leveling  = GENERATE(true, false);
+    const bool timelapse = GENERATE(true, false);
+    CAPTURE(leveling, timelapse);
+    Slic3r::PrintParams params;
+    params.task_bed_leveling     = leveling;
+    params.task_record_timelapse = timelapse;
+    params.task_bed_type         = "cool_plate";
+
+    const auto start = Start::start_params("Cube plate.gcode", params, {}, false);
+    CHECK(start.at("filename") == "Cube plate.gcode");
+    CHECK(start.at("storage_media") == "local");
+    const auto& config = start.at("config");
+    CHECK(config.at("printer_check") == leveling);
+    CHECK(config.at("bedlevel_force") == false);
+    CHECK(config.at("delay_video") == timelapse);
+    CHECK(config.at("print_layout") == "B");
+    // Only the retry after a missing mesh (1026) forces the leveling.
+    CHECK(Start::start_params("Cube plate.gcode", params, {}, true).at("config").at("bedlevel_force") == true);
+}
+
+TEST_CASE("Without CANVAS the start carries an empty slot map", "[ElegooCC2Print]")
+{
+    Start::SlotPlan plan{true, {{0, 0}}};
+    REQUIRE(Start::plan_slots(color_map({0}), std::nullopt, false, std::nullopt, plan) == Start::MapError::None);
+    CHECK_FALSE(plan.use_canvas);
+    CHECK(plan.t_to_tray.empty());
+
+    const auto slot_map = Start::start_params("a.gcode", Slic3r::PrintParams{}, plan, false).at("config").at("slot_map");
+    CHECK(slot_map.is_array());
+    CHECK(slot_map.empty());
+}
+
+TEST_CASE("Each filament of the file goes to its mapped slot", "[ElegooCC2Print]")
+{
+    Start::SlotPlan plan;
+    REQUIRE(Start::plan_slots(color_map({3, 0, 2}), canvas_with({"#FF0000", "#00FF00", "#0000FF", "#FFFFFF"}), true,
+                              std::vector<int>{1, -1, 3, 0}, plan) == Start::MapError::None);
+    CHECK(plan.use_canvas);
+    CHECK(plan.t_to_tray == std::vector<std::pair<int, int>>{{3, 0}, {0, 1}, {2, 3}});
+
+    const auto slot_map = Start::start_params("a.gcode", Slic3r::PrintParams{}, plan, false).at("config").at("slot_map");
+    CHECK(slot_map == nlohmann::json::parse(R"([{"canvas_id":0,"t":3,"tray_id":0},{"canvas_id":0,"t":0,"tray_id":1},
+                                                {"canvas_id":0,"t":2,"tray_id":3}])"));
+}
+
+TEST_CASE("A mapping to an empty slot or a missing filament asks for a new mapping", "[ElegooCC2Print]")
+{
+    const auto canvas = canvas_with({"#FF0000", "", "#0000FF", "#FFFFFF"});
+    struct Case
+    {
+        const char* what;
+        std::optional<std::vector<CanvasUnit>> canvas;
+        bool use_ams;
+        std::optional<std::vector<int>> mapping;
+    };
+    const Case cases[] = {
+        {"empty slot", canvas, true, std::vector<int>{1}},
+        {"filament not mapped", canvas, true, std::vector<int>{-1}},
+        {"filament beyond the mapping", canvas, true, std::vector<int>{}},
+        {"tray out of range", canvas, true, std::vector<int>{4}},
+        {"no mapping", canvas, true, std::nullopt},
+        {"CANVAS present but not used", canvas, false, std::vector<int>{0}},
+        {"no CANVAS but the dialog used it", std::nullopt, true, std::vector<int>{0}},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.what);
+        Start::SlotPlan plan;
+        CHECK(Start::plan_slots(color_map({0}), c.canvas, c.use_ams, c.mapping, plan) == Start::MapError::NeedsRemap);
+        CHECK(plan.t_to_tray.empty());
+    }
+    Start::SlotPlan plan;
+    CHECK(Start::plan_slots(color_map({0, 1}), canvas, true, std::vector<int>{0}, plan) == Start::MapError::NeedsRemap);
+}
+
+TEST_CASE("A filament list that is empty, negative or repeated is a bad file", "[ElegooCC2Print]")
+{
+    const std::string bad = GENERATE(as<std::string>{}, "[]", "{}", "null", R"([{"t":-1}])", R"([{"t":0},{"t":0}])", R"([{"color":"#000000"}])",
+                                     R"([{"t":"0"}])", R"([{"t":1.5}])", R"([5])");
+    CAPTURE(bad);
+    Start::SlotPlan plan;
+    CHECK(Start::plan_slots(nlohmann::json::parse(bad), canvas_with({"#FF0000"}), true, std::vector<int>{0, 0}, plan) ==
+          Start::MapError::BadFile);
+}
+
+TEST_CASE("Slots compare by type and colour where the file uses them", "[ElegooCC2Print]")
+{
+    const Start::SlotPlan plan{true, {{0, 0}, {1, 2}}};
+    const auto at_dialog = canvas_with({"#ff0000", "#00FF00", "#0000FF", "#FFFFFF"});
+
+    CHECK(Start::slots_unchanged(plan, at_dialog, canvas_with({"#FF0000", "#00FF00", "#0000ff", "#FFFFFF"})));
+    // A slot the file does not use may change.
+    CHECK(Start::slots_unchanged(plan, at_dialog, canvas_with({"#FF0000", "#123456", "#0000FF", ""})));
+
+    CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, canvas_with({"#FF0000", "#00FF00", "#0000FE", "#FFFFFF"})));
+    auto retyped          = at_dialog;
+    retyped[0][2].type    = "PETG";
+    CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, retyped));
+    CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, canvas_with({"#FF0000", "#00FF00", "", "#FFFFFF"})));
+    CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, {}));
+}
+
+TEST_CASE("The dialog's mapping info must name the colours of the snapshot it mapped from", "[ElegooCC2Print]")
+{
+    const Start::SlotPlan plan{true, {{0, 0}, {2, 3}}};
+    const auto snapshot = canvas_with({"#FF0000", "", "", "#0a0b0c"});
+    const auto info     = mapping_info({{0, "FF0000FF"}, {-1, ""}, {3, "#0A0B0C"}}).dump();
+
+    CHECK(Start::mapped_from(plan, info, snapshot));
+    CHECK(Start::mapped_from(Start::SlotPlan{}, "", {}));
+
+    CHECK_FALSE(Start::mapped_from(plan, mapping_info({{0, "FF0000FF"}, {-1, ""}, {3, "0A0B0DFF"}}).dump(), snapshot));
+    CHECK_FALSE(Start::mapped_from(plan, mapping_info({{0, "FF0000FF"}, {-1, ""}, {2, "0A0B0CFF"}}).dump(), snapshot));
+    CHECK_FALSE(Start::mapped_from(plan, mapping_info({{0, "FF0000FF"}}).dump(), snapshot));
+    CHECK_FALSE(Start::mapped_from(plan, "not json", snapshot));
+    CHECK_FALSE(Start::mapped_from(plan, info, {}));
+    CHECK_FALSE(Start::mapped_from(plan, info, canvas_with({"#FF0000", "", "", ""})));
 }

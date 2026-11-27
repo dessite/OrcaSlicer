@@ -881,6 +881,8 @@ set(SLIC3R_GUI_SOURCES
     Utils/ElegooCC2PrinterAgent.hpp
     Utils/ElegooCC2Session.cpp
     Utils/ElegooCC2Session.hpp
+    Utils/ElegooCC2Start.cpp
+    Utils/ElegooCC2Start.hpp
     Utils/ElegooCC2Status.cpp
     Utils/ElegooCC2Status.hpp
     Utils/ElegooCC2Upload.cpp
