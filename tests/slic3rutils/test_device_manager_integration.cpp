@@ -21,6 +21,7 @@
 #include <slic3r/GUI/DeviceCore/DevConfig.h>
 #include <slic3r/GUI/DeviceCore/DevConfigUtil.h>
 #include <slic3r/GUI/DeviceCore/DevDefs.h>
+#include <slic3r/GUI/DeviceCore/DevFan.h>
 #include <slic3r/GUI/DeviceCore/DevManager.h>
 #include <slic3r/GUI/DeviceCore/DevFirmware.h>
 #include <slic3r/GUI/DeviceCore/DevStorage.h>
@@ -34,6 +35,7 @@
 #include "catch2/catch_message.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/CloudProvider.hpp"
+#include "slic3r/Utils/ElegooCC2Status.hpp"
 #include <slic3r/Utils/NetworkAgent.hpp>
 #include <slic3r/Utils/NetworkAgentFactory.hpp>
 #include <slic3r/Utils/OrcaCloudServiceAgent.hpp>
@@ -844,6 +846,15 @@ TEST_CASE("The explicit chamber display flag ends when the printer object is res
     const auto status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
     CHECK_FALSE(status->chamber.current.has_value());
+}
+
+TEST_CASE("A CC2 status is a push the fan's response handler accepts", "[DeviceManager]")
+{
+    ConnectedPrinter p("IDLE");
+    ElegooCC2Status status;
+    status.apply_full(json{{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
+    // -1 is the "error reponse" warning MachineObject::parse_json would log for every status.
+    CHECK(p.printer.GetFan()->command_handle_response(status.push_status().at("print")) == 0);
 }
 
 TEST_CASE("An X1 printer shows chamber temperature without the explicit display flag", "[DeviceManager][Printer]")

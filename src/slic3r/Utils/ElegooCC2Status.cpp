@@ -260,6 +260,9 @@ json ElegooCC2Status::push_status() const
 
     json p;
     p["command"]             = "push_status";
+    // As a Bambu printer's status push: a string MachineObject's command handlers read, and never the number of a
+    // command they wait for (those count up from START_SEQ_ID).
+    p["sequence_id"]         = "0";
     p["msg"]                 = 0;
     p["gcode_state"]         = STATE_NAMES[static_cast<int>(state)];
     p["mc_print_stage"]      = static_cast<int>(state);

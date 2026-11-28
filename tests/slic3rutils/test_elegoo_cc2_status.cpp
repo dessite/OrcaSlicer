@@ -99,6 +99,14 @@ std::vector<int> stages(const json& print) { return print.at("stg").get<std::vec
 
 } // namespace
 
+TEST_CASE("A status carries the sequence id Bambu printers give a status push", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    // A string, as MachineObject reads it; never one of the numbers its own commands wait for.
+    CHECK(status.push_status().at("print").at("sequence_id") == "0");
+}
+
 TEST_CASE("A full status renders idle with no job fields", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;
