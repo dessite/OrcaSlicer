@@ -1330,6 +1330,12 @@ struct GuiQueue
     }
 };
 
+// Whether the last status the GUI received shows this bed temperature, with the GUI work it queued done.
+template<class Rig> bool bed_shown(Rig& rig, double temperature)
+{
+    return !rig.messages.empty() && rig.messages.back().at("print").value("bed_temper", 0.0) == temperature && rig.gui->size() == 0;
+}
+
 nlohmann::json print_command(const std::string& command, const std::string& param = "")
 { return {{"print", {{"command", command}, {"param", param}, {"sequence_id", "1"}}}}; }
 
@@ -1939,8 +1945,10 @@ TEST_CASE("While a delta gap is repaired a pause is not sent", "[ElegooCC2Printe
     AgentRig rig;
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
-    rig.hidden_delta({{"heater_bed", {{"temperature", 40}}}});
-    rig.settle();
+    // A first delta, so the next one can miss an id; shown once the GUI has applied it.
+    rig.printer->push_delta({{"heater_bed", {{"temperature", 40}}}});
+    rig.pump([&] { return bed_shown(rig, 40.0); });
+    REQUIRE(bed_shown(rig, 40.0));
     // A delta is missing; the full status that repairs the model waits.
     rig.printer->gap_next_delta = true;
     rig.printer->push_delta({{"heater_bed", {{"temperature", 41}}}});
@@ -1948,8 +1956,11 @@ TEST_CASE("While a delta gap is repaired a pause is not sent", "[ElegooCC2Printe
 
     CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    // The repairing status is recognisable by its bed temperature; it reaches the GUI once the session applied it.
+    rig.printer->locked([](FakePrinter& p) { return p.full["heater_bed"] = {{"temperature", 55}}; });
     rig.printer->hold_full = false;
-    rig.settle();
+    rig.pump([&] { return bed_shown(rig, 55.0); });
+    REQUIRE(bed_shown(rig, 55.0));
     CHECK(rig.printer->count(1021) == 0);
     REQUIRE(rig.notes.size() == 1);
     CHECK(rig.notes[0].second == pause_failed);
@@ -2516,14 +2527,17 @@ TEST_CASE("While a delta gap is repaired a Print sends nothing", "[ElegooCC2Prin
     ScopedTemporaryDir dir("cc2-print");
     AgentRig rig(idle_printer());
     REQUIRE(dialog_ready(rig));
-    rig.hidden_delta({{"heater_bed", {{"temperature", 40}}}});
-    rig.settle();
+    // A first delta, so the next one can miss an id; shown once the GUI has applied it.
+    rig.printer->push_delta({{"heater_bed", {{"temperature", 40}}}});
+    rig.pump([&] { return bed_shown(rig, 40.0); });
+    REQUIRE(bed_shown(rig, 40.0));
     // After the first status read a delta is missing, and the full status that repairs the model waits.
     rig.printer->gap_next_delta = true;
     rig.printer->locked([](FakePrinter& p) { return p.delta_on_storage = nlohmann::json{{"heater_bed", {{"temperature", 41}}}}; });
 
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
-    CHECK(rig.printer->full_held);
+    // The job may refuse once the gap is seen, before the fake printer has read the repair request.
+    CHECK(until([&] { return rig.printer->full_held.load(); }));
     rig.printer->hold_full = false;
     CHECK(run.errors() == std::vector<std::string>{not_answered});
     CHECK(rig.printer->puts == 0);
