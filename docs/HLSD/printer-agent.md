@@ -284,16 +284,20 @@ and otherwise reports that the start is unconfirmed. Error 1026 (no bed mesh) al
 start with forced leveling.
 
 `GET /system/info` takes the access code in the query and `PUT /upload` in the `X-Token` header: the
-firmware accepts each the way Elegoo's own clients send it.
+firmware accepts each the way Elegoo's own clients send it. Uploads follow the shared `Http` redirect
+behaviour, as every other agent's requests do.
 
 **Shared opt-ins.** Two GUI behaviours change only for an agent that asks for them. The Device tab shows
 the chamber temperature when the status carries `orca_chamber_temp_display: true`; the key is Orca's own
 because Bambu firmware may send `support_chamber_temp_display`, whose meaning must stay unchanged for
-Bambu printers. The opt-in ends when the device manager resets the printer object for another
-connection, so it never carries over to another agent. The device information panel shows
-`IPrinterAgent::display_serial()` instead of the device ID, which for LAN printers is the host address; the agent returns the serial number of its live
-session, and the serial number never travels in a status message because `MachineObject::parse_json`
-logs message payloads.
+Bambu printers. `MachineObject` keeps a key a message leaves out, so the CC2 agent sends the key in
+every status, `false` without a chamber reading: the first full status of a new connection, a
+reconnect of the same session included, replaces the opt-in, while deltas within a connection keep
+the last reading. The device manager also clears it when it resets the printer object for another
+connection or agent. The device information panel shows `IPrinterAgent::display_serial()` instead of
+the device ID, which for LAN printers is the host address; the agent returns the serial number of its
+live session, and the serial number never travels in a status message because
+`MachineObject::parse_json` logs message payloads.
 
 ## Compatibility constraints
 
