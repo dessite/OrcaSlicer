@@ -9,6 +9,7 @@
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
 #include <boost/format.hpp>
+#include <boost/log/trivial.hpp>
 #include <boost/nowide/utf8_codecvt.hpp>
 #include <boost/system/error_code.hpp>
 #include <miniz.h>
@@ -73,16 +74,24 @@ PlateError extract_plate_gcode(const std::string& archive_utf8, int plate_index,
     if (index < 0 || mz_zip_reader_is_file_a_directory(&zip, index))
         return PlateError::NoPlate;
 
+    // The causes only: never a path or the file's content.
     boost::system::error_code ec;
     const fs::path dir = fs::temp_directory_path(ec);
-    if (ec)
+    if (ec) {
+        BOOST_LOG_TRIVIAL(error) << "Printer agent job: no temporary folder for the G-code: " << ec.message();
         return PlateError::BadArchive;
+    }
     const fs::path name = fs::unique_path("orca-plate-%%%%-%%%%-%%%%-%%%%.gcode", ec);
-    if (ec)
+    if (ec) {
+        BOOST_LOG_TRIVIAL(error) << "Printer agent job: no temporary file name for the G-code: " << ec.message();
         return PlateError::BadArchive;
+    }
     TempFile file(extended_path(dir / name));
-    if (!extract_zip_entry_to_file(&zip, index, file.path()))
+    if (!extract_zip_entry_to_file(&zip, index, file.path())) {
+        BOOST_LOG_TRIVIAL(error) << "Printer agent job: the G-code could not be written to a temporary file: "
+                                 << mz_zip_get_error_string(mz_zip_get_last_error(&zip));
         return PlateError::BadArchive;
+    }
     out.emplace(std::move(file));
     return PlateError::None;
 }

@@ -2,6 +2,7 @@
 
 #include "libslic3r/Zipper.hpp"
 #include "slic3r/Utils/bambu_networking.hpp"
+#include "log_capture.hpp"
 #include "test_utils.hpp"
 
 #include <boost/filesystem/fstream.hpp>
@@ -12,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <cstdlib>
 #include <initializer_list>
 #include <ios>
 #include <iterator>
@@ -46,7 +48,61 @@ std::string contents(const TempFile& file)
     return {std::istreambuf_iterator<char>(input), {}};
 }
 
+// Points the temporary folder at one that does not exist, for the scope.
+class ScopedMissingTempDir
+{
+public:
+    explicit ScopedMissingTempDir(const std::string& missing)
+    {
+        for (const char* name : {"TMPDIR", "TMP", "TEMP", "TEMPDIR"}) {
+            const char* value = std::getenv(name);
+            m_saved.emplace_back(name, value ? std::optional<std::string>(value) : std::nullopt);
+            set(name, missing.c_str());
+        }
+    }
+    ~ScopedMissingTempDir()
+    {
+        for (const auto& [name, value] : m_saved)
+            value ? set(name.c_str(), value->c_str()) : unset(name.c_str());
+    }
+    ScopedMissingTempDir(const ScopedMissingTempDir&)            = delete;
+    ScopedMissingTempDir& operator=(const ScopedMissingTempDir&) = delete;
+
+private:
+    static void set(const char* name, const char* value)
+    {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 1);
+#endif
+    }
+    static void unset(const char* name)
+    {
+#ifdef _WIN32
+        _putenv_s(name, "");
+#else
+        unsetenv(name);
+#endif
+    }
+    std::vector<std::pair<std::string, std::optional<std::string>>> m_saved;
+};
+
 } // namespace
+
+TEST_CASE("A temporary folder that cannot hold the G-code is logged with its cause", "[PrinterAgentJob]")
+{
+    ScopedTemporaryFile bundle(".3mf");
+    const auto archive = write_archive(bundle.path(), {{"Metadata/plate_1.gcode", "G28"}});
+    log_test::LogCapture log;
+    {
+        const ScopedMissingTempDir missing((bundle.path().parent_path() / fs::unique_path("missing-%%%%-%%%%")).string());
+        std::optional<TempFile> out;
+        CHECK(extract_plate_gcode(archive, 1, out) == PlateError::BadArchive);
+        CHECK_FALSE(out);
+    }
+    CHECK(log.count("Printer agent job: no temporary folder for the G-code: ") == 1);
+}
 
 TEST_CASE("A plate index picks that plate's G-code", "[PrinterAgentJob]")
 {
