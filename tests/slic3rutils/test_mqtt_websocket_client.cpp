@@ -285,9 +285,15 @@ TEST_CASE("The session sends PINGREQ and survives PINGRESP", "[MqttWebSocketClie
                 client.stop();
         }, [] {}, 100ms, 1s);
     });
-    REQUIRE(result.wait_for(10s) == std::future_status::ready);
-    CHECK(result.get() == Status::Closed);
-    broker.join();
+    // A regression that never sends the event fails the case instead of holding it: stopping the client also ends the
+    // broker's wait on the connection.
+    const bool finished = result.wait_for(10s) == std::future_status::ready;
+    if (!finished)
+        client.stop();
+    const auto status = result.get();
+    CHECK_NOTHROW(broker.join());
+    CHECK(finished);
+    CHECK(status == Status::Closed);
     CHECK(pings == 2);
 }
 
@@ -430,9 +436,14 @@ TEST_CASE("Ticks run on the session thread", "[MqttWebSocketClient]")
                 client.stop();
         }, 100ms, 30s);
     });
-    REQUIRE(result.wait_for(10s) == std::future_status::ready);
-    CHECK(result.get() == Status::Closed);
-    broker.join();
+    // As above: a regression that never ticks fails the case instead of holding it.
+    const bool finished = result.wait_for(10s) == std::future_status::ready;
+    if (!finished)
+        client.stop();
+    const auto status = result.get();
+    CHECK_NOTHROW(broker.join());
+    CHECK(finished);
+    CHECK(status == Status::Closed);
     CHECK(ticks == 3);
     CHECK(same_thread);
 }
