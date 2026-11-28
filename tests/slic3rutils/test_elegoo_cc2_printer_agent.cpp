@@ -14,6 +14,7 @@
 #include "fake_http_server.hpp"
 #include "fake_mqtt_broker.hpp"
 #include "filament_test_collection.hpp"
+#include "log_capture.hpp"
 
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/Config.hpp"
@@ -36,11 +37,6 @@
 #include <boost/beast/http/status.hpp>
 #include <boost/beast/http/verb.hpp>
 #include <boost/filesystem/path.hpp>
-#include <boost/log/core.hpp>
-#include <boost/log/sinks/sync_frontend.hpp>
-#include <boost/log/sinks/text_ostream_backend.hpp>
-#include <boost/smart_ptr/make_shared_object.hpp>
-#include <boost/smart_ptr/shared_ptr.hpp>
 #include <boost/system/system_error.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -61,7 +57,6 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1020,6 +1015,7 @@ TEST_CASE("The factory creates the CC2 agent by its id", "[ElegooCC2PrinterAgent
 namespace {
 
 using HttpServer               = http_test::FakeHttpServer;
+using log_test::LogCapture;
 constexpr char agent_dev_id[]  = "cc2-agent";
 constexpr char pause_failed[]  = "The printer did not pause the print.";
 constexpr char not_answered[]  = "The printer did not answer in time.";
@@ -1331,29 +1327,6 @@ struct GuiQueue
     {
         for (auto& fn : take())
             fn();
-    }
-};
-
-// Collects the log lines written while it lives.
-struct LogCapture
-{
-    using Sink                                   = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
-    boost::shared_ptr<std::ostringstream> stream = boost::make_shared<std::ostringstream>();
-    boost::shared_ptr<Sink> sink                 = boost::make_shared<Sink>();
-    LogCapture()
-    {
-        sink->locked_backend()->add_stream(stream);
-        sink->locked_backend()->auto_flush(true);
-        boost::log::core::get()->add_sink(sink);
-    }
-    ~LogCapture() { boost::log::core::get()->remove_sink(sink); }
-    std::size_t count(const std::string& text) const
-    {
-        const std::string all = stream->str();
-        std::size_t n         = 0;
-        for (auto pos = all.find(text); pos != std::string::npos; pos = all.find(text, pos + text.size()))
-            ++n;
-        return n;
     }
 };
 

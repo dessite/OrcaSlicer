@@ -1,5 +1,6 @@
 #include "fake_http_server.hpp"
 #include "fake_mqtt_broker.hpp"
+#include "log_capture.hpp"
 #include "slic3r/Utils/ElegooCC2PrinterAgent.hpp"
 #include "slic3r/Utils/ElegooCC2Session.hpp"
 #include "slic3r/Utils/ElegooCC2Status.hpp"
@@ -7,11 +8,6 @@
 
 #include <boost/beast/http/status.hpp>
 #include <boost/beast/http/verb.hpp>
-#include <boost/log/core.hpp>
-#include <boost/log/sinks/sync_frontend.hpp>
-#include <boost/log/sinks/text_ostream_backend.hpp>
-#include <boost/smart_ptr/make_shared_object.hpp>
-#include <boost/smart_ptr/shared_ptr.hpp>
 #include <boost/system/system_error.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -27,7 +23,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -783,19 +778,7 @@ TEST_CASE("Shutdown with a pending call fails it and joins in under a second", "
 
 TEST_CASE("The token and full serial number stay out of log lines", "[ElegooCC2Session]")
 {
-    namespace logging = boost::log;
-    using Sink        = logging::sinks::synchronous_sink<logging::sinks::text_ostream_backend>;
-    struct Capture
-    {
-        boost::shared_ptr<std::ostringstream> stream = boost::make_shared<std::ostringstream>();
-        boost::shared_ptr<Sink> sink                 = boost::make_shared<Sink>();
-        Capture()
-        {
-            sink->locked_backend()->add_stream(stream);
-            logging::core::get()->add_sink(sink);
-        }
-        ~Capture() { logging::core::get()->remove_sink(sink); }
-    } capture;
+    log_test::LogCapture capture;
     {
         Printer p;
         REQUIRE(p.connected());
@@ -809,8 +792,7 @@ TEST_CASE("The token and full serial number stay out of log lines", "[ElegooCC2S
         REQUIRE(until([&] { return p.seen->failure() == "not_cc2"; }));
         p.finish();
     }
-    capture.sink->flush();
-    const auto log = capture.stream->str();
+    const auto log = capture.text();
     CHECK(log.find("ota_version") != std::string::npos);
     CHECK(log.find(token) == std::string::npos);
     CHECK(log.find(serial) == std::string::npos);

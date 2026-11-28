@@ -1,4 +1,5 @@
 #include "fake_http_server.hpp"
+#include "log_capture.hpp"
 #include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/ElegooCC2PrinterAgent.hpp"
 #include "slic3r/Utils/ElegooCC2Start.hpp"
@@ -19,11 +20,6 @@
 #include <boost/filesystem/fstream.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
-#include <boost/log/core.hpp>
-#include <boost/log/sinks/sync_frontend.hpp>
-#include <boost/log/sinks/text_ostream_backend.hpp>
-#include <boost/smart_ptr/make_shared_object.hpp>
-#include <boost/smart_ptr/shared_ptr.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -45,6 +41,7 @@
 #include <vector>
 
 namespace {
+using log_test::LogCapture;
 namespace Upload = Slic3r::ElegooCC2Upload;
 namespace http   = boost::beast::http;
 using HttpServer = http_test::FakeHttpServer;
@@ -95,30 +92,6 @@ bool has_line_with(const std::vector<std::string>& lines, std::initializer_list<
     });
 }
 
-struct LogCapture
-{
-    using Sink                                   = boost::log::sinks::synchronous_sink<boost::log::sinks::text_ostream_backend>;
-    unsigned previous_level                      = Slic3r::get_logging_level();
-    boost::shared_ptr<std::ostringstream> stream = boost::make_shared<std::ostringstream>();
-    boost::shared_ptr<Sink> sink                 = boost::make_shared<Sink>();
-    LogCapture()
-    {
-        sink->locked_backend()->add_stream(stream);
-        boost::log::core::get()->add_sink(sink);
-        // Capture every severity down to trace so debug/info leaks cannot hide behind the default filter.
-        Slic3r::set_logging_level(5);
-    }
-    ~LogCapture()
-    {
-        Slic3r::set_logging_level(previous_level);
-        boost::log::core::get()->remove_sink(sink);
-    }
-    std::string text()
-    {
-        sink->flush();
-        return stream->str();
-    }
-};
 } // namespace
 
 TEST_CASE("Chunks cover the file with inclusive ends", "[ElegooCC2Print]")
