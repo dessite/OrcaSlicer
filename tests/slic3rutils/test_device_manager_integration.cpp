@@ -43,6 +43,7 @@
 #include <slic3r/Utils/OrcaPrinterAgent.hpp>
 
 #include <nlohmann/json.hpp>
+#include <wx/image.h>
 #include <wx/string.h>
 
 #include <chrono>
@@ -943,4 +944,17 @@ TEST_CASE("A printer whose agent offers firmware updates keeps the update contro
     const auto info = GUI::MachineInfoPanel::firmware_update_info(p.agent->supports_firmware_update(), p.printer);
     CHECK(info.show_controls);
     CHECK(info.current_version_text == "01.06.01.00(Latest version)");
+}
+
+TEST_CASE("A printer whose agent supplies no picture keeps its model thumbnail", "[DeviceManager]")
+{
+    ConnectedPrinter p("IDLE");
+    ScopedPrinterResources resources;
+    p.printer.printer_type = "C12";
+    CHECK_FALSE(p.agent->display_picture().has_value());
+    const auto source = GUI::MachineInfoPanel::printer_picture_source(p.printer);
+    CHECK_FALSE(source.custom_file.has_value());
+    CHECK(source.fallback_resource == p.printer.get_printer_thumbnail_img_str() + "_png");
+    CHECK_FALSE(GUI::MachineInfoPanel::load_printer_picture_image("", 160).has_value());
+    CHECK_FALSE(GUI::MachineInfoPanel::load_printer_picture_image("/nonexistent/printer_picture.png", 160).has_value());
 }

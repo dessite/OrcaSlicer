@@ -6,8 +6,10 @@
 #include <wx/event.h>
 #include <wx/gdicmn.h>
 #include <wx/dynarray.h>
+#include <optional>
 #include <vector>
 #include <string>
+#include <wx/image.h>
 #include "slic3r/GUI/DeviceCore/DevFirmware.h"
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include <wx/panel.h>
@@ -197,6 +199,7 @@ protected:
     ScalableBitmap m_img_monitor_ams;
     ScalableBitmap m_img_extra_ams;
     ScalableBitmap m_img_printer;
+    std::optional<std::string> m_custom_printer_picture;
     ScalableBitmap m_img_air_pump;
     ScalableBitmap m_img_cutting;
     ScalableBitmap m_img_laser;
@@ -222,6 +225,12 @@ public:
     ~MachineInfoPanel();
 
     void on_sys_color_changed();
+    struct PrinterPictureSource {
+        std::optional<std::string> custom_file;
+        std::string                fallback_resource;
+    };
+    static PrinterPictureSource   printer_picture_source(const MachineObject& obj);
+    static std::optional<wxImage> load_printer_picture_image(const std::string& path, int max_px);
     void update_printer_imgs(MachineObject* obj);
     void init_bitmaps();
     void rescale_bitmaps();

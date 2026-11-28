@@ -21,23 +21,28 @@
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Zipper.hpp"
+#include "libslic3r/Utils.hpp"
 #include "slic3r/GUI/DeviceCore/DevConfigUtil.h"
 #include "slic3r/GUI/DeviceCore/DevExtruderSystem.h"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/DeviceManager.hpp"
+#include "slic3r/GUI/UpgradePanel.hpp"
 #include "slic3r/Utils/ElegooCC2Session.hpp"
 #include "slic3r/Utils/FilamentSync.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/MqttWebSocketClient.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
+#include "slic3r/Utils/NetworkAgent.hpp"
 #include "slic3r/Utils/bambu_networking.hpp"
 #include "test_utils.hpp"
 
 #include <boost/beast/http/status.hpp>
 #include <boost/beast/http/verb.hpp>
+#include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
 #include <boost/system/system_error.hpp>
+#include <wx/image.h>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -3385,4 +3390,40 @@ TEST_CASE("The CC2 agent offers no firmware update", "[ElegooCC2PrinterAgent]")
 {
     ElegooCC2PrinterAgent agent("");
     CHECK_FALSE(agent.supports_firmware_update());
+}
+
+TEST_CASE("The CC2 printer type resolves to its own picture", "[ElegooCC2PrinterAgent]")
+{
+    const boost::filesystem::path profiles(PROFILES_DIR);
+    const Slic3r::ScopeGuard restore_resources([previous = Slic3r::resources_dir()] { Slic3r::set_resources_dir(previous); });
+    auto agent = std::make_shared<ElegooCC2PrinterAgent>("");
+
+    Slic3r::set_resources_dir("");
+    CHECK_FALSE(agent->display_picture().has_value());
+
+    Slic3r::set_resources_dir(profiles.parent_path().string());
+    const auto picture = agent->display_picture();
+    REQUIRE(picture.has_value());
+    REQUIRE(boost::filesystem::is_regular_file(*picture));
+    CHECK(boost::filesystem::equivalent(*picture, profiles / "Elegoo" / "Elegoo Centauri Carbon 2_cover.png"));
+
+    Slic3r::NetworkAgent network(nullptr, agent);
+    Slic3r::MachineObject printer(nullptr, &network, "CC2", "test-device", "192.0.2.10");
+    printer.printer_type = "Elegoo-CC2";
+    const auto source = Slic3r::GUI::MachineInfoPanel::printer_picture_source(printer);
+    REQUIRE(source.custom_file.has_value());
+    CHECK(*source.custom_file == *picture);
+    CHECK(source.fallback_resource == "printer_thumbnail_png");
+
+    static bool handlers_initialized = [] {
+        wxImage::InitStandardHandlers();
+        wxInitAllImageHandlers();
+        return true;
+    }();
+    (void) handlers_initialized;
+    const auto image = Slic3r::GUI::MachineInfoPanel::load_printer_picture_image(*picture, 160);
+    REQUIRE(image.has_value());
+    CHECK(image->IsOk());
+    CHECK(image->GetWidth() == 160);
+    CHECK(image->GetHeight() == 160);
 }

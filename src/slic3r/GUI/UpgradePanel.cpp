@@ -20,15 +20,22 @@
 #include <wx/gdicmn.h>
 #include <wx/panel.h>
 #include <wx/sizer.h>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <string>
 #include "slic3r/GUI/Widgets/StateColor.hpp"
 #include <utility>
+#include <wx/bitmap.h>
+#include <wx/image.h>
+#include <wx/log.h>
 #include <wx/scrolwin.h>
 #include <wx/statline.h>
 #include <wx/statbmp.h>
 #include <wx/stattext.h>
+#include <wx/window.h>
+#include "slic3r/GUI/wxExtensions.hpp"
 #include "slic3r/GUI/DeviceTab/uiDeviceUpdateVersion.h"
 #include "slic3r/GUI/DeviceTab/wgtDeviceNozzleRackUpdate.h"
 #include "slic3r/Utils/IPrinterAgent.hpp"
@@ -570,10 +577,29 @@ void MachineInfoPanel::init_bitmaps()
     }
 }
 
+static wxBitmap load_printer_picture_bitmap(const std::string& path, wxWindow* win, int box_dip)
+{
+    const double scale     = (win && win->GetDPIScaleFactor() > 0.0) ? win->GetDPIScaleFactor() : 1.0;
+    const int    target_px = std::max(1, static_cast<int>(std::lround(box_dip * scale)));
+    const auto   image     = MachineInfoPanel::load_printer_picture_image(path, target_px);
+    if (!image)
+        return wxNullBitmap;
+    wxBitmap bmp(*image, wxBITMAP_SCREEN_DEPTH, scale);
+    bmp.SetScaleFactor(scale);
+    return bmp.IsOk() ? bmp : wxNullBitmap;
+}
+
 void MachineInfoPanel::rescale_bitmaps()
 {
-    m_img_printer.msw_rescale();
-    m_printer_img->SetBitmap(m_img_printer.bmp());
+    wxBitmap custom_bmp;
+    if (m_custom_printer_picture)
+        custom_bmp = load_printer_picture_bitmap(*m_custom_printer_picture, this, 160);
+    if (custom_bmp.IsOk()) {
+        m_printer_img->SetBitmap(custom_bmp);
+    } else {
+        m_img_printer.msw_rescale();
+        m_printer_img->SetBitmap(m_img_printer.bmp());
+    }
     m_img_monitor_ams.msw_rescale();
     m_ams_img->SetBitmap(m_img_monitor_ams.bmp());
     m_img_ext.msw_rescale();
@@ -599,17 +625,55 @@ static std::shared_ptr<IPrinterAgent> printer_agent_for(const MachineObject& obj
     return network ? network->get_printer_agent() : nullptr;
 }
 
+MachineInfoPanel::PrinterPictureSource MachineInfoPanel::printer_picture_source(const MachineObject& obj)
+{
+    PrinterPictureSource source;
+    source.fallback_resource = obj.get_printer_thumbnail_img_str() + "_png";
+    if (const auto agent = printer_agent_for(obj)) {
+        if (auto picture = agent->display_picture(); picture && !picture->empty())
+            source.custom_file = std::move(*picture);
+    }
+    return source;
+}
+
+std::optional<wxImage> MachineInfoPanel::load_printer_picture_image(const std::string& path, int max_px)
+{
+    if (path.empty() || max_px <= 0)
+        return std::nullopt;
+    wxLogNull no_log;
+    wxImage image;
+    if (!image.LoadFile(from_u8(path), wxBITMAP_TYPE_ANY) || !image.IsOk() ||
+        image.GetWidth() <= 0 || image.GetHeight() <= 0)
+        return std::nullopt;
+    const int src_w   = image.GetWidth();
+    const int src_h   = image.GetHeight();
+    const int max_dim = std::max(src_w, src_h);
+    const int dst_w   = std::max(1, static_cast<int>(std::lround(static_cast<double>(src_w) * max_px / max_dim)));
+    const int dst_h   = std::max(1, static_cast<int>(std::lround(static_cast<double>(src_h) * max_px / max_dim)));
+    if (dst_w != src_w || dst_h != src_h)
+        image.Rescale(dst_w, dst_h, wxIMAGE_QUALITY_HIGH);
+    return image;
+}
+
 void MachineInfoPanel::update_printer_imgs(MachineObject* obj)
 {
     if (!obj) {return;}
-    auto img = obj->get_printer_thumbnail_img_str();
-    img += "_png";
+    const auto source = printer_picture_source(*obj);
+    wxBitmap   custom_bmp;
+    if (source.custom_file)
+        custom_bmp = load_printer_picture_bitmap(*source.custom_file, this, 160);
 
     try
     {
         m_img_extra_ams = ScalableBitmap(this, "extra_icon_png", 160);
-        m_img_printer   = ScalableBitmap(this, img, 160);
-        m_printer_img->SetBitmap(m_img_printer.bmp());
+        if (custom_bmp.IsOk()) {
+            m_custom_printer_picture = *source.custom_file;
+            m_printer_img->SetBitmap(custom_bmp);
+        } else {
+            m_custom_printer_picture.reset();
+            m_img_printer = ScalableBitmap(this, source.fallback_resource, 160);
+            m_printer_img->SetBitmap(m_img_printer.bmp());
+        }
         m_printer_img->Refresh();
         m_extra_ams_img->SetBitmap(m_img_extra_ams.bmp());
         m_extra_ams_img->Refresh();

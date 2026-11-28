@@ -16,6 +16,7 @@
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Utils.hpp"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/DeviceManager.hpp"
@@ -23,6 +24,7 @@
 #include "slic3r/GUI/I18N.hpp"
 
 #include <boost/filesystem/operations.hpp>
+#include <boost/filesystem/path.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/system/error_code.hpp>
 #include <nlohmann/json.hpp>
@@ -1553,6 +1555,16 @@ std::optional<std::string> ElegooCC2PrinterAgent::display_serial(const std::stri
     if (!info || info->sn.empty())
         return std::nullopt;
     return info->sn;
+}
+
+std::optional<std::string> ElegooCC2PrinterAgent::display_picture() const
+{
+    const std::string& dir = resources_dir();
+    if (dir.empty())
+        return std::nullopt;
+    return (boost::filesystem::path(dir) / "profiles" / "Elegoo" / "Elegoo Centauri Carbon 2_cover.png")
+        .make_preferred()
+        .string();
 }
 
 // No discovery: GUI_App::select_machine creates the machine from the preset's print_host.
