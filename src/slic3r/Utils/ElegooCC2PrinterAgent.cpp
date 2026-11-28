@@ -39,7 +39,6 @@
 #include <functional>
 #include <future>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,28 +59,6 @@ constexpr char cc2_mqtt_port[]     = "9001";
 constexpr char cc2_default_token[] = "123456"; // What ElegooLink sends when the access code is empty
 constexpr int canvas_request_id    = 1;
 constexpr int canvas_method        = 2005;
-
-std::optional<int> read_int_value(const nlohmann::json& value)
-{
-    if (!value.is_number_integer())
-        return std::nullopt;
-    if (value.is_number_unsigned()) {
-        const auto v = value.get<std::uint64_t>();
-        if (v > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
-            return std::nullopt;
-        return static_cast<int>(v);
-    }
-    const auto v = value.get<std::int64_t>();
-    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max())
-        return std::nullopt;
-    return static_cast<int>(v);
-}
-
-std::optional<int> read_int(const nlohmann::json& obj, const char* key)
-{
-    const auto it = obj.find(key);
-    return it == obj.end() ? std::nullopt : read_int_value(*it);
-}
 
 std::optional<std::string> read_string(const nlohmann::json& obj, const char* key)
 {
@@ -200,7 +177,7 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::parse_system_info(unsigned h
     if (doc.is_discarded() || !doc.is_object())
         return Error::BadSystemInfo;
 
-    const auto error_code = read_int(doc, "error_code");
+    const auto error_code = integer<int>(doc, "error_code");
     if (!error_code.has_value() || *error_code != 0)
         return Error::BadSystemInfo;
 
@@ -231,7 +208,7 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::parse_canvas_info(const nloh
     if (!result.is_object())
         return Error::BadResponse;
 
-    const auto error_code = read_int(result, "error_code");
+    const auto error_code = integer<int>(result, "error_code");
     if (!error_code.has_value() || *error_code != 0)
         return Error::BadResponse;
 
@@ -249,7 +226,7 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::parse_canvas_info(const nloh
             return Error::BadResponse;
 
         // Only these two states are known; anything else would make the snapshot silently drop the unit.
-        const auto connected = read_int(unit_json, "connected");
+        const auto connected = integer<int>(unit_json, "connected");
         if (connected != 0 && connected != 1)
             return Error::BadResponse;
         if (connected == 0)
@@ -265,11 +242,11 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::parse_canvas_info(const nloh
             if (!tray_json.is_object())
                 return Error::BadResponse;
 
-            const auto tray_id = read_int(tray_json, "tray_id");
+            const auto tray_id = integer<int>(tray_json, "tray_id");
             if (!tray_id.has_value() || *tray_id < 0 || *tray_id >= 4 || seen[static_cast<std::size_t>(*tray_id)])
                 return Error::BadResponse;
 
-            const auto status = read_int(tray_json, "status");
+            const auto status = integer<int>(tray_json, "status");
             if (!status.has_value() || *status < 0 || *status > 2)
                 return Error::BadResponse;
 
@@ -279,7 +256,7 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::parse_canvas_info(const nloh
             tray.name            = read_string(tray_json, "filament_name").value_or("");
             tray.type            = read_string(tray_json, "filament_type").value_or("");
             tray.color           = read_string(tray_json, "filament_color").value_or("");
-            tray.max_nozzle_temp = read_int(tray_json, "max_nozzle_temp").value_or(0);
+            tray.max_nozzle_temp = integer<int>(tray_json, "max_nozzle_temp").value_or(0);
 
             const auto idx = static_cast<std::size_t>(*tray_id);
             seen[idx]      = true;
@@ -409,7 +386,7 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::query_canvas(const std::stri
                     if (topic != session_topic + "api_response")
                         return false;
                     const nlohmann::json doc = nlohmann::json::parse(body, nullptr, false);
-                    return read_int(doc, "id") == canvas_request_id && read_int(doc, "method") == canvas_method;
+                    return integer<int>(doc, "id") == canvas_request_id && integer<int>(doc, "method") == canvas_method;
                 },
                 payload);
         if (status != Status::Ok)
@@ -475,13 +452,18 @@ MachineObject* find_machine(GUI::GUI_App* app, const std::string& dev_id)
     return manager ? manager->get_my_machine(dev_id) : nullptr;
 }
 
-ElegooCC2PrinterAgent::Error read_system_info(const ElegooCC2PrinterAgent::Target& target, ElegooCC2PrinterAgent::SystemInfo& info)
+
+} // namespace
+
+ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::read_system_info(const Target& target,
+                                                                     SystemInfo& info,
+                                                                     const std::function<bool()>& cancelled)
 {
     unsigned http_status = 0;
     std::string body;
     // The token goes only in the query, never in a header, so libcurl has no credential header of Orca's to forward on a redirect.
-    Http::get("http://" + authority(target) + "/system/info?X-Token=" + Http::url_encode(target.token))
-        .timeout_connect(1)
+    auto http = Http::get("http://" + authority(target) + "/system/info?X-Token=" + Http::url_encode(target.token));
+    http.timeout_connect(1)
         .timeout_max(1)
         .size_limit(64 * 1024)
         .on_complete([&](std::string response, unsigned status) {
@@ -491,12 +473,12 @@ ElegooCC2PrinterAgent::Error read_system_info(const ElegooCC2PrinterAgent::Targe
         .on_error([&](std::string response, std::string, unsigned status) {
             body        = std::move(response);
             http_status = status;
-        })
-        .perform_sync();
-    return ElegooCC2PrinterAgent::parse_system_info(http_status, body, info);
+        });
+    if (cancelled)
+        http.on_progress([&](Http::Progress, bool& cancel) { cancel = cancelled(); });
+    http.perform_sync();
+    return parse_system_info(http_status, body, info);
 }
-
-} // namespace
 
 std::string ElegooCC2PrinterAgent::normalize_address(std::string address)
 {
@@ -514,26 +496,14 @@ std::string ElegooCC2PrinterAgent::normalize_address(std::string address)
 
 namespace {
 
-std::optional<std::int64_t> read_int64(const nlohmann::json& obj, const char* key)
-{
-    const auto it = obj.find(key);
-    if (it == obj.end() || !it->is_number_integer())
-        return std::nullopt;
-    if (it->is_number_unsigned())
-        return it->get<std::uint64_t>() <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ?
-                   std::optional<std::int64_t>(static_cast<std::int64_t>(it->get<std::uint64_t>())) :
-                   std::nullopt;
-    return it->get<std::int64_t>();
-}
-
 // The free bytes of the internal storage from a 1048 answer; nullopt unless it holds two integers with 0 <= used <= total.
 std::optional<std::int64_t> free_storage(const nlohmann::json& result)
 {
     const auto internal = result.find("internal");
     if (internal == result.end() || !internal->is_object())
         return std::nullopt;
-    const auto total = read_int64(*internal, "total_bytes");
-    const auto used  = read_int64(*internal, "used_bytes");
+    const auto total = ElegooCC2PrinterAgent::integer<std::int64_t>(*internal, "total_bytes");
+    const auto used  = ElegooCC2PrinterAgent::integer<std::int64_t>(*internal, "used_bytes");
     if (!total || !used || *used < 0 || *total < *used)
         return std::nullopt;
     return *total - *used;

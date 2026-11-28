@@ -8,11 +8,14 @@
 
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace Slic3r {
@@ -68,6 +71,24 @@ public:
 
     using CanvasUnit = std::array<CanvasTray, 4>;
 
+    // The integer at key of object within T's range; nullopt for anything else, a float or a missing key included.
+    template<class T> static std::optional<T> integer(const nlohmann::json& object, const char* key)
+    {
+        static_assert(std::is_signed_v<T>, "a signed integer type");
+        const auto it = object.find(key);
+        if (it == object.end() || !it->is_number_integer())
+            return std::nullopt;
+        if (it->is_number_unsigned()) {
+            const auto value = it->template get<std::uint64_t>();
+            return value <= static_cast<std::uint64_t>(std::numeric_limits<T>::max()) ? std::optional<T>(static_cast<T>(value)) :
+                                                                                         std::nullopt;
+        }
+        const auto value = it->template get<std::int64_t>();
+        return value >= std::numeric_limits<T>::min() && value <= std::numeric_limits<T>::max() ?
+                   std::optional<T>(static_cast<T>(value)) :
+                   std::nullopt;
+    }
+
     static Error parse_system_info(unsigned http_status, const std::string& body, SystemInfo& out);
     static Error parse_canvas_info(const nlohmann::json& result, std::vector<CanvasUnit>& out);
     static std::vector<std::array<FilamentSync::AmsSlot, 4>> to_ams_slots(const std::vector<CanvasUnit>& units,
@@ -80,6 +101,9 @@ public:
         std::string http_port;
         std::string token;
     };
+
+    // GET /system/info at the target, within about a second; cancelled, when given, may end it early.
+    static Error read_system_info(const Target& target, SystemInfo& info, const std::function<bool()>& cancelled = {});
 
     // The vendor model id of the printer preset, or nullopt when the preset has no printer_model to look up.
     static std::optional<std::string> printer_model_id(Preset& printer, PresetBundle* preset_bundle);

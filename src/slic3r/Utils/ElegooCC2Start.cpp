@@ -8,8 +8,6 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
-#include <cstdint>
-#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -42,16 +40,10 @@ std::optional<std::string> rgba(const std::string& colour)
 
 bool in_canvas(int tray) { return tray >= 0 && tray <= 3; }
 
-std::optional<int> non_negative_int(const nlohmann::json& value)
+std::optional<int> non_negative(const nlohmann::json& object, const char* key)
 {
-    if (!value.is_number_integer())
-        return std::nullopt;
-    if (value.is_number_unsigned())
-        return value.get<std::uint64_t>() <= static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ?
-                   std::optional<int>(static_cast<int>(value.get<std::uint64_t>())) :
-                   std::nullopt;
-    const auto v = value.get<std::int64_t>();
-    return v >= 0 && v <= std::numeric_limits<int>::max() ? std::optional<int>(static_cast<int>(v)) : std::nullopt;
+    const auto value = ElegooCC2PrinterAgent::integer<int>(object, key);
+    return value && *value >= 0 ? value : std::nullopt;
 }
 
 } // namespace
@@ -63,7 +55,7 @@ std::optional<std::vector<int>> file_filaments(const nlohmann::json& color_map)
     std::vector<int> filaments;
     std::set<int> seen;
     for (const auto& entry : color_map) {
-        const auto t = entry.is_object() && entry.contains("t") ? non_negative_int(entry.at("t")) : std::nullopt;
+        const auto t = entry.is_object() ? non_negative(entry, "t") : std::nullopt;
         if (!t || !seen.insert(*t).second)
             return std::nullopt;
         filaments.push_back(*t);
@@ -119,7 +111,7 @@ bool mapped_from(const SlotPlan& plan, const std::string& ams_mapping_info, cons
         if (!in_canvas(tray) || t < 0 || static_cast<std::size_t>(t) >= info.size() || !info[t].is_object())
             return false;
         const auto& entry = info[t];
-        const auto ams    = entry.contains("ams") ? non_negative_int(entry.at("ams")) : std::nullopt;
+        const auto ams    = non_negative(entry, "ams");
         const auto target = entry.contains("targetColor") && entry.at("targetColor").is_string() ?
                                 rgba(entry.at("targetColor").get<std::string>()) :
                                 std::nullopt;
@@ -137,9 +129,9 @@ bool connected_canvas_is_zero(const nlohmann::json& result_2005)
     if (list == info->end() || !list->is_array())
         return false;
     const auto first = std::find_if(list->begin(), list->end(), [](const nlohmann::json& unit) {
-        return unit.is_object() && unit.contains("connected") && non_negative_int(unit.at("connected")) == 1;
+        return unit.is_object() && non_negative(unit, "connected") == 1;
     });
-    return first != list->end() && first->contains("canvas_id") && non_negative_int(first->at("canvas_id")) == 0;
+    return first != list->end() && non_negative(*first, "canvas_id") == 0;
 }
 
 bool slots_unchanged(const SlotPlan& plan, const std::vector<CanvasUnit>& at_dialog, const std::vector<CanvasUnit>& now)

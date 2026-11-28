@@ -2,7 +2,6 @@
 
 #include "ElegooCC2PrinterAgent.hpp"
 #include "ElegooCC2Status.hpp"
-#include "Http.hpp"
 #include "MqttWebSocketClient.hpp"
 
 #include <boost/log/trivial.hpp>
@@ -15,7 +14,6 @@
 #include <cstdint>
 #include <exception>
 #include <future>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,23 +31,6 @@ using namespace std::chrono_literals;
 using nlohmann::json;
 using Agent  = ElegooCC2PrinterAgent;
 using Client = MqttWebSocketClient;
-
-template<class T> std::optional<T> integer(const json& object, const char* key)
-{
-    auto it = object.find(key);
-    if (it == object.end() || !it->is_number_integer())
-        return std::nullopt;
-    if (it->is_number_unsigned()) {
-        const auto value = it->get<std::uint64_t>();
-        if (value <= static_cast<std::uint64_t>(std::numeric_limits<T>::max()))
-            return static_cast<T>(value);
-    } else {
-        const auto value = it->get<std::int64_t>();
-        if (value >= std::numeric_limits<T>::min() && value <= std::numeric_limits<T>::max())
-            return static_cast<T>(value);
-    }
-    return std::nullopt;
-}
 
 std::exception_ptr failure(const char* reason) { return std::make_exception_ptr(std::runtime_error(reason)); }
 std::exception_ptr timed_out() { return std::make_exception_ptr(ElegooCC2Session::Timeout()); }
@@ -176,7 +157,7 @@ struct Connection
         }
         const auto machine = frame.find("machine_status");
         if (machine != frame.end()) {
-            if (const auto sub = integer<int>(*machine, "sub_status")) {
+            if (const auto sub = Agent::integer<int>(*machine, "sub_status")) {
                 const bool changing = *sub >= 1150 && *sub <= 1166;
                 if (changing_filament && !changing)
                     request(2005, {}, due(), Purpose::Canvas);
@@ -201,7 +182,7 @@ struct Connection
         if (call.method == 1002) {
             if (call.purpose == Purpose::FullStatus)
                 awaiting_full = false;
-            if (!error && result->contains("machine_status") && integer<int>(result->at("machine_status"), "status")) {
+            if (!error && result->contains("machine_status") && Agent::integer<int>(result->at("machine_status"), "status")) {
                 const bool first = !full_received;
                 status_frame(*result, {}, events);
                 if (first) {
@@ -222,7 +203,7 @@ struct Connection
                 std::vector<Agent::CanvasUnit> units;
                 const auto parsed = Agent::parse_canvas_info(*result, units);
                 if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas) {
-                    tray = integer<int>(result->at("canvas_info"), "active_tray_id");
+                    tray = Agent::integer<int>(result->at("canvas_info"), "active_tray_id");
                     if (tray && (*tray < -1 || *tray > 3))
                         tray.reset();
                     canvas = *result;
@@ -237,7 +218,7 @@ struct Connection
             if (ready())
                 events.status = status.push_status();
         } else if (call.purpose == Purpose::Layers && !error) {
-            if (auto layers = integer<int>(*result, "layer")) {
+            if (auto layers = Agent::integer<int>(*result, "layer")) {
                 status.set_total_layers(call.uuid, *layers);
                 events.status = status.push_status();
             }
@@ -259,7 +240,7 @@ struct Connection
 
     void response(const json& message, Events& events)
     {
-        auto id = integer<std::int64_t>(message, "id");
+        auto id = Agent::integer<std::int64_t>(message, "id");
         if (!id || *id < 0)
             return;
         auto node = calls.extract(static_cast<std::uint64_t>(*id));
@@ -270,9 +251,9 @@ struct Connection
         std::exception_ptr error;
         if (Clock::now() >= call.deadline)
             error = timed_out();
-        else if (integer<int>(message, "method") != call.method || result == message.end())
+        else if (Agent::integer<int>(message, "method") != call.method || result == message.end())
             error = std::make_exception_ptr(ElegooCC2Session::BadReply());
-        else if (const auto code = integer<int>(*result, "error_code"); !code)
+        else if (const auto code = Agent::integer<int>(*result, "error_code"); !code)
             error = std::make_exception_ptr(ElegooCC2Session::BadReply());
         else if (*code != 0)
             error = std::make_exception_ptr(ElegooCC2Session::PrinterError(*code));
@@ -305,11 +286,11 @@ struct Connection
                 response(data, events);
             }
         } else if (topic == root + "api_status") {
-            const auto method = integer<int>(data, "method");
+            const auto method = Agent::integer<int>(data, "method");
             if (method == 6008) {
                 BOOST_LOG_TRIVIAL(debug) << "CC2 session received device attributes (6008)";
             } else if (method == 6000) {
-                const auto id     = integer<int>(data, "id");
+                const auto id     = Agent::integer<int>(data, "id");
                 const auto result = data.find("result");
                 if (id && result != data.end() && result->is_object())
                     status_frame(*result, id, events);
@@ -371,32 +352,11 @@ struct ElegooCC2Session::State
             callbacks.on_status(gen, std::move(*events.status));
     }
 
-    Agent::Error identify(Agent::SystemInfo& info)
-    {
-        const auto authority = target.http_port.empty() ? target.host : target.host + ":" + target.http_port;
-        unsigned http_status = 0;
-        std::string body;
-        Http::get("http://" + authority + "/system/info?X-Token=" + Http::url_encode(target.token))
-            .timeout_connect(1)
-            .timeout_max(1)
-            .size_limit(64 * 1024)
-            .on_progress([this](Http::Progress, bool& cancel) { cancel = stopping.load(); })
-            .on_complete([&](std::string response, unsigned code) {
-                body        = std::move(response);
-                http_status = code;
-            })
-            .on_error([&](std::string response, std::string, unsigned code) {
-                body        = std::move(response);
-                http_status = code;
-            })
-            .perform_sync();
-        return Agent::parse_system_info(http_status, body, info);
-    }
 
     std::string attempt(std::uint64_t gen, bool& healthy)
     {
         Agent::SystemInfo info;
-        const auto result = identify(info);
+        const auto result = Agent::read_system_info(target, info, [this] { return stopping.load(); });
         if (result == Agent::Error::Unauthorized)
             return "unauthorized";
         if (result == Agent::Error::NotCC2) {
