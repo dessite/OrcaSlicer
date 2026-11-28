@@ -25,6 +25,8 @@ public:
     bool HasChamber() const { return m_has_chamber; }
     bool SupportChamberTempDisplay() const;
     bool HasExplicitChamberTempDisplay() const;
+    // The next connection, possibly another agent's, opts in again for itself.
+    void ResetExplicitChamberTempDisplay() { m_orca_chamber_temp_display.reset(); }
     bool SupportChamberEdit() const { return m_support_chamber_edit; }
     int  GetChamberTempEditMin() const { return m_chamber_temp_edit_min; }
     int  GetChamberTempEditMax() const { return m_chamber_temp_edit_max; }

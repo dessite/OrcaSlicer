@@ -155,7 +155,7 @@ private:
     DevHMS* m_hms_system;
 
     /*Config*/
-    DevConfig* m_config;
+    DevConfig* m_config = nullptr; // reset() runs in the constructor before the config exists
 
     /* print-dispatch nozzle mapping (H2C hotend rack). Created unconditionally in the ctor so
        get_nozzle_mapping_result() is always valid; stays empty (no result attached) for every
