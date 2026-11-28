@@ -4,6 +4,7 @@
 #include <exception>
 #include <boost/log/trivial.hpp>
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
+#include "slic3r/GUI/DeviceCore/DevFirmware.h"
 #include <map>
 #include <cstdlib>
 #include <cstddef>
@@ -26,6 +27,8 @@
 #include <utility>
 #include <wx/scrolwin.h>
 #include <wx/statline.h>
+#include <wx/statbmp.h>
+#include <wx/stattext.h>
 #include "slic3r/GUI/DeviceTab/uiDeviceUpdateVersion.h"
 #include "slic3r/GUI/DeviceTab/wgtDeviceNozzleRackUpdate.h"
 #include "slic3r/Utils/IPrinterAgent.hpp"
@@ -255,7 +258,7 @@ MachineInfoPanel::MachineInfoPanel(wxWindow* parent, wxWindowID id, const wxPoin
 
     m_main_sizer->Add(m_main_left_sizer, 1, wxEXPAND, 0);
 
-    wxBoxSizer *m_main_right_sizer = new wxBoxSizer(wxVERTICAL);
+    m_main_right_sizer = new wxBoxSizer(wxVERTICAL);
 
     m_main_right_sizer->SetMinSize(wxSize(FromDIP(137), -1));
 
@@ -590,6 +593,12 @@ MachineInfoPanel::~MachineInfoPanel()
         delete confirm_dlg;
 }
 
+static std::shared_ptr<IPrinterAgent> printer_agent_for(const MachineObject& obj)
+{
+    NetworkAgent* network = obj.get_agent();
+    return network ? network->get_printer_agent() : nullptr;
+}
+
 void MachineInfoPanel::update_printer_imgs(MachineObject* obj)
 {
     if (!obj) {return;}
@@ -623,6 +632,13 @@ void MachineInfoPanel::update(MachineObject* obj)
     m_obj = obj;
     if (obj) {
         this->Freeze();
+        const auto printer_agent = printer_agent_for(*obj);
+        const auto info = firmware_update_info(!printer_agent || printer_agent->supports_firmware_update(), *obj);
+        if (m_supports_firmware_update != info.show_controls) {
+            m_supports_firmware_update = info.show_controls;
+            m_main_right_sizer->Show(m_supports_firmware_update);
+            last_status = -1; // Reapply the current status when returning to a printer with updates.
+        }
         //update online status img
         m_panel_caption->Freeze();
         if (!obj->is_connected()) {
@@ -651,7 +667,7 @@ void MachineInfoPanel::update(MachineObject* obj)
         m_panel_caption->Thaw();
 
         // update version
-        update_version_text(obj);
+        update_version_text(obj, info);
 
         // update ams and extension
         update_ams_ext(obj);
@@ -680,11 +696,7 @@ void MachineInfoPanel::update(MachineObject* obj)
 
         wxString model_id_text = obj->get_printer_type_display_str();
         m_staticText_model_id_val->SetLabelText(model_id_text);
-        std::optional<std::string> reported_serial;
-        if (NetworkAgent* network = obj->get_agent()) {
-            if (const auto printer_agent = network->get_printer_agent())
-                reported_serial = printer_agent->display_serial(obj->get_dev_id());
-        }
+        const auto reported_serial = printer_agent ? printer_agent->display_serial(obj->get_dev_id()) : std::nullopt;
         m_staticText_sn_val->SetLabelText(MachineObject::format_display_serial(obj->get_dev_id(), reported_serial));
 
         this->Layout();
@@ -692,8 +704,26 @@ void MachineInfoPanel::update(MachineObject* obj)
     }
 }
 
-void MachineInfoPanel::update_version_text(MachineObject* obj)
+MachineInfoPanel::FirmwareUpdateInfo MachineInfoPanel::firmware_update_info(bool supports_update, const MachineObject& obj)
 {
+    const auto ota = obj.module_vers.find("ota");
+    if (ota == obj.module_vers.end())
+        return {supports_update, "-"};
+    const wxString version = from_u8(ota->second.sw_ver);
+    if (!supports_update)
+        return {false, version.empty() ? wxString("-") : version};
+    return {true, wxString::Format("%s(%s)", version, _L("Latest version"))};
+}
+
+void MachineInfoPanel::update_version_text(MachineObject* obj, const FirmwareUpdateInfo& info)
+{
+    if (!info.show_controls) {
+        m_staticText_ver_val->SetLabelText(info.current_version_text);
+        m_staticText_beta_version->Hide();
+        m_ota_new_version_img->Hide();
+        return;
+    }
+
     if (obj->upgrade_display_state == DevFirmwareUpgradingState::UpgradingInProgress) {
         m_staticText_ver_val->SetLabelText("-");
         //m_staticText_ams_ver_val->SetLabelText("-");
@@ -725,14 +755,13 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
             }
             else {
                 if (it != obj->module_vers.end()) {
-                    wxString ver_text = wxString::Format("%s(%s)", it->second.sw_ver, _L("Latest version"));
                     if ((it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                         m_staticText_beta_version->Show();
                     }
                     else {
                         m_staticText_beta_version->Hide();
                     }
-                    m_staticText_ver_val->SetLabelText(ver_text);
+                    m_staticText_ver_val->SetLabelText(info.current_version_text);
                 }
                 else {
                     m_staticText_ver_val->SetLabelText("-");
@@ -743,14 +772,13 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
             auto ota_it = obj->new_ver_list.find("ota");
             if (ota_it == obj->new_ver_list.end()) {
                 if (it != obj->module_vers.end()) {
-                    wxString ver_text = wxString::Format("%s(%s)", it->second.sw_ver, _L("Latest version"));
                     if ((it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                         m_staticText_beta_version->Show();
                     }
                     else {
                         m_staticText_beta_version->Hide();
                     }
-                    m_staticText_ver_val->SetLabelText(ver_text);
+                    m_staticText_ver_val->SetLabelText(info.current_version_text);
                     m_ota_new_version_img->Hide();
                 }
             } else {
@@ -771,14 +799,13 @@ void MachineInfoPanel::update_version_text(MachineObject* obj)
                 } else {
                     if (it != obj->module_vers.end()) {
                         m_ota_new_version_img->Hide();
-                        wxString ver_text = wxString::Format("%s(%s)", it->second.sw_ver, _L("Latest version"));
                         if ((it->second.firmware_flag & 0x3) == FIRMWARE_STASUS::BETA) {
                             m_staticText_beta_version->Show();
                         }
                         else {
                             m_staticText_beta_version->Hide();
                         }
-                        m_staticText_ver_val->SetLabelText(ver_text);
+                        m_staticText_ver_val->SetLabelText(info.current_version_text);
                     }
                 }
             }
@@ -1311,6 +1338,7 @@ void MachineInfoPanel::update_amshub(MachineObject* obj)
 
 void MachineInfoPanel::show_status(int status, std::string upgrade_status_str)
 {
+    if (!m_supports_firmware_update) return;
     if (last_status == status && last_status_str == upgrade_status_str) return;
     last_status     = status;
     last_status_str = upgrade_status_str;

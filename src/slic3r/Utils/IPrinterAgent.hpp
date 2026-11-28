@@ -482,6 +482,9 @@ public:
      * Hardware serial number reported by this agent for dev_id when the UI should display it instead of dev_id.
      */
     virtual std::optional<std::string> display_serial(const std::string& dev_id) const { return std::nullopt; }
+
+    // Whether the Device page offers firmware updates and release notes for this agent.
+    virtual bool supports_firmware_update() const { return true; }
 };
 
 } // namespace Slic3r

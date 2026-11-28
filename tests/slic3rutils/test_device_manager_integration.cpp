@@ -26,6 +26,7 @@
 #include <slic3r/GUI/DeviceCore/DevFirmware.h>
 #include <slic3r/GUI/DeviceCore/DevStorage.h>
 #include <slic3r/GUI/DeviceManager.hpp>
+#include <slic3r/GUI/UpgradePanel.hpp>
 #include <slic3r/GUI/Mcp/McpTools.hpp>
 #include <slic3r/GUI/Operations/Outcome.hpp>
 #include <slic3r/GUI/Operations/PrinterOps.hpp>
@@ -46,6 +47,7 @@
 
 #include <chrono>
 #include <memory>
+#include <map>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -919,4 +921,26 @@ TEST_CASE("Device info keeps a reported serial verbatim and uppercases dev_id wi
     CHECK(MachineObject::format_display_serial("cc2.local:8080", std::nullopt) == wxString("CC2.LOCAL:8080"));
     // An empty reported serial falls back to dev_id upper-cased.
     CHECK(MachineObject::format_display_serial("printer.local", std::optional<std::string>("")) == wxString("PRINTER.LOCAL"));
+}
+
+TEST_CASE("A printer whose agent offers no firmware update shows no update controls and no latest-version claim", "[DeviceManager]")
+{
+    ConnectedPrinter p("IDLE");
+    CHECK(GUI::MachineInfoPanel::firmware_update_info(false, p.printer).current_version_text == "-");
+
+    p.printer.module_vers["ota"].sw_ver = "02.01.01.13";
+    p.printer.upgrade_new_version       = true;
+    p.printer.ota_new_version_number    = "02.02.00.00";
+    const auto info = GUI::MachineInfoPanel::firmware_update_info(false, p.printer);
+    CHECK_FALSE(info.show_controls);
+    CHECK(info.current_version_text == "02.01.01.13");
+}
+
+TEST_CASE("A printer whose agent offers firmware updates keeps the update controls and the version suffix", "[DeviceManager]")
+{
+    ConnectedPrinter p("IDLE");
+    p.printer.module_vers["ota"].sw_ver = "01.06.01.00";
+    const auto info = GUI::MachineInfoPanel::firmware_update_info(p.agent->supports_firmware_update(), p.printer);
+    CHECK(info.show_controls);
+    CHECK(info.current_version_text == "01.06.01.00(Latest version)");
 }

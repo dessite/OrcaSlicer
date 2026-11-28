@@ -3380,3 +3380,9 @@ TEST_CASE("A lost storage answer is logged as the free storage check's result", 
     CHECK(log.count("Elegoo CC2 free storage check: no answer\n") == 1);
     rig.finish();
 }
+
+TEST_CASE("The CC2 agent offers no firmware update", "[ElegooCC2PrinterAgent]")
+{
+    ElegooCC2PrinterAgent agent("");
+    CHECK_FALSE(agent.supports_firmware_update());
+}

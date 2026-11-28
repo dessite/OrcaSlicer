@@ -185,6 +185,7 @@ public:
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) override;
     // Runs on the GUI thread: cached serial of the live session for dev_id, or nullopt.
     std::optional<std::string> display_serial(const std::string& dev_id) const override;
+    bool supports_firmware_update() const override { return false; }
     // The CANVAS units of the last filament read at use_printer_agents on that returned true; nullopt after any other
     // read. Without the application (unit tests) a parsed read counts as that success.
     std::optional<std::vector<CanvasUnit>> dialog_canvas() const;

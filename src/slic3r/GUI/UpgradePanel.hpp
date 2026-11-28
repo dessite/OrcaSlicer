@@ -179,6 +179,8 @@ protected:
     Button*         m_nozzle_rack_update_btn = nullptr;
 
     /* upgrade widgets */
+    wxBoxSizer*     m_main_right_sizer = nullptr;
+    bool            m_supports_firmware_update = true;
     wxBoxSizer*     m_upgrading_sizer;
     wxStaticText *  m_staticText_upgrading_info;
     ProgressBar *   m_upgrade_progress;
@@ -230,7 +232,12 @@ public:
 
     void msw_rescale();
     void update(MachineObject *obj);
-    void update_version_text(MachineObject *obj);
+    struct FirmwareUpdateInfo {
+        bool show_controls;
+        wxString current_version_text;
+    };
+    static FirmwareUpdateInfo firmware_update_info(bool supports_update, const MachineObject& obj);
+    void update_version_text(MachineObject *obj, const FirmwareUpdateInfo& info);
     void update_ams_ext(MachineObject *obj);
     void show_status(int status, std::string upgrade_status_str = "");
     void show_ams(bool show = false, bool force_update = false);
