@@ -1580,7 +1580,9 @@ TEST_CASE("Resume and stop send 1023 and 1022", "[ElegooCC2PrinterAgent]")
 
     CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
-    CHECK(until([&] { return rig.printer->count(1023) == 1 && rig.printer->count(1022) == 1; }));
+    until([&] { return rig.printer->count(1023) == 1 && rig.printer->count(1022) == 1; });
+    CHECK(rig.printer->count(1023) == 1);
+    CHECK(rig.printer->count(1022) == 1);
     rig.settle();
     CHECK(rig.printer->count(1021) == 0);
     CHECK(rig.notes.empty());
@@ -2011,7 +2013,9 @@ TEST_CASE("A pause for a new job is sent while the pause for the old one waits",
     CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS); // job-A again: still waiting
     rig.printer->push_delta({{"print_status", {{"uuid", "job-B"}}}});
     // Shown once the GUI work queued with the status has run.
-    REQUIRE(rig.pump([&] { return rig.messages.back().at("print").value("job_id", "") == "job-B" && rig.gui->size() == 0; }));
+    rig.pump([&] { return rig.messages.back().at("print").value("job_id", "") == "job-B" && rig.gui->size() == 0; });
+    REQUIRE(rig.messages.back().at("print").value("job_id", "") == "job-B");
+    REQUIRE(rig.gui->size() == 0);
 
     CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(until([&] { return rig.printer->count(1021) == 2; }));
@@ -3258,10 +3262,11 @@ TEST_CASE("A printer that files the upload while it arrives does not stop the up
     auto filing = file_sending;
     filing["heater_bed"] = {{"temperature", 77}};
     auto released        = std::make_shared<std::atomic<bool>>(false);
-    printer->on_put      = [p = printer.get(), filing, released](std::size_t chunk) -> std::optional<HttpServer::Response> {
+    auto held            = std::make_shared<std::atomic<bool>>(false); // the test, not the wait's limit, released the chunk
+    printer->on_put      = [p = printer.get(), filing, released, held](std::size_t chunk) -> std::optional<HttpServer::Response> {
         if (chunk == 0) {
             p->push_delta(filing);
-            until([&] { return released->load(); });
+            *held = until([&] { return released->load(); });
         }
         return std::nullopt;
     };
@@ -3283,6 +3288,7 @@ TEST_CASE("A printer that files the upload while it arrives does not stop the up
 
     REQUIRE(first_chunk);
     CHECK(filing_seen);
+    CHECK(*held);
     CHECK(rig.printer->puts == 2);
     CHECK(run.errors().empty());
     CHECK(run.result == BAMBU_NETWORK_SUCCESS);

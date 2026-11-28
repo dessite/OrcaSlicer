@@ -59,6 +59,7 @@ public:
 
 public:
     static void  InitFilePath(const std::string& res_file_path) { m_resource_file_path = res_file_path; };
+    static const std::string& FilePath() { return m_resource_file_path; }
 
     /*printer*/
     // info

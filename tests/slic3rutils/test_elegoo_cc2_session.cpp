@@ -103,7 +103,7 @@ struct Observations
 
 std::string mqtt_string(const std::vector<std::uint8_t>& data, std::size_t& pos)
 {
-    const auto size = (data.at(pos) << 8) + data.at(pos + 1);
+    const std::size_t size = (std::size_t{data.at(pos)} << 8) + data.at(pos + 1);
     pos += 2;
     if (size > data.size() - pos)
         throw std::runtime_error("Invalid MQTT string length");

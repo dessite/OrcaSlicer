@@ -654,13 +654,14 @@ std::string refusal_code(MachineObject* printer, GUI::Ops::JobCommand command)
 // Points DevPrinterConfigUtil at the source tree's resources/printers/*.json for the test's scope.
 struct ScopedPrinterResources
 {
+    const std::string previous = DevPrinterConfigUtil::FilePath();
     ScopedPrinterResources()
     {
         DevPrinterConfigUtil::InitFilePath(boost::filesystem::path(PROFILES_DIR).parent_path().string());
     }
     ~ScopedPrinterResources()
     {
-        DevPrinterConfigUtil::InitFilePath(resources_dir());
+        DevPrinterConfigUtil::InitFilePath(previous);
     }
 };
 
