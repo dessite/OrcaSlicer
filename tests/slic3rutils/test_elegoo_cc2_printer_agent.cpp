@@ -2366,6 +2366,29 @@ TEST_CASE("A slot whose type or colour changed since the dialog read refuses the
     rig.finish();
 }
 
+TEST_CASE("A CANVAS the start cannot name or a tray of unknown type refuses the start", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const bool other_module = GENERATE(true, false);
+    CAPTURE(other_module);
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer = idle_printer();
+    auto& units  = printer->canvas["canvas_info"]["canvas_list"];
+    if (other_module) {
+        // Module 0 is unplugged and module 1 holds the black PLA the dialog shows; a start always names module 0.
+        units[0]["canvas_id"] = 1;
+        units.insert(units.begin(), nlohmann::json{{"canvas_id", 0}, {"connected", 0}});
+    } else {
+        units[0]["tray_list"][0]["filament_type"] = "";
+    }
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == std::vector<std::string>{remap});
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
 TEST_CASE("A mapping the printer cannot follow or a bad filament list refuses the start", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
     const int variant = GENERATE(0, 1, 2);

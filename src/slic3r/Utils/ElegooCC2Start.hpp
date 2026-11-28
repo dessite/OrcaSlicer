@@ -44,7 +44,10 @@ MapError plan_slots(const nlohmann::json& color_map,
 // (PrintParams::ams_mapping_info) names that tray with the colour the snapshot holds there.
 bool mapped_from(const SlotPlan& plan, const std::string& ams_mapping_info, const std::vector<ElegooCC2PrinterAgent::CanvasUnit>& snapshot);
 
-// The slots the dialog mapped still hold the same type and colour.
+// Whether the first connected module of a CANVAS read (2005) is CANVAS 0, the one a start names.
+bool connected_canvas_is_zero(const nlohmann::json& result_2005);
+
+// The slots the dialog mapped still hold the same, known type and colour.
 bool slots_unchanged(const SlotPlan& plan,
                      const std::vector<ElegooCC2PrinterAgent::CanvasUnit>& at_dialog,
                      const std::vector<ElegooCC2PrinterAgent::CanvasUnit>& now);

@@ -128,6 +128,20 @@ bool mapped_from(const SlotPlan& plan, const std::string& ams_mapping_info, cons
     });
 }
 
+bool connected_canvas_is_zero(const nlohmann::json& result_2005)
+{
+    const auto info = result_2005.find("canvas_info");
+    if (info == result_2005.end() || !info->is_object())
+        return false;
+    const auto list = info->find("canvas_list");
+    if (list == info->end() || !list->is_array())
+        return false;
+    const auto first = std::find_if(list->begin(), list->end(), [](const nlohmann::json& unit) {
+        return unit.is_object() && unit.contains("connected") && non_negative_int(unit.at("connected")) == 1;
+    });
+    return first != list->end() && first->contains("canvas_id") && non_negative_int(first->at("canvas_id")) == 0;
+}
+
 bool slots_unchanged(const SlotPlan& plan, const std::vector<CanvasUnit>& at_dialog, const std::vector<CanvasUnit>& now)
 {
     if (plan.t_to_tray.empty())
@@ -140,7 +154,8 @@ bool slots_unchanged(const SlotPlan& plan, const std::vector<CanvasUnit>& at_dia
         const CanvasTray& before = at_dialog.front()[static_cast<std::size_t>(slot.second)];
         const CanvasTray& after  = now.front()[static_cast<std::size_t>(slot.second)];
         const auto colour        = rgba(before.color);
-        return loaded(before) && loaded(after) && before.type == after.type && colour && colour == rgba(after.color);
+        return loaded(before) && loaded(after) && !before.type.empty() && before.type == after.type && colour &&
+               colour == rgba(after.color);
     });
 }
 

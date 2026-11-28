@@ -1338,7 +1338,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         }
         // The dialog's own mapping info proves which read it mapped from, even when a sidebar sync replaced that read
         // before the job began. It names no type, so a tray whose type alone changed and was synced in between passes.
-        if (plan.use_canvas && (!dialog || !ElegooCC2Start::mapped_from(plan, params.ams_mapping_info, *dialog) ||
+        // The start names CANVAS 0, so the module the read shows must be that one.
+        if (plan.use_canvas && (!dialog || !ElegooCC2Start::connected_canvas_is_zero(*canvas_answer) ||
+                                !ElegooCC2Start::mapped_from(plan, params.ams_mapping_info, *dialog) ||
                                 !ElegooCC2Start::slots_unchanged(plan, *dialog, now)))
             throw JobFailed{slots_changed()};
         return plan;

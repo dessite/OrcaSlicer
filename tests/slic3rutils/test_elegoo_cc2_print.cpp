@@ -702,6 +702,26 @@ TEST_CASE("Slots compare by type and colour where the file uses them", "[ElegooC
     CHECK_FALSE(Start::slots_unchanged(Start::SlotPlan{true, {{0, 0}}}, canvas_with({"#000000"}), placeholder));
     CHECK_FALSE(Start::slots_unchanged(Start::SlotPlan{true, {{0, 4}}}, at_dialog, at_dialog));
     CHECK_FALSE(Start::slots_unchanged(Start::SlotPlan{true, {{0, -1}}}, at_dialog, at_dialog));
+    // An unknown type proves nothing, even when it is unknown on both sides.
+    auto untyped          = at_dialog;
+    untyped[0][0].type    = "";
+    CHECK_FALSE(Start::slots_unchanged(plan, untyped, untyped));
+}
+
+TEST_CASE("Only a first connected module with CANVAS id 0 is the CANVAS a start names", "[ElegooCC2Print]")
+{
+    const auto unit = [](const nlohmann::json& id, int connected) {
+        return nlohmann::json{{"canvas_id", id}, {"connected", connected}, {"tray_list", nlohmann::json::array()}};
+    };
+    const auto answer = [](nlohmann::json list) { return nlohmann::json{{"error_code", 0}, {"canvas_info", {{"canvas_list", list}}}}; };
+
+    CHECK(Start::connected_canvas_is_zero(answer({unit(0, 1)})));
+    CHECK(Start::connected_canvas_is_zero(answer({unit(1, 0), unit(0, 1)})));
+    CHECK_FALSE(Start::connected_canvas_is_zero(answer({unit(0, 0), unit(1, 1)})));
+    CHECK_FALSE(Start::connected_canvas_is_zero(answer({unit(1, 1), unit(0, 1)})));
+    CHECK_FALSE(Start::connected_canvas_is_zero(answer({unit("0", 1)})));
+    CHECK_FALSE(Start::connected_canvas_is_zero(answer(nlohmann::json::array())));
+    CHECK_FALSE(Start::connected_canvas_is_zero(nlohmann::json::object()));
 }
 
 TEST_CASE("The dialog's mapping info must name the colours of the snapshot it mapped from", "[ElegooCC2Print]")
