@@ -480,6 +480,24 @@ TEST_CASE("A new job that ends before its name is read has no name", "[ElegooCC2
     CHECK_FALSE(print.contains("total_layer_num"));
 }
 
+TEST_CASE("The job file name is the one reported for the current job only", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, {{"print_status", {{"filename", "last.gcode"}}}});
+    CHECK(status.job_filename().empty()); // no job
+
+    status.apply_full(result_of(PRINT_1002));
+    REQUIRE(status.job_uuid() == PRINT_UUID);
+    CHECK_FALSE(status.job_filename().empty());
+
+    // A new job whose name has not arrived yet: the merged status still holds the previous job's name.
+    status.apply_delta(2, {{"print_status", {{"uuid", "job-b"}}}});
+    CHECK(status.job_filename().empty());
+    status.apply_delta(3, {{"print_status", {{"filename", "b.gcode"}}}});
+    CHECK(status.job_filename() == "b.gcode");
+}
+
 TEST_CASE("A layer count of zero after a print does not erase its layers", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

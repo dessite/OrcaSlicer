@@ -2923,6 +2923,21 @@ TEST_CASE("Send waits for a running job whose file name is unknown", "[ElegooCC2
     rig.finish();
 }
 
+TEST_CASE("Send treats a new job whose name has not arrived as unknown", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig; // printing job-A, a.gcode
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    // Between the storage read and the first chunk the printer starts job-B, whose name comes later.
+    rig.printer->locked([](FakePrinter& p) { return p.delta_on_storage = nlohmann::json{{"print_status", {{"uuid", "job-B"}}}}; });
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
+    CHECK(run.errors() == std::vector<std::string>{printing});
+    CHECK(rig.printer->puts == 0);
+    rig.finish();
+}
+
 TEST_CASE("A dotted project name keeps every dot in the uploaded name", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
     // What PrintJob (the project name) and SendJob (the project name with .gcode.3mf) pass for the same project, and a

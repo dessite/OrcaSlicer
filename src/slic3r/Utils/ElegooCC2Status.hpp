@@ -36,6 +36,7 @@ public:
     // Whether a new job may be started now: status 1 and Idle without a job, Finish, or Failed after a stop (2504).
     bool start_allowed() const;
     std::string job_uuid() const;
+    // The file name reported for the current job; empty without a job or before its name arrived.
     std::string job_filename() const;
     // machine_status.status, -1 when unknown.
     int raw_status() const;

@@ -245,7 +245,11 @@ bool ElegooCC2Status::start_allowed() const
 
 std::string ElegooCC2Status::job_uuid() const { return string_at(m_status, {"print_status", "uuid"}); }
 
-std::string ElegooCC2Status::job_filename() const { return string_at(m_status, {"print_status", "filename"}); }
+std::string ElegooCC2Status::job_filename() const
+{
+    const std::string uuid = job_uuid();
+    return !uuid.empty() && uuid == m_job_uuid ? m_job_name : std::string();
+}
 
 int ElegooCC2Status::raw_status() const { return int_at(m_status, {"machine_status", "status"}).value_or(-1); }
 
