@@ -252,7 +252,21 @@ replaced whole; a gap in the delta ids requests a new full status) and renders t
 `push_status` that `MachineObject` parses. The printer clears the job about 70 ms after a print ends,
 so FINISH is latched from the end-of-print frames until the next job, with the finished job's name.
 `start_allowed()` is a whitelist: Idle without a job, Finish, or a stopped print; every other state,
-the printer still filing an upload (status 11) included, refuses a start.
+the printer still filing an upload (status 11) included, refuses a start. A job's file name counts only
+once a frame reported it for that job. While a gap in the deltas is being repaired the model may miss a
+change of job, so no guarded command is sent and no Print or Send decides on the status until the full
+status arrives; the Device tab keeps showing the last status meanwhile. A full status answer without a
+valid `machine_status.status` fails the read that asked for it.
+
+**Commands.** Pause, resume and stop become 1021, 1023 and 1022 for the job the user sees: the agent
+records the job of a status only in a GUI call queued after the one in which the GUI applies that status,
+so a command issued before the GUI shows a new job still names the old one. The session sends a command
+only while its generation and that job are still the printer's, checked under the state mutex where the
+request is queued, and the same command for the same job is not sent again while it waits for an answer.
+The command is not awaited on the GUI thread; a refusal, a malformed answer or no answer becomes a
+notification the agent raises itself through `GUI_App::push_notification`, since the Bambu command path
+has no channel back for a command that was accepted and then failed. Every other command envelope
+returns `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
 
 **Print and Send.** The job holds the session and the agent's shared state itself, so releasing the agent
 ends the job with an error instead of freeing what it uses. One job runs per printer serial number. Before
@@ -261,7 +275,8 @@ file being printed) and the free storage (1048). The PUT goes to the preset's ad
 of its own, so right before the first 1 MiB chunk `GET /system/info` must report the same model and
 serial number as the session; the local checks are repeated after that request. Chunks are not retried.
 A Print then waits for status 11 to clear and, before every start (1020), reads the status and the CANVAS
-again and compares the mapped trays with the colours the print dialog mapped from. Where the session
+again and compares the mapped trays with the colours the print dialog mapped from; the trays must hold a
+known type and the first connected module must be CANVAS 0, the one a start names. Where the session
 queues 1020, its guard requires the generation, the job (an idle printer's empty job included) and
 `start_allowed()` under the state mutex. A start that never reached the connection is a refusal. A start
 that did, without an answer, is never written again: the job polls the status for a new job of its file
@@ -274,8 +289,9 @@ firmware accepts each the way Elegoo's own clients send it.
 **Shared opt-ins.** Two GUI behaviours change only for an agent that asks for them. The Device tab shows
 the chamber temperature when the status carries `orca_chamber_temp_display: true`; the key is Orca's own
 because Bambu firmware may send `support_chamber_temp_display`, whose meaning must stay unchanged for
-Bambu printers. The device information panel shows `IPrinterAgent::display_serial()` instead of the
-device ID, which for LAN printers is the host address; the agent returns the serial number of its live
+Bambu printers. The opt-in ends when the device manager resets the printer object for another
+connection, so it never carries over to another agent. The device information panel shows
+`IPrinterAgent::display_serial()` instead of the device ID, which for LAN printers is the host address; the agent returns the serial number of its live
 session, and the serial number never travels in a status message because `MachineObject::parse_json`
 logs message payloads.
 
