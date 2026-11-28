@@ -804,6 +804,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     // GUI thread. A status, or another answer the GUI parses like one when always is set.
     void deliver(std::uint64_t id, std::uint64_t gen, const nlohmann::json& message, bool always)
     {
+        if (GUI::GUI_App* app = running_app(); app && app->is_closing())
+            return;
         if (!current(id, gen))
             return;
         OnMessageFn callback;
@@ -814,11 +816,20 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 return;
             callback = on_local_message;
             device   = dev_id;
-            // Only what the GUI actually receives: it is the job the user acts on.
-            if (const auto print = message.find("print"); print != message.end() && print->is_object())
-                shown_job = read_string(*print, "job_id").value_or("");
         }
         callback(device, message.dump());
+        // The job a pause, resume or stop is meant for is the one the user sees. The GUI applies the status in a call
+        // it queues, so the job changes in a call queued after that one, never before the GUI shows it.
+        const auto print = message.find("print");
+        if (print == message.end() || !print->is_object())
+            return;
+        post([weak = weak_from_this(), id, gen, job = read_string(*print, "job_id").value_or("")] {
+            const auto self = weak.lock();
+            if (!self || !self->current(id, gen))
+                return;
+            std::lock_guard<std::mutex> lock(self->mutex);
+            self->shown_job = job;
+        });
     }
 
     // GUI thread. A CANVAS read the session made on its own (after a reconnect or a filament change) updates the slots;

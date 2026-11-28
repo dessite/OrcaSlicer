@@ -60,6 +60,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1435,7 +1436,8 @@ struct AgentRig
         }
     }
     void settle(std::chrono::milliseconds time = 200ms) { pump([] { return false; }, time); }
-    bool connected() { return pump([&] { return !connects.empty() && !messages.empty(); }); }
+    // Connected, with the first status shown and the GUI work it queued done.
+    bool connected() { return pump([&] { return !connects.empty() && !messages.empty() && gui->size() == 0; }); }
     int send(const nlohmann::json& envelope, const std::string& dev_id = agent_dev_id)
     { return agent->send_message_to_printer(dev_id, envelope.dump(), 1, 0); }
     // The session has no live generation: a pushall then fails without a status to deliver.
@@ -1908,6 +1910,41 @@ TEST_CASE("A pause targets the job of the last status the GUI received", "[Elego
     rig.finish();
 }
 
+TEST_CASE("A command targets the job the GUI has applied, not one still queued for it", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    // As in the application, the GUI parses each status in a call it queues behind the agent's own work.
+    rig.agent->set_on_local_message_fn([&rig](std::string, std::string msg) {
+        rig.gui->push([&rig, msg] { rig.messages.push_back(nlohmann::json::parse(msg)); });
+    });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    REQUIRE(rig.messages.back().at("print").at("job_id") == "job-A");
+
+    // Status B reaches the agent, which hands it to the GUI; the GUI has not parsed it yet.
+    rig.hidden_delta({{"print_status", {{"uuid", "job-B"}}}});
+    rig.gui->run();
+    REQUIRE(rig.messages.back().at("print").at("job_id") == "job-A");
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(print_command("stop")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return rig.notes.size() == 2; }));
+    rig.settle();
+    CHECK(rig.printer->count(1021) == 0);
+    CHECK(rig.printer->count(1022) == 0);
+    CHECK(rig.printer->count(1023) == 0);
+    REQUIRE(rig.notes.size() == 2);
+    std::set<std::string> notes{rig.notes[0].second, rig.notes[1].second};
+    CHECK(notes == std::set<std::string>{pause_failed, "The printer did not stop the print."});
+
+    // Both queued calls have run: the GUI shows job B, and the command targets it.
+    REQUIRE(rig.messages.back().at("print").at("job_id") == "job-B");
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return rig.printer->count(1021) == 1; }));
+    rig.finish();
+}
+
 TEST_CASE("Commands and CANVAS reads for another printer are refused", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
@@ -1960,7 +1997,8 @@ TEST_CASE("A pause for a new job is sent while the pause for the old one waits",
     REQUIRE(until([&] { return rig.printer->count(1021) == 1; }));
     CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS); // job-A again: still waiting
     rig.printer->push_delta({{"print_status", {{"uuid", "job-B"}}}});
-    REQUIRE(rig.pump([&] { return rig.messages.back().at("print").value("job_id", "") == "job-B"; }));
+    // Shown once the GUI work queued with the status has run.
+    REQUIRE(rig.pump([&] { return rig.messages.back().at("print").value("job_id", "") == "job-B" && rig.gui->size() == 0; }));
 
     CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(until([&] { return rig.printer->count(1021) == 2; }));
