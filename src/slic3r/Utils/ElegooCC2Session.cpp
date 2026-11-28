@@ -112,8 +112,8 @@ struct Connection
             return;
         }
         const auto id = ++next_id;
-        auto it             = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid)}).first;
-        json message        = {{"id", id}, {"method", method}};
+        auto it       = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid)}).first;
+        json message  = {{"id", id}, {"method", method}};
         if (!params.empty())
             message["params"] = params;
         bool queued = false;
@@ -351,7 +351,6 @@ struct ElegooCC2Session::State
         if (events.status && !stopping && callbacks.on_status)
             callbacks.on_status(gen, std::move(*events.status));
     }
-
 
     std::string attempt(std::uint64_t gen, bool& healthy)
     {

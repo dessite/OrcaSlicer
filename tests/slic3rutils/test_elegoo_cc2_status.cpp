@@ -14,9 +14,9 @@
 #include <vector>
 
 using namespace Slic3r;
-using json        = nlohmann::json;
-using GcodeState  = ElegooCC2Status::GcodeState;
-using Delta       = ElegooCC2Status::Delta;
+using json       = nlohmann::json;
+using GcodeState = ElegooCC2Status::GcodeState;
+using Delta      = ElegooCC2Status::Delta;
 
 namespace {
 
@@ -77,22 +77,14 @@ void apply_frame(ElegooCC2Status& status, const char* frame)
     status.apply_delta(j.at("id").get<int>(), j.at("result"));
 }
 
-json machine_status(int status, int sub_status)
-{
-    return {{"machine_status", {{"status", status}, {"sub_status", sub_status}}}};
-}
+json machine_status(int status, int sub_status) { return {{"machine_status", {{"status", status}, {"sub_status", sub_status}}}}; }
 
 json exceptions(std::vector<int> codes) { return {{"machine_status", {{"exception_status", codes}}}}; }
 
 json job_status(int status, int sub_status, const std::string& uuid)
-{
-    return {{"machine_status", {{"status", status}, {"sub_status", sub_status}}}, {"print_status", {{"uuid", uuid}}}};
-}
+{ return {{"machine_status", {{"status", status}, {"sub_status", sub_status}}}, {"print_status", {{"uuid", uuid}}}}; }
 
-std::uint32_t fan_gear(const ElegooCC2Status& status)
-{
-    return status.push_status().at("print").at("fan_gear").get<std::uint32_t>();
-}
+std::uint32_t fan_gear(const ElegooCC2Status& status) { return status.push_status().at("print").at("fan_gear").get<std::uint32_t>(); }
 
 // Bambu push_status puts the stages in "stg" and the current one in "stg_cur".
 std::vector<int> stages(const json& print) { return print.at("stg").get<std::vector<int>>(); }
@@ -223,9 +215,8 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
     status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
 
     const json print = status.push_status().at("print");
-    for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display",
-                            "orca_chamber_temp_display", "fan_gear", "lights_report", "spd_lvl", "mc_percent", "layer_num",
-                            "subtask_name", "ams"}) {
+    for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display", "orca_chamber_temp_display",
+                            "fan_gear", "lights_report", "spd_lvl", "mc_percent", "layer_num", "subtask_name", "ams"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
@@ -341,16 +332,16 @@ TEST_CASE("FileSending, update and unknown states do not allow a start", "[Elego
 TEST_CASE("Only an idle printer without a job, a finished or a stopped print allows a start", "[ElegooCC2Status]")
 {
     const auto [status_code, sub_status, uuid, allowed] = GENERATE(table<int, int, std::string, bool>({
-        {1, 0, "", true},          // idle
-        {1, 2077, "", true},       // print complete
-        {1, 2504, "", true},       // print stopped
-        {1, 2501, "", false},      // pausing
-        {1, 2503, "", false},      // stopping
-        {1, 0, "job", false},      // a job is still active
-        {1, 1405, "", false},      // a preparation phase
-        {14, 2504, "", false},     // emergency stop
-        {11, 2077, "", false},     // FileSending
-        {2, 2077, "job", false},   // still printing status
+        {1, 0, "", true},        // idle
+        {1, 2077, "", true},     // print complete
+        {1, 2504, "", true},     // print stopped
+        {1, 2501, "", false},    // pausing
+        {1, 2503, "", false},    // stopping
+        {1, 0, "job", false},    // a job is still active
+        {1, 1405, "", false},    // a preparation phase
+        {14, 2504, "", false},   // emergency stop
+        {11, 2077, "", false},   // FileSending
+        {2, 2077, "job", false}, // still printing status
     }));
     CAPTURE(status_code, sub_status, uuid);
 
@@ -659,8 +650,7 @@ TEST_CASE("A fan speed beyond a byte is clamped and a non-number is not a readin
     CHECK((fan_gear(status) & 0xFF) == 255);
     CHECK(((fan_gear(status) >> 8) & 0xFF) == 0);
 
-    const json speed = GENERATE(json(std::numeric_limits<double>::quiet_NaN()), json(std::numeric_limits<double>::infinity()),
-                                json("fast"));
+    const json speed = GENERATE(json(std::numeric_limits<double>::quiet_NaN()), json(std::numeric_limits<double>::infinity()), json("fast"));
     CAPTURE(speed.dump());
     status.apply_delta(2, {{"fans", {{"fan", {{"speed", speed}}}}}});
     CHECK_FALSE(status.push_status().at("print").contains("fan_gear"));
@@ -701,10 +691,10 @@ TEST_CASE("A status number beyond the int range is not read as another status", 
 TEST_CASE("Mistyped status fields do not throw", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;
-    CHECK_NOTHROW(status.apply_full({{"machine_status", {{"status", "2"}, {"sub_status", json::array({2501})},
-                                                         {"exception_status", {{"code", 1202}}}}},
-                                     {"print_status", {{"uuid", 7}, {"remaining_time_sec", "60"}}},
-                                     {"fans", "on"}}));
+    CHECK_NOTHROW(status.apply_full(
+        {{"machine_status", {{"status", "2"}, {"sub_status", json::array({2501})}, {"exception_status", {{"code", 1202}}}}},
+         {"print_status", {{"uuid", 7}, {"remaining_time_sec", "60"}}},
+         {"fans", "on"}}));
     CHECK_NOTHROW(status.push_status());
     CHECK(status.raw_status() == -1);
 

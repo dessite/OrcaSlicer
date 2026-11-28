@@ -128,9 +128,8 @@ bool connected_canvas_is_zero(const nlohmann::json& result_2005)
     const auto list = info->find("canvas_list");
     if (list == info->end() || !list->is_array())
         return false;
-    const auto first = std::find_if(list->begin(), list->end(), [](const nlohmann::json& unit) {
-        return unit.is_object() && non_negative(unit, "connected") == 1;
-    });
+    const auto first = std::find_if(list->begin(), list->end(),
+                                    [](const nlohmann::json& unit) { return unit.is_object() && non_negative(unit, "connected") == 1; });
     return first != list->end() && non_negative(*first, "canvas_id") == 0;
 }
 

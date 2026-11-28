@@ -117,15 +117,15 @@ std::optional<int> running_stage(int sub_status)
 std::optional<int> pause_stage(int code)
 {
     static const std::map<int, int> STAGES = {
-        {1202, 6},  {1211, 6},  {1267, 6},                          // Paused (filament ran out)
-        {1210, 26},                                                 // Pause (AMS offline)
-        {1261, 17}, {707, 17},                                      // Pause (front cover fall off)
-        {103, 20},  {104, 20},  {105, 20},  {107, 20},              // Pause (nozzle temperature malfunction)
-        {101, 21},  {102, 21},  {106, 21},  {108, 21},              // Pause (heatbed temperature malfunction)
-        {1205, 35}, {1243, 35}, {1208, 35}, {1252, 35},             // Pause (nozzle clog)
-        {702, 27},                                                  // Pause (low speed of the heatbreak fan)
-        {205, 28},  {206, 28},  {901, 28},  {902, 28},  {907, 28},  // Pause (chamber temperature control problem)
-        {1231, 33}, {709, 33},  {1232, 33}, {1262, 33}, {708, 33},  // Pause (cutter error)
+        {1202, 6},  {1211, 6},  {1267, 6},                         // Paused (filament ran out)
+        {1210, 26},                                                // Pause (AMS offline)
+        {1261, 17}, {707, 17},                                     // Pause (front cover fall off)
+        {103, 20},  {104, 20},  {105, 20},  {107, 20},             // Pause (nozzle temperature malfunction)
+        {101, 21},  {102, 21},  {106, 21},  {108, 21},             // Pause (heatbed temperature malfunction)
+        {1205, 35}, {1243, 35}, {1208, 35}, {1252, 35},            // Pause (nozzle clog)
+        {702, 27},                                                 // Pause (low speed of the heatbreak fan)
+        {205, 28},  {206, 28},  {901, 28},  {902, 28},  {907, 28}, // Pause (chamber temperature control problem)
+        {1231, 33}, {709, 33},  {1232, 33}, {1262, 33}, {708, 33}, // Pause (cutter error)
     };
     const auto it = STAGES.find(code);
     return it != STAGES.end() ? std::optional<int>(it->second) : std::nullopt;
@@ -133,10 +133,7 @@ std::optional<int> pause_stage(int code)
 
 // A sub_status of a job's active phase: printing, its preparation, a filament change or a resume.
 bool active_phase(int sub_status)
-{
-    return running_stage(sub_status) || (sub_status >= 1150 && sub_status <= 1166) || sub_status == 2401 ||
-           sub_status == 2402;
-}
+{ return running_stage(sub_status) || (sub_status >= 1150 && sub_status <= 1166) || sub_status == 2401 || sub_status == 2402; }
 
 } // namespace
 
@@ -148,8 +145,7 @@ void ElegooCC2Status::apply_full(const json& result_1002)
 
 ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6000)
 {
-    const bool next = !m_last_delta_id ||
-                      (*m_last_delta_id < std::numeric_limits<int>::max() && id == *m_last_delta_id + 1);
+    const bool next   = !m_last_delta_id || (*m_last_delta_id < std::numeric_limits<int>::max() && id == *m_last_delta_id + 1);
     const Delta delta = next ? Delta::Applied : id > *m_last_delta_id ? Delta::Gap : Delta::Reset;
     m_last_delta_id   = id;
     // A delta out of order does not add up to the printer's status; the full status the caller asks for replaces it.
@@ -165,8 +161,7 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
 void ElegooCC2Status::track_job(const json& frame)
 {
     // A new job: the frame names a uuid other than the current one.
-    if (const std::string frame_uuid = string_at(frame, {"print_status", "uuid"});
-        !frame_uuid.empty() && frame_uuid != m_job_uuid) {
+    if (const std::string frame_uuid = string_at(frame, {"print_status", "uuid"}); !frame_uuid.empty() && frame_uuid != m_job_uuid) {
         m_job_uuid = frame_uuid;
         m_job_name.clear();
         m_job_layers = 0;
@@ -183,7 +178,7 @@ void ElegooCC2Status::track_job(const json& frame)
     // printer spreads over separate frames: set by a frame carrying 2077 or "complete", released by a new job
     // or by a frame changing the status or sub status to running (2 without 2077, which may come in two frames).
     // A field that is not a valid integer counts as missing, so it changes nothing.
-    const int  sub_status    = sub_status_of(m_status);
+    const int sub_status     = sub_status_of(m_status);
     const bool status_change = int_at(frame, {"machine_status", "status"}) || int_at(frame, {"machine_status", "sub_status"});
     if (status_change && raw_status() == 2 && sub_status != 2077)
         m_finished_job.reset();
@@ -208,9 +203,9 @@ void ElegooCC2Status::set_tray_now(std::optional<int> active_tray_id) { m_tray_n
 ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
 {
     // The first matching row wins: a print that pauses, stops or ends still reports status 2.
-    const int         status     = raw_status();
-    const int         sub_status = sub_status_of(m_status);
-    const std::string uuid       = job_uuid();
+    const int status       = raw_status();
+    const int sub_status   = sub_status_of(m_status);
+    const std::string uuid = job_uuid();
     if (status == 14 || sub_status == 2503 || sub_status == 2504)
         return GcodeState::Failed;
     if (status == 15 || sub_status == 2501 || sub_status == 2502 || sub_status == 2505)
@@ -251,10 +246,10 @@ int ElegooCC2Status::raw_status() const { return int_at(m_status, {"machine_stat
 json ElegooCC2Status::push_status() const
 {
     static const char* const STATE_NAMES[] = {"IDLE", "RUNNING", "PAUSE", "FINISH", "FAILED"};
-    const GcodeState state = gcode_state();
+    const GcodeState state                 = gcode_state();
 
     json p;
-    p["command"]             = "push_status";
+    p["command"] = "push_status";
     // As a Bambu printer's status push: a string MachineObject's command handlers read, and never the number of a
     // command they wait for (those count up from START_SEQ_ID).
     p["sequence_id"]         = "0";
@@ -276,17 +271,16 @@ json ElegooCC2Status::push_status() const
     // file name, "" included.
     const std::string uuid = job_uuid();
     if (state == GcodeState::Finish || !uuid.empty()) {
-        const bool         finished = state == GcodeState::Finish;
-        const std::string& name     = finished ? m_finished_job->name : m_job_name;
-        const int          layers   = finished ? m_finished_job->layers : m_job_layers;
+        const bool finished     = state == GcodeState::Finish;
+        const std::string& name = finished ? m_finished_job->name : m_job_name;
+        const int layers        = finished ? m_finished_job->layers : m_job_layers;
         if (!name.empty()) {
             p["subtask_name"] = name;
             p["gcode_file"]   = name;
         }
         if (layers > 0)
             p["total_layer_num"] = layers;
-    } else if (const json* name = find(m_status, {"print_status", "filename"});
-               state == GcodeState::Idle && name && name->is_string()) {
+    } else if (const json* name = find(m_status, {"print_status", "filename"}); state == GcodeState::Idle && name && name->is_string()) {
         p["subtask_name"] = *name;
         p["gcode_file"]   = *name;
     }
@@ -298,7 +292,7 @@ json ElegooCC2Status::push_status() const
         stage = m_running_stage;
     } else if (state == GcodeState::Pause) {
         const json* codes = find(m_status, {"machine_status", "exception_status"});
-        const bool  any   = codes && codes->is_array() && !codes->empty();
+        const bool any    = codes && codes->is_array() && !codes->empty();
         if (any)
             for (const json& code : *codes)
                 if (const std::optional<int> value = to_int(code); value && (stage = pause_stage(*value)))
@@ -327,9 +321,9 @@ json ElegooCC2Status::push_status() const
 
     // fan_gear bytes as DevFan reads them: 0 part fan, 1 aux fan, 2 box (chamber) fan; only with all three read,
     // since a missing byte would read as a stopped fan.
-    std::uint32_t gear     = 0;
-    int           shift    = 0;
-    bool          all_read = true;
+    std::uint32_t gear = 0;
+    int shift          = 0;
+    bool all_read      = true;
     for (const char* fan : {"fan", "aux_fan", "box_fan"}) {
         const std::optional<double> speed = finite_at(m_status, {"fans", fan, "speed"});
         all_read                          = all_read && speed;
@@ -349,8 +343,8 @@ json ElegooCC2Status::push_status() const
 
     // The built-in storage is always there; reporting it missing would block Print and Send. home_flag bits 8-9
     // carry it (1 = HAS_SDCARD_NORMAL), every other bit stays 0.
-    p["home_flag"] = 1 << 8;
-    p["sdcard"]    = true;
+    p["home_flag"]            = 1 << 8;
+    p["sdcard"]               = true;
     p["support_send_to_sd"]   = true;
     p["support_timelapse"]    = true;
     p["support_bed_leveling"] = 1;

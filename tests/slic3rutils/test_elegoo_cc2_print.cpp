@@ -70,9 +70,7 @@ boost::filesystem::path write_file(const boost::filesystem::path& dir, const std
 std::string authority_of(const HttpServer& server) { return "127.0.0.1:" + server.port(); }
 
 HttpServer::Response accept_chunk(const HttpServer::Request&, std::size_t)
-{
-    return HttpServer::json_response(http::status::ok, R"({"error_code":0})");
-}
+{ return HttpServer::json_response(http::status::ok, R"({"error_code":0})"); }
 
 std::vector<std::string> split_lines(const std::string& text)
 {
@@ -157,8 +155,8 @@ TEST_CASE("An upload sends the token only in the X-Token header", "[ElegooCC2Pri
     HttpServer server(accept_chunk);
 
     std::vector<int> progress_values;
-    const auto result = Upload::upload(
-        authority_of(server), test_token, file, name, [&](int pct) { progress_values.push_back(pct); }, [] { return false; });
+    const auto result =
+        Upload::upload(authority_of(server), test_token, file, name, [&](int pct) { progress_values.push_back(pct); }, [] { return false; });
 
     CHECK(result == Upload::Result::Ok);
     CHECK(server.errors().empty());
@@ -252,14 +250,10 @@ TEST_CASE("Any answer other than HTTP 200 with error code 0 is rejected", "[Eleg
         http::status status;
         std::string body;
     };
-    const auto tc = GENERATE(Case{http::status::ok, R"({"error_code":1})"},
-                             Case{http::status::ok, R"({"error_code":-1})"},
-                             Case{http::status::ok, R"({})"},
-                             Case{http::status::ok, R"({"error_code":"0"})"},
-                             Case{http::status::ok, R"({"error_code":0.0})"},
-                             Case{http::status::ok, R"({"error_code":false})"},
-                             Case{http::status::ok, "not json"},
-                             Case{http::status::ok, "[0]"},
+    const auto tc = GENERATE(Case{http::status::ok, R"({"error_code":1})"}, Case{http::status::ok, R"({"error_code":-1})"},
+                             Case{http::status::ok, R"({})"}, Case{http::status::ok, R"({"error_code":"0"})"},
+                             Case{http::status::ok, R"({"error_code":0.0})"}, Case{http::status::ok, R"({"error_code":false})"},
+                             Case{http::status::ok, "not json"}, Case{http::status::ok, "[0]"},
                              Case{http::status::created, R"({"error_code":0})"},
                              Case{http::status::multiple_choices, R"({"error_code":0})"},
                              Case{http::status::internal_server_error, R"({"error_code":0})"});
@@ -301,10 +295,7 @@ TEST_CASE("Cancelling between chunks stops the upload", "[ElegooCC2Print]")
         bool stop = false;
         std::vector<int> progress_values;
         const auto result = Upload::upload(
-            authority_of(server),
-            test_token,
-            file,
-            "plate.gcode",
+            authority_of(server), test_token, file, "plate.gcode",
             [&](int pct) {
                 progress_values.push_back(pct);
                 stop = true;
@@ -353,10 +344,7 @@ TEST_CASE("A short read between chunks returns a read error without sending anot
 
     std::vector<int> progress_values;
     const auto result = Upload::upload(
-        authority_of(server),
-        test_token,
-        file,
-        "plate.gcode",
+        authority_of(server), test_token, file, "plate.gcode",
         [&](int pct) {
             progress_values.push_back(pct);
             boost::filesystem::resize_file(file, one_mib + 4);
@@ -640,8 +628,8 @@ TEST_CASE("A mapping to an empty slot or a missing filament asks for a new mappi
 
 TEST_CASE("A filament list that is empty, negative or repeated is a bad file", "[ElegooCC2Print]")
 {
-    const std::string bad = GENERATE(as<std::string>{}, "[]", "{}", "null", R"([{"t":-1}])", R"([{"t":0},{"t":0}])", R"([{"color":"#000000"}])",
-                                     R"([{"t":"0"}])", R"([{"t":1.5}])", R"([5])");
+    const std::string bad = GENERATE(as<std::string>{}, "[]", "{}", "null", R"([{"t":-1}])", R"([{"t":0},{"t":0}])",
+                                     R"([{"color":"#000000"}])", R"([{"t":"0"}])", R"([{"t":1.5}])", R"([5])");
     CAPTURE(bad);
     Start::SlotPlan plan;
     CHECK(Start::plan_slots(nlohmann::json::parse(bad), canvas_with({"#FF0000"}), true, std::vector<int>{0, 0}, plan) ==
@@ -650,9 +638,7 @@ TEST_CASE("A filament list that is empty, negative or repeated is a bad file", "
 }
 
 TEST_CASE("The filaments of a file are its color_map indices in order", "[ElegooCC2Print]")
-{
-    CHECK(Start::file_filaments(color_map({3, 0, 2})) == std::vector<int>{3, 0, 2});
-}
+{ CHECK(Start::file_filaments(color_map({3, 0, 2})) == std::vector<int>{3, 0, 2}); }
 
 TEST_CASE("Slots compare by type and colour where the file uses them", "[ElegooCC2Print]")
 {
@@ -664,8 +650,8 @@ TEST_CASE("Slots compare by type and colour where the file uses them", "[ElegooC
     CHECK(Start::slots_unchanged(plan, at_dialog, canvas_with({"#FF0000", "#123456", "#0000FF", ""})));
 
     CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, canvas_with({"#FF0000", "#00FF00", "#0000FE", "#FFFFFF"})));
-    auto retyped          = at_dialog;
-    retyped[0][2].type    = "PETG";
+    auto retyped       = at_dialog;
+    retyped[0][2].type = "PETG";
     CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, retyped));
     CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, canvas_with({"#FF0000", "#00FF00", "", "#FFFFFF"})));
     CHECK_FALSE(Start::slots_unchanged(plan, at_dialog, {}));
@@ -676,8 +662,8 @@ TEST_CASE("Slots compare by type and colour where the file uses them", "[ElegooC
     CHECK_FALSE(Start::slots_unchanged(Start::SlotPlan{true, {{0, 4}}}, at_dialog, at_dialog));
     CHECK_FALSE(Start::slots_unchanged(Start::SlotPlan{true, {{0, -1}}}, at_dialog, at_dialog));
     // An unknown type proves nothing, even when it is unknown on both sides.
-    auto untyped          = at_dialog;
-    untyped[0][0].type    = "";
+    auto untyped       = at_dialog;
+    untyped[0][0].type = "";
     CHECK_FALSE(Start::slots_unchanged(plan, untyped, untyped));
 }
 

@@ -205,9 +205,7 @@ std::vector<Chunk> chunks(std::uint64_t size)
 }
 
 std::string content_range(const Chunk& c, std::uint64_t total)
-{
-    return "bytes " + std::to_string(c.start) + "-" + std::to_string(c.end) + "/" + std::to_string(total);
-}
+{ return "bytes " + std::to_string(c.start) + "-" + std::to_string(c.end) + "/" + std::to_string(total); }
 
 std::string file_name_header(const std::string& name_utf8) { return Http::url_encode(name_utf8); }
 

@@ -51,15 +51,15 @@ template<class Predicate> bool until(Predicate condition, std::chrono::milliseco
 
 struct Options
 {
-    std::string registration = "ok";
-    unsigned http_status     = 200;
-    std::string model        = "Centauri Carbon 2";
-    std::string version      = "02.01.01.13";
-    bool replace_serial      = false;
-    bool pong                = true;
-    bool answer_full         = true;
-    bool answer_optional     = true;
-    bool hold_resync         = false;
+    std::string registration  = "ok";
+    unsigned http_status      = 200;
+    std::string model         = "Centauri Carbon 2";
+    std::string version       = "02.01.01.13";
+    bool replace_serial       = false;
+    bool pong                 = true;
+    bool answer_full          = true;
+    bool answer_optional      = true;
+    bool hold_resync          = false;
     bool malformed_later_full = false; // every full status after the first answers without machine_status.status
 
     bool gap_during_initial_reads = false;
@@ -625,7 +625,7 @@ TEST_CASE("A start guard is not sent while the printer may not start, even with 
 
     Session::Guard guard{gen, "", Clock::now() + 5s};
     guard.start = true;
-    auto start = p.session->rpc(9000, json::object(), 5s, guard);
+    auto start  = p.session->rpc(9000, json::object(), 5s, guard);
     REQUIRE(start.wait_for(0ms) == std::future_status::ready);
     CHECK_THROWS_AS(start.get(), Session::Stale);
     // Nothing was sent.
