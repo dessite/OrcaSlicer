@@ -89,7 +89,8 @@ public:
     std::optional<ElegooCC2PrinterAgent::SystemInfo> system_info() const;
     // Returns the matching reply's result. A device refusal fails the future with PrinterError, a malformed reply with
     // BadReply, no answer before the deadline with Timeout, a guard whose job or generation no longer holds with Stale,
-    // and shutdown or disconnect with a plain std::runtime_error. With a guard its deadline replaces the timeout. A
+    // and shutdown or disconnect with a plain std::runtime_error. A guarded call is also Stale while the session repairs a
+    // gap in the deltas. With a guard its deadline replaces the timeout. A
     // request that was never handed to the connection fails with Stale, Expired (a Timeout) or NotSent (a
     // std::runtime_error); every other failure may follow a request the printer received.
     std::future<nlohmann::json> rpc(int method,
@@ -97,6 +98,9 @@ public:
                                     std::chrono::milliseconds timeout,
                                     std::optional<Guard> guard = std::nullopt);
     ElegooCC2Status status_snapshot() const;
+    // The status for a decision: nullopt while the session is not ready or repairs a gap in the deltas with a full
+    // status, since the model may then miss a change the printer made.
+    std::optional<ElegooCC2Status> synced_status() const;
 
 private:
     struct State;

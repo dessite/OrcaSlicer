@@ -1057,6 +1057,8 @@ struct FakePrinter
     // hold_canvas when hold_canvas_after_start is set.
     std::atomic<bool> hold_info{false}, info_held{false}, hold_canvas{false}, canvas_held{false}, hold_canvas_after_start{false};
     std::atomic<unsigned> filing_reads{0};  // full statuses answered with status 11
+    // The next delta skips an id; the next full status then waits while hold_full is set (full_held reports that).
+    std::atomic<bool> gap_next_delta{false}, hold_full{false}, full_held{false};
     // After an upload, the second full status is answered this much later, with Idle.
     std::chrono::milliseconds idle_late{0};
 
@@ -1166,6 +1168,14 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
             peer.send(Slic3r::Mqtt::encode_publish(to, value.dump()));
         };
         int delta_id = 0;
+        // gap_next_delta skips an id, and the full status read that repairs the gap then waits for hold_full.
+        auto next_delta_id = [&] {
+            if (printer->gap_next_delta.exchange(false)) {
+                ++delta_id;
+                printer->hold_full = true;
+            }
+            return ++delta_id;
+        };
         try {
             for (;;) {
                 const auto packet = peer.read_packet();
@@ -1184,7 +1194,7 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     deltas.swap(printer->outbox);
                 }
                 for (const auto& delta : deltas)
-                    publish(root + "api_status", {{"method", 6000}, {"id", ++delta_id}, {"result", delta}});
+                    publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", delta}});
 
                 if (message->topic == root + "api_register") {
                     publish(topic + "register_response", {{"client_id", client}, {"error", printer->registration}});
@@ -1205,6 +1215,10 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                 case 1002: {
                     if (!printer->answer_full)
                         continue;
+                    if (printer->hold_full) {
+                        printer->full_held = true;
+                        until([&] { return !printer->hold_full; });
+                    }
                     const auto late = printer->locked([](FakePrinter& p) {
                         const bool slow = p.idle_late.count() > 0 && ++p.full_reads_since_upload == 2;
                         return slow ? p.idle_late : std::chrono::milliseconds(0);
@@ -1230,7 +1244,7 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     if (!storage)
                         continue;
                     if (const auto delta = printer->locked([](FakePrinter& p) { return std::exchange(p.delta_on_storage, std::nullopt); }))
-                        publish(root + "api_status", {{"method", 6000}, {"id", ++delta_id}, {"result", *delta}});
+                        publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", *delta}});
                     result.update(*storage);
                     break;
                 }
@@ -1249,7 +1263,7 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                         return std::exchange(p.delta_on_canvas, std::nullopt);
                     });
                     if (delta)
-                        publish(root + "api_status", {{"method", 6000}, {"id", ++delta_id}, {"result", *delta}});
+                        publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", *delta}});
                     result = printer->refuse_canvas ? nlohmann::json{{"error_code", 1}} : printer->locked([](FakePrinter& p) { return p.canvas; });
                     break;
                 }
@@ -1945,6 +1959,32 @@ TEST_CASE("A command targets the job the GUI has applied, not one still queued f
     rig.finish();
 }
 
+TEST_CASE("While a delta gap is repaired a pause is not sent", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.hidden_delta({{"heater_bed", {{"temperature", 40}}}});
+    rig.settle();
+    // A delta is missing; the full status that repairs the model waits.
+    rig.printer->gap_next_delta = true;
+    rig.printer->push_delta({{"heater_bed", {{"temperature", 41}}}});
+    REQUIRE(until([&] { return rig.printer->full_held.load(); }));
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.printer->hold_full = false;
+    rig.settle();
+    CHECK(rig.printer->count(1021) == 0);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == pause_failed);
+
+    // Once the repair is applied the pause is sent.
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(until([&] { return rig.printer->count(1021) == 1; }));
+    rig.finish();
+}
+
 TEST_CASE("Commands and CANVAS reads for another printer are refused", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
@@ -2468,6 +2508,26 @@ TEST_CASE("A full status without a valid status does not confirm a lost start", 
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
     CHECK(starts(*rig.printer).size() == 1);
     CHECK(run.errors() == std::vector<std::string>{unconfirmed});
+    rig.finish();
+}
+
+TEST_CASE("While a delta gap is repaired a Print sends nothing", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    rig.hidden_delta({{"heater_bed", {{"temperature", 40}}}});
+    rig.settle();
+    // After the first status read a delta is missing, and the full status that repairs the model waits.
+    rig.printer->gap_next_delta = true;
+    rig.printer->locked([](FakePrinter& p) { return p.delta_on_storage = nlohmann::json{{"heater_bed", {{"temperature", 41}}}}; });
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(rig.printer->full_held);
+    rig.printer->hold_full = false;
+    CHECK(run.errors() == std::vector<std::string>{not_answered});
+    CHECK(rig.printer->puts == 0);
+    CHECK(starts(*rig.printer).empty());
     rig.finish();
 }
 

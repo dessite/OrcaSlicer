@@ -581,7 +581,8 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
     // Bytes already queued are written by the transport right after; that window is accepted.
     else if (guard && Clock::now() >= guard->deadline)
         promise.set_exception(std::make_exception_ptr(Expired()));
-    else if (guard && (guard->generation != m_state->generation || link->status.job_uuid() != guard->job_uuid ||
+    // While a gap in the deltas is repaired the model may miss a change of job, so nothing guarded is sent.
+    else if (guard && (link->awaiting_full || guard->generation != m_state->generation || link->status.job_uuid() != guard->job_uuid ||
                        (guard->start ? !link->status.start_allowed() : guard->job_uuid.empty())))
         promise.set_exception(std::make_exception_ptr(Stale()));
     else
@@ -593,5 +594,14 @@ ElegooCC2Status ElegooCC2Session::status_snapshot() const
 {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     return m_state->connection && m_state->connection->ready() ? m_state->connection->status : ElegooCC2Status{};
+}
+
+std::optional<ElegooCC2Status> ElegooCC2Session::synced_status() const
+{
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    const auto& link = m_state->connection;
+    if (!link || !link->ready() || link->awaiting_full)
+        return std::nullopt;
+    return link->status;
 }
 } // namespace Slic3r

@@ -1141,7 +1141,11 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             throw JobFailed{not_answered()};
         if (live.generation() != gen)
             throw JobFailed{not_connected()};
-        return live.status_snapshot();
+        // A gap in the deltas found after that read leaves the model unproven until the session repairs it.
+        auto status = live.synced_status();
+        if (!status)
+            throw JobFailed{not_answered()};
+        return std::move(*status);
     }
 
     void transfer(const std::shared_ptr<ElegooCC2Session>& live,
@@ -1219,8 +1223,13 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 }
                 if (live->generation() != gen)
                     return true;
+                const auto status = live->synced_status();
+                if (!status) {
+                    refusal = not_answered();
+                    return true;
+                }
                 try {
-                    check_state(live->status_snapshot(), start, name);
+                    check_state(*status, start, name);
                 } catch (const JobFailed& failure) {
                     refusal = failure.message;
                     return true;
@@ -1378,9 +1387,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         while (is_live(live)) {
             try {
                 static_cast<void>(live.rpc(1002, nlohmann::json::object(), std::min(timings.rpc_default, remaining(until))).get());
-                const ElegooCC2Status status = live.status_snapshot();
-                if (live.sn() == sn && status.gcode_state() == ElegooCC2Status::GcodeState::Running && !status.job_uuid().empty() &&
-                    status.job_uuid() != uuid && status.job_filename() == name)
+                const auto status = live.synced_status();
+                if (status && live.sn() == sn && status->gcode_state() == ElegooCC2Status::GcodeState::Running &&
+                    !status->job_uuid().empty() && status->job_uuid() != uuid && status->job_filename() == name)
                     return;
             } catch (const std::exception&) {
                 // No answer or a reconnect: ask again until the limit.
