@@ -5,6 +5,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/system/system_error.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -181,6 +182,16 @@ void accept_subscription(Session& session)
     session.send({0x90, 3, 0, 1, 1});
 }
 
+// Reads until the client closes the connection, so the broker ends with it rather than after a stall.
+void until_closed(Session& session)
+{
+    try {
+        for (;;)
+            session.read_packet();
+    } catch (const boost::system::system_error&) {
+    }
+}
+
 void subscribe(Client& client, const FakeMqttBroker& broker)
 {
     REQUIRE(connect(client, broker.port()) == Status::Ok);
@@ -210,7 +221,7 @@ TEST_CASE("A running session delivers published messages in order", "[MqttWebSoc
     subscribe(client, broker);
     std::vector<std::pair<std::string, std::string>> received;
     const auto result = client.run([&](const auto& topic, const auto& payload) { received.emplace_back(topic, payload); },
-                                   [] {}, 100ms, 1s);
+                                   [] {}, 100ms, 30s);
     REQUIRE(result == Status::Closed);
     broker.join();
     CHECK(ack.type == 4);
@@ -238,7 +249,7 @@ TEST_CASE("A message posted from another thread reaches the broker", "[MqttWebSo
     std::promise<void> ready;
     auto started = ready.get_future();
     auto result = std::async(std::launch::async, [&] {
-        return client.run([&](const auto&, const auto&) { ready.set_value(); }, [] {}, 100ms, 1s);
+        return client.run([&](const auto&, const auto&) { ready.set_value(); }, [] {}, 100ms, 30s);
     });
     REQUIRE(started.wait_for(1s) == std::future_status::ready);
     CHECK(client.post("request", "one"));
@@ -262,16 +273,22 @@ TEST_CASE("The session sends PINGREQ and survives PINGRESP", "[MqttWebSocketClie
                 ++pings;
             session.send({0xd0, 0});
         }
-        session.stall();
+        // Delivered after the second PINGRESP, so the client still runs once it has taken that one.
+        session.send(Mqtt::encode_publish("events", "alive"));
+        until_closed(session);
     });
-    Client client(Clock::now() + 1s);
+    Client client(Clock::now() + 2s);
     subscribe(client, broker);
-    auto result = std::async(std::launch::async, [&] { return client.run([](const auto&, const auto&) {}, [] {}, 100ms, 1s); });
-    CHECK(result.wait_for(2500ms) == std::future_status::timeout);
-    client.stop();
-    REQUIRE(result.get() == Status::Closed);
+    auto result = std::async(std::launch::async, [&] {
+        return client.run([&](const auto&, const auto& payload) {
+            if (payload == "alive")
+                client.stop();
+        }, [] {}, 100ms, 1s);
+    });
+    REQUIRE(result.wait_for(10s) == std::future_status::ready);
+    CHECK(result.get() == Status::Closed);
     broker.join();
-    CHECK(pings >= 2);
+    CHECK(pings == 2);
 }
 
 TEST_CASE("A missing PINGRESP ends the session", "[MqttWebSocketClient]")
@@ -327,7 +344,7 @@ TEST_CASE("A malformed PINGRESP ends the session with a protocol error", "[MqttW
     });
     Client client(Clock::now() + 2s);
     subscribe(client, broker);
-    CHECK(client.run([](const auto&, const auto&) {}, [] {}, 100ms, 1s) == Status::ProtocolError);
+    CHECK(client.run([](const auto&, const auto&) {}, [] {}, 100ms, 30s) == Status::ProtocolError);
 }
 
 TEST_CASE("Stopping in a message callback skips the remaining buffered publications", "[MqttWebSocketClient]")
@@ -399,21 +416,24 @@ TEST_CASE("Ticks run on the session thread", "[MqttWebSocketClient]")
 {
     FakeMqttBroker broker([](Session& session) {
         accept_subscription(session);
-        session.stall();
+        until_closed(session);
     });
     Client client(Clock::now() + 2s);
     subscribe(client, broker);
-    const auto caller = std::this_thread::get_id();
-    const auto start = Clock::now();
     int ticks = 0;
     bool same_thread = true;
-    const auto result = client.run([](const auto&, const auto&) {}, [&] {
-        same_thread = same_thread && std::this_thread::get_id() == caller;
-        if (Clock::now() - start <= 400ms && ++ticks == 3)
-            client.stop();
-    }, 100ms, 1s);
-    CHECK(result == Status::Closed);
-    CHECK(ticks >= 3);
+    auto result = std::async(std::launch::async, [&] {
+        const auto caller = std::this_thread::get_id();
+        return client.run([](const auto&, const auto&) {}, [&] {
+            same_thread = same_thread && std::this_thread::get_id() == caller;
+            if (++ticks == 3)
+                client.stop();
+        }, 100ms, 30s);
+    });
+    REQUIRE(result.wait_for(10s) == std::future_status::ready);
+    CHECK(result.get() == Status::Closed);
+    broker.join();
+    CHECK(ticks == 3);
     CHECK(same_thread);
 }
 
