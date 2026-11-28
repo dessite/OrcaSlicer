@@ -1073,6 +1073,8 @@ struct FakePrinter
     std::optional<nlohmann::json> delta_on_storage, delta_on_canvas;
     // Replaces the full status at the next CANVAS read, and the CANVAS at the next start, once.
     std::optional<nlohmann::json> full_after_canvas, canvas_after_start;
+    // Published as a delta when the next packet after a start arrives, once.
+    std::optional<nlohmann::json> delta_after_start;
     std::vector<nlohmann::json> starts;  // the params of every 1020
     std::vector<nlohmann::json> details; // the params of every 1046
     unsigned full_reads_since_upload = 0;
@@ -1211,7 +1213,7 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                         printer->locked([](FakePrinter& p) { return p.full = idle_status(); });
                     }
                     result.update(printer->locked([](FakePrinter& p) { return p.full; }));
-                    if (result["machine_status"].value("status", 0) == 11)
+                    if (result.contains("machine_status") && result["machine_status"].value("status", 0) == 11)
                         ++printer->filing_reads;
                     break;
                 }
@@ -1259,6 +1261,8 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                             p.canvas = *std::exchange(p.canvas_after_start, std::nullopt);
                         if (p.hold_canvas_after_start)
                             p.hold_canvas = true;
+                        if (p.delta_after_start)
+                            p.outbox.push_back(*std::exchange(p.delta_after_start, std::nullopt));
                         std::optional<nlohmann::json> next = nlohmann::json{{"error_code", 0}};
                         if (!p.start_answers.empty()) {
                             next = p.start_answers.front();
@@ -2393,6 +2397,39 @@ TEST_CASE("A lost answer to 1020 is resolved from status without a second start"
         CHECK(again.errors() == std::vector<std::string>{printing});
         CHECK(rig.printer->puts == 1);
     }
+    rig.finish();
+}
+
+TEST_CASE("A full status without a valid status is a failed read before the upload", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const bool start = GENERATE(true, false);
+    CAPTURE(start);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    // The cached status is Idle; the next full status names no machine status.
+    rig.printer->locked([](FakePrinter& p) { return p.full = {{"print_status", {{"uuid", ""}, {"filename", ""}}}}; });
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), start);
+    CHECK(run.errors() == std::vector<std::string>{not_answered});
+    CHECK(rig.printer->puts == 0);
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("A full status without a valid status does not confirm a lost start", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer               = idle_printer();
+    printer->start_answers     = {std::nullopt};
+    printer->full_after_start  = nlohmann::json{{"print_status", {{"uuid", "job-new"}, {"filename", upload_name}}}};
+    printer->delta_after_start = printer_status(2, 2075, "job-new", upload_name);
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(starts(*rig.printer).size() == 1);
+    CHECK(run.errors() == std::vector<std::string>{unconfirmed});
     rig.finish();
 }
 

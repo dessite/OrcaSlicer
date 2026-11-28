@@ -65,6 +65,7 @@ struct Options
     bool answer_full         = true;
     bool answer_optional     = true;
     bool hold_resync         = false;
+    bool malformed_later_full = false; // every full status after the first answers without machine_status.status
 
     bool gap_during_initial_reads = false;
     bool delta_after_resync       = false;
@@ -182,8 +183,10 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     ++seen->full_reads;
                     if (!options.answer_full || (options.hold_resync && seen->full_reads > 1))
                         continue;
+                    result["heater_bed"] = {{"temperature", 34}};
+                    if (options.malformed_later_full && seen->full_reads > 1)
+                        break;
                     result["machine_status"] = {{"status", 1}, {"sub_status", 0}};
-                    result["heater_bed"]     = {{"temperature", 34}};
                     if (options.delta_after_resync && seen->full_reads > 1)
                         result["heater_bed"]["temperature"] = seen->full_reads == 2 ? 35 : 42;
                     break;
@@ -532,6 +535,21 @@ TEST_CASE("A call times out and an invalid error code or mismatched method fails
         CHECK_THROWS_AS(invalid.get(), Session::BadReply);
     }
     CHECK(p.call(9010).get() == json{{"error_code", 0}});
+    p.finish();
+}
+
+TEST_CASE("A full status answer without a valid status fails the caller's read and keeps the session", "[ElegooCC2Session]")
+{
+    Options o;
+    o.malformed_later_full = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(p.session->status_snapshot().raw_status() == 1); // the cached Idle
+
+    auto read = p.call(1002);
+    REQUIRE(read.wait_for(1s) == std::future_status::ready);
+    CHECK_THROWS_AS(read.get(), Session::BadReply);
+    CHECK(p.session->ready());
     p.finish();
 }
 

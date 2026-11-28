@@ -211,6 +211,9 @@ struct Connection
                 }
             } else if (call.purpose == Purpose::FullStatus) {
                 close();
+            } else if (!error) {
+                // The cached status was not refreshed, so the caller's read failed.
+                error = std::make_exception_ptr(ElegooCC2Session::BadReply());
             }
         } else if (call.method == 2005) {
             std::optional<int> tray;
