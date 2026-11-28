@@ -241,6 +241,12 @@ std::string ElegooCC2Status::job_filename() const
     return !uuid.empty() && uuid == m_job_uuid ? m_job_name : std::string();
 }
 
+bool ElegooCC2Status::started_after(const std::string& previous_uuid, const std::string& name) const
+{
+    const std::string uuid = job_uuid();
+    return gcode_state() == GcodeState::Running && !uuid.empty() && uuid != previous_uuid && job_filename() == name;
+}
+
 int ElegooCC2Status::raw_status() const { return int_at(m_status, {"machine_status", "status"}).value_or(-1); }
 
 json ElegooCC2Status::push_status() const

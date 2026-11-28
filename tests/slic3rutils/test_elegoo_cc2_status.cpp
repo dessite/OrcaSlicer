@@ -493,6 +493,26 @@ TEST_CASE("The job file name is the one reported for the current job only", "[El
     CHECK(status.job_filename() == "b.gcode");
 }
 
+TEST_CASE("A start counts as begun only for a new job reported with the file's own name", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(job_status(2, 2075, "job-a"));
+    status.apply_delta(1, {{"print_status", {{"filename", "cube.gcode"}}}});
+    REQUIRE(status.gcode_state() == GcodeState::Running);
+    CHECK_FALSE(status.started_after("job-a", "cube.gcode")); // the job that was there before the start
+    CHECK(status.started_after("", "cube.gcode"));
+    CHECK_FALSE(status.started_after("", "other.gcode"));
+
+    // A new job whose name has not arrived yet: the merged status still holds cube.gcode from job-a.
+    status.apply_delta(2, {{"print_status", {{"uuid", "job-b"}}}});
+    CHECK_FALSE(status.started_after("job-a", "cube.gcode"));
+    status.apply_delta(3, {{"print_status", {{"filename", "cube.gcode"}}}});
+    CHECK(status.started_after("job-a", "cube.gcode"));
+
+    status.apply_delta(4, machine_status(1, 0));
+    CHECK_FALSE(status.started_after("job-a", "cube.gcode")); // not running
+}
+
 TEST_CASE("A layer count of zero after a print does not erase its layers", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

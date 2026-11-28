@@ -1379,8 +1379,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             try {
                 static_cast<void>(live.rpc(1002, nlohmann::json::object(), std::min(timings.rpc_default, remaining(until))).get());
                 const auto status = live.synced_status();
-                if (status && live.sn() == sn && status->gcode_state() == ElegooCC2Status::GcodeState::Running &&
-                    !status->job_uuid().empty() && status->job_uuid() != uuid && status->job_filename() == name)
+                if (status && live.sn() == sn && status->started_after(uuid, name))
                     return;
             } catch (const std::exception&) {
                 // No answer or a reconnect: ask again until the limit.

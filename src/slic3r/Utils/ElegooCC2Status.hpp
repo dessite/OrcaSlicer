@@ -34,6 +34,8 @@ public:
     std::string job_uuid() const;
     // The file name reported for the current job; empty without a job or before its name arrived.
     std::string job_filename() const;
+    // Whether a start of the file name began: the printer runs a job other than previous_uuid, reported with that name.
+    bool started_after(const std::string& previous_uuid, const std::string& name) const;
     // machine_status.status, -1 when unknown.
     int raw_status() const;
 
