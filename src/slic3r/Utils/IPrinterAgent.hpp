@@ -481,7 +481,7 @@ public:
     /**
      * Hardware serial number reported by this agent for dev_id when the UI should display it instead of dev_id.
      */
-    virtual std::optional<std::string> display_serial(const std::string& dev_id) const { (void) dev_id; return std::nullopt; }
+    virtual std::optional<std::string> display_serial(const std::string& dev_id) const { return std::nullopt; }
 };
 
 } // namespace Slic3r

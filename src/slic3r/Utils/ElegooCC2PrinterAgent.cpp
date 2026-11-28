@@ -1165,7 +1165,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (!available)
             throw JobFailed{not_answered()};
         if (!enough)
-            throw JobFailed{_u8L("The printer has not enough free storage for this file.")};
+            throw JobFailed{_u8L("The printer does not have enough free storage for this file.")};
         if (cancelled())
             throw JobCancelled{};
 
@@ -1440,7 +1440,8 @@ std::shared_ptr<ElegooCC2Session> ElegooCC2PrinterAgent::session() const
 }
 
 AgentInfo ElegooCC2PrinterAgent::get_agent_info_static()
-{ return AgentInfo{ELEGOO_CC2_PRINTER_AGENT_ID, "Elegoo CC2", "0.1.0", "Elegoo Centauri Carbon 2 CANVAS filament sync"}; }
+{ return AgentInfo{ELEGOO_CC2_PRINTER_AGENT_ID, "Elegoo CC2", "0.1.0",
+                     "Elegoo Centauri Carbon 2 over LAN: status, print, send, pause, resume, stop and CANVAS filament sync"}; }
 
 // No cloud: the printer is reached over LAN only.
 void ElegooCC2PrinterAgent::set_cloud_agent(std::shared_ptr<ICloudServiceAgent>) {}
