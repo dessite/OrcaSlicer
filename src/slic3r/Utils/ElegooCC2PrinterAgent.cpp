@@ -1336,8 +1336,11 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         case ElegooCC2Start::MapError::BadFile: throw JobFailed{unreadable_filaments()};
         case ElegooCC2Start::MapError::NeedsRemap: throw JobFailed{slots_changed()};
         }
-        // The dialog's own mapping info proves which read it mapped from, even when a sidebar sync replaced that read
-        // before the job began. It names no type, so a tray whose type alone changed and was synced in between passes.
+        // The dialog's own mapping info proves which read it mapped from, even when another read replaced that one
+        // before the job began. It names no type, so a tray whose type alone changed in between, with an unchanged
+        // colour, passes. While the modal dialog is open only one other read can run: the Calibration tab's timer,
+        // when the dialog was opened over that tab and the user picks another printer in it, which the dialog
+        // re-reads too. Pull agents read on request only and the main window is disabled under the dialog.
         // The start names CANVAS 0, so the module the read shows must be that one.
         if (plan.use_canvas && (!dialog || !ElegooCC2Start::connected_canvas_is_zero(*canvas_answer) ||
                                 !ElegooCC2Start::mapped_from(plan, params.ams_mapping_info, *dialog) ||
