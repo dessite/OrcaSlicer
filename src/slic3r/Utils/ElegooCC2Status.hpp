@@ -20,7 +20,7 @@ public:
 
     // Replaces the merged status with a full status.
     void apply_full(const nlohmann::json& result_1002);
-    // Merges a delta: objects recursively, arrays (exception_status among them) replaced whole.
+    // Merges a delta: objects recursively, arrays and exception_status replaced whole.
     Delta apply_delta(int id, const nlohmann::json& result_6000);
     // The layer count from the file details (1046) of the job with this uuid; ignored for any other job and
     // for a count that is not positive.

@@ -83,12 +83,13 @@ std::string string_at(const json& j, std::initializer_list<const char*> path)
     return node && node->is_string() ? node->get<std::string>() : std::string();
 }
 
-// Objects merge key by key; anything else, arrays included, replaces the old value.
+// Objects merge key by key; anything else, arrays included, replaces the old value, and so does exception_status
+// whatever its type: a delta lists every exception the printer has now.
 void merge(json& into, const json& delta)
 {
     for (auto it = delta.begin(); it != delta.end(); ++it) {
         json& slot = into[it.key()];
-        if (slot.is_object() && it->is_object())
+        if (slot.is_object() && it->is_object() && it.key() != "exception_status")
             merge(slot, *it);
         else
             slot = *it;
