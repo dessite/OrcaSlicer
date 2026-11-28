@@ -231,18 +231,12 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
     }
 }
 
-TEST_CASE("The built-in storage is reported whatever the capacity query answered", "[ElegooCC2Status]")
+TEST_CASE("The built-in storage is always reported present", "[ElegooCC2Status]")
 {
-    // The CC2 stores uploads in built-in storage, so it is always there; 1048 only tells how full it is,
-    // and a failed or full answer must not read as "no SD card", which blocks Print and Send.
-    const int answer = GENERATE(0, 1, 2); // 0 no 1048 yet, 1 1048 failed, 2 storage full
-    CAPTURE(answer);
+    // The CC2 stores uploads in built-in storage, so it is always there; reporting it missing would read as
+    // "no SD card", which blocks Print and Send. How full it is matters only to the check before an upload.
     ElegooCC2Status status;
     status.apply_full(result_of(IDLE_1002));
-    if (answer == 1)
-        status.set_storage(std::nullopt, std::nullopt);
-    else if (answer == 2)
-        status.set_storage(1000, 1000);
 
     const json print = status.push_status().at("print");
     CHECK(print.at("sdcard") == true);

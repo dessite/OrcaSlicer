@@ -2,7 +2,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -26,9 +25,6 @@ public:
     // The layer count from the file details (1046) of the job with this uuid; ignored for any other job and
     // for a count that is not positive.
     void set_total_layers(const std::string& uuid, int layers);
-    // The internal storage's capacity from 1048; nullopt when the printer did not answer it. It is kept for the
-    // free-space check before an upload and does not change push_status: the storage is built in, always present.
-    void set_storage(std::optional<std::int64_t> total, std::optional<std::int64_t> used);
     // The CANVAS tray in the toolhead from 2005; -1 for none, nullopt when unknown.
     void set_tray_now(std::optional<int> active_tray_id);
 
@@ -72,8 +68,6 @@ private:
     };
     std::optional<FinishedJob> m_finished_job;
     std::optional<int> m_running_stage; // of m_job_uuid
-    std::optional<std::int64_t> m_storage_total;
-    std::optional<std::int64_t> m_storage_used;
     std::optional<int> m_tray_now;
 };
 

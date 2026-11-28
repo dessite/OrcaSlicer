@@ -236,16 +236,6 @@ struct Connection
             status.set_tray_now(tray);
             if (ready())
                 events.status = status.push_status();
-        } else if (call.method == 1048) {
-            std::optional<std::int64_t> total, used;
-            if (!error) {
-                const auto internal = result->find("internal");
-                if (internal != result->end()) {
-                    total = integer<std::int64_t>(*internal, "total_bytes");
-                    used  = integer<std::int64_t>(*internal, "used_bytes");
-                }
-            }
-            status.set_storage(total, used);
         } else if (call.purpose == Purpose::Layers && !error) {
             if (auto layers = integer<int>(*result, "layer")) {
                 status.set_total_layers(call.uuid, *layers);

@@ -202,12 +202,6 @@ void ElegooCC2Status::set_total_layers(const std::string& uuid, int layers)
         m_job_layers = layers;
 }
 
-void ElegooCC2Status::set_storage(std::optional<std::int64_t> total, std::optional<std::int64_t> used)
-{
-    m_storage_total = total;
-    m_storage_used  = used;
-}
-
 void ElegooCC2Status::set_tray_now(std::optional<int> active_tray_id) { m_tray_now = active_tray_id; }
 
 ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
