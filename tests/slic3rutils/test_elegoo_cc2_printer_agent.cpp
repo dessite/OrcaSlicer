@@ -3364,3 +3364,19 @@ TEST_CASE("A job logs what it is and the results of the receiver and storage che
     CHECK(log.count("TESTSN01") == 0);
     rig.finish();
 }
+
+TEST_CASE("A lost storage answer is logged as the free storage check's result", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.printer->locked([](FakePrinter& p) { return p.storage = std::nullopt; }); // 1048 goes unanswered
+    LogCapture log;
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
+    CHECK(run.errors() == std::vector<std::string>{not_answered});
+    CHECK(rig.printer->puts == 0);
+    CHECK(log.count("Elegoo CC2 free storage check: no answer\n") == 1);
+    rig.finish();
+}

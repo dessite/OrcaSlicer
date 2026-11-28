@@ -1158,7 +1158,14 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         const std::string name = upload_name(params, start);
 
         check_state(fresh_status(*live, gen, timings.rpc_default), start, name);
-        const auto storage   = call(*live, 1048, {{"storage_media", "local"}}, timings.rpc_default);
+        std::optional<nlohmann::json> storage;
+        try {
+            storage = call(*live, 1048, {{"storage_media", "local"}}, timings.rpc_default);
+        } catch (const JobFailed&) {
+            // No answer or no connection: the user's error stays the read's own.
+            BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 free storage check: no answer";
+            throw;
+        }
         const auto available = storage ? free_storage(*storage) : std::nullopt;
         const bool enough = available && static_cast<std::uint64_t>(*available) >= size;
         BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 free storage check: " << (!available ? "no valid answer" : enough ? "enough" : "not enough");
