@@ -1040,9 +1040,10 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         // Outside session mode (use_printer_agents off) the agent answers as in PR-1.
         if (!mode)
             return ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED;
-        const char* job = start ? "print" : "send";
+        const bool verify_only = PrinterAgentJob::is_verify_job(params, static_cast<bool>(update_fn));
+        const char* job        = verify_only ? "verify" : start ? "print" : "send";
         try {
-            if (PrinterAgentJob::is_verify_job(params, static_cast<bool>(update_fn)))
+            if (verify_only)
                 verify(params, device, printer);
             else
                 transfer(live, params, device, printer, update_fn, [&] { return cancel_fn && cancel_fn(); }, dialog, start);
@@ -1084,6 +1085,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     {
         SystemInfo info;
         const Error error = read_system_info(printer, info);
+        BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 receiver check: "
+                                << (error != Error::None ? error_name(error) : info.sn == sn ? "the connected printer" : "another printer");
         if (error == Error::Unauthorized)
             throw JobFailed{rejected_access_code()};
         if (error == Error::NotCC2 || (error == Error::None && info.sn != sn))
@@ -1183,9 +1186,11 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         check_state(fresh_status(*live, gen, timings.rpc_default), start, name);
         const auto storage   = call(*live, 1048, {{"storage_media", "local"}}, timings.rpc_default);
         const auto available = storage ? free_storage(*storage) : std::nullopt;
+        const bool enough = available && static_cast<std::uint64_t>(*available) >= size;
+        BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 free storage check: " << (!available ? "no valid answer" : enough ? "enough" : "not enough");
         if (!available)
             throw JobFailed{not_answered()};
-        if (static_cast<std::uint64_t>(*available) < size)
+        if (!enough)
             throw JobFailed{_u8L("The printer has not enough free storage for this file.")};
         if (cancelled())
             throw JobCancelled{};

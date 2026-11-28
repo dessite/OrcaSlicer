@@ -3321,3 +3321,26 @@ TEST_CASE("A job whose session ended before the upload sends no receiver check",
     CHECK(rig.printer->puts == 0);
     rig.finish();
 }
+
+TEST_CASE("A job logs what it is and the results of the receiver and storage checks", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    LogCapture log;
+
+    CHECK(rig.agent->start_send_gcode_to_sdcard(verify_params(dir.path(), "127.0.0.1:" + rig.http.port()), nullptr, nullptr,
+                                                nullptr) == BAMBU_NETWORK_SUCCESS);
+    CHECK(log.count("Elegoo CC2 verify succeeded") == 1);
+    CHECK(log.count("Elegoo CC2 send succeeded") == 0);
+
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
+    REQUIRE(run.result == BAMBU_NETWORK_SUCCESS);
+    // Each line ends with its result: no serial number, access code, file name or address follows it.
+    CHECK(log.count("Elegoo CC2 receiver check: the connected printer\n") == 1);
+    CHECK(log.count("Elegoo CC2 free storage check: enough\n") == 1);
+    CHECK(log.count("Elegoo CC2 send succeeded") == 1);
+    CHECK(log.count("TESTSN01") == 0);
+    rig.finish();
+}
