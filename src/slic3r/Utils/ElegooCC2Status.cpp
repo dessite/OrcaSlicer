@@ -313,10 +313,13 @@ json ElegooCC2Status::push_status() const
         p["bed_temper"] = *n;
     if (const json* n = find_number(m_status, {"heater_bed", "target"}))
         p["bed_target_temper"] = *n;
-    if (const json* n = find_number(m_status, {"ztemperature_sensor", "temperature"})) {
-        p["chamber_temper"]               = *n;
+    // The Orca-only opt-in is always said, so the first full status of a new connection replaces one an earlier
+    // connection turned on: MachineObject keeps a key a message leaves out.
+    const json* chamber            = find_number(m_status, {"ztemperature_sensor", "temperature"});
+    p["orca_chamber_temp_display"] = chamber != nullptr;
+    if (chamber) {
+        p["chamber_temper"]               = *chamber;
         p["support_chamber_temp_display"] = true;
-        p["orca_chamber_temp_display"]    = true;
     }
 
     // fan_gear bytes as DevFan reads them: 0 part fan, 1 aux fan, 2 box (chamber) fan; only with all three read,

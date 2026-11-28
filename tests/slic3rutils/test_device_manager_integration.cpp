@@ -849,6 +849,34 @@ TEST_CASE("The explicit chamber display flag ends when the printer object is res
     CHECK_FALSE(status->chamber.current.has_value());
 }
 
+TEST_CASE("A CC2 reconnect whose first full status has no chamber shows no chamber reading", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    p.printer.printer_type = "Elegoo-CC2";
+    p.printer.chamber_temp = 28.0f;
+    const json idle        = {{"machine_status", {{"status", 1}, {"sub_status", 0}}}};
+    auto with_chamber      = idle;
+    with_chamber["ztemperature_sensor"] = {{"temperature", 28}};
+
+    // Generation A reports the chamber; a delta without it keeps the reading within that generation.
+    ElegooCC2Status a;
+    a.apply_full(with_chamber);
+    p.printer.GetConfig()->ParseConfig(a.push_status().at("print"));
+    REQUIRE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    a.apply_delta(1, {{"heater_bed", {{"temperature", 40}}}});
+    p.printer.GetConfig()->ParseConfig(a.push_status().at("print"));
+    CHECK(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+
+    // The session reconnects without a reset of the printer object; generation B starts from its own full status.
+    ElegooCC2Status b;
+    b.apply_full(idle);
+    p.printer.GetConfig()->ParseConfig(b.push_status().at("print"));
+    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    const auto status = GUI::Ops::printer_status(&p.printer);
+    REQUIRE(status.has_value());
+    CHECK_FALSE(status->chamber.current.has_value());
+}
+
 TEST_CASE("A CC2 status is a push the fan's response handler accepts", "[DeviceManager]")
 {
     ConnectedPrinter p("IDLE");

@@ -215,11 +215,13 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
     status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
 
     const json print = status.push_status().at("print");
-    for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display", "orca_chamber_temp_display",
-                            "fan_gear", "lights_report", "spd_lvl", "mc_percent", "layer_num", "subtask_name", "ams"}) {
+    for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display", "fan_gear", "lights_report",
+                            "spd_lvl", "mc_percent", "layer_num", "subtask_name", "ams"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
+    // Said explicitly, so a status without the chamber withdraws a display an earlier connection turned on.
+    CHECK(print.at("orca_chamber_temp_display") == false);
 }
 
 TEST_CASE("The built-in storage is always reported present", "[ElegooCC2Status]")
