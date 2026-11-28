@@ -434,7 +434,7 @@ struct ElegooCC2Session::State
             bool healthy = false;
             try {
                 terminal_reason = attempt(gen, healthy);
-            } catch (const std::exception&) {
+            } catch (...) {
                 BOOST_LOG_TRIVIAL(warning) << "CC2 session interrupted";
             }
             std::shared_ptr<Connection> old;

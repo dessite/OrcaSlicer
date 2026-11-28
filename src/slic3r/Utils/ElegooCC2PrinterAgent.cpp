@@ -945,6 +945,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 }
             } catch (const std::exception& e) {
                 BOOST_LOG_TRIVIAL(error) << "Elegoo CC2 flag check stopped: " << e.what();
+            } catch (...) {
+                BOOST_LOG_TRIVIAL(error) << "Elegoo CC2 flag check stopped";
             }
         });
     }
@@ -966,6 +968,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     // GUI thread: use_printer_agents switched off ends session mode.
     void check_flag()
     {
+        if (GUI::GUI_App* app = running_app(); app && app->is_closing())
+            return;
         if (read_flag())
             return;
         BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 session closed: use_printer_agents is off";
