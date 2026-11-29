@@ -66,6 +66,9 @@ struct Options
     bool delta_after_resync       = false;
     bool wait_for_storage_release = false;
     bool refuse_later_canvas      = false; // every CANVAS read after the first answers with an error code
+    // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
+    int canvas_tray       = -1;
+    int later_canvas_tray = -1;
 };
 
 struct Observations
@@ -80,6 +83,7 @@ struct Observations
     std::vector<std::string> filters;
     std::vector<json> layer_params;
     std::atomic<unsigned> canvases{0}, null_canvases{0};
+    std::vector<json> canvas_results;
     std::atomic<unsigned> storage_reads{0}, release_storage{0};
 
     std::string failure()
@@ -110,6 +114,21 @@ std::string mqtt_string(const std::vector<std::uint8_t>& data, std::size_t& pos)
     std::string value(data.begin() + pos, data.begin() + pos + size);
     pos += size;
     return value;
+}
+
+// A connected CANVAS with four loaded trays, the one in the toolhead marked (tray_list status 2).
+json connected_canvas(int active_tray)
+{
+    json trays = json::array();
+    for (int tray = 0; tray < 4; ++tray)
+        trays.push_back({{"tray_id", tray}, {"status", tray == active_tray ? 2 : 1}, {"filament_type", "PLA"}, {"filament_color", "#FFFFFF"}});
+    return json::array({{{"canvas_id", 0}, {"connected", 1}, {"tray_list", trays}}});
+}
+
+std::string tray_now(const json& status)
+{
+    const json& print = status.at("print");
+    return print.contains("ams") ? print.at("ams").value("tray_now", std::string()) : std::string();
 }
 
 void publish(Broker::Session& peer, const std::string& topic, const json& value)
@@ -205,7 +224,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         result["error_code"] = 1;
                         break;
                     }
-                    result["canvas_info"] = {{"active_tray_id", -1}, {"canvas_list", json::array({{{"connected", 0}}})}};
+                    result["canvas_info"] = {{"active_tray_id", seen->canvas_reads > 1 ? options.later_canvas_tray : options.canvas_tray},
+                                             {"canvas_list", json::array({{{"connected", 0}}})}};
                     break;
                 case 1046: {
                     std::lock_guard<std::mutex> lock(seen->mutex);
@@ -233,6 +253,12 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     }
                     break;
                 case 9006: result["error_code"] = 0.0; break;
+                case 9009: // A colour change loads tray 0: the delta carries the tray and the whole list.
+                    delta(++delta_id, {{"canvas_info", {{"active_tray_id", 0}, {"canvas_list", connected_canvas(0)}}}});
+                    break;
+                case 9010: // A delta that carries the tray alone.
+                    delta(++delta_id, {{"canvas_info", {{"active_tray_id", 1}}}});
+                    break;
                 case 9008: // The printer files an upload, without a job.
                     delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
                     break;
@@ -300,6 +326,7 @@ struct Printer
             ++s->canvases;
             if (canvas.is_null())
                 ++s->null_canvases;
+            s->canvas_results.push_back(std::move(canvas));
         };
         session = Session::start({"device", "127.0.0.1", http.port(), token}, broker.port(), client_id, std::move(cb), t);
     }
@@ -698,6 +725,56 @@ TEST_CASE("A delta gap requests a full status", "[ElegooCC2Session]")
     (void) p.call(9004).get();
     REQUIRE(until([&] { return p.seen->full_reads >= 2; }));
     CHECK(p.seen->full_reads == 2);
+    p.finish();
+}
+
+TEST_CASE("A full status keeps the last CANVAS info and a resync re-reads it", "[ElegooCC2Session]")
+{
+    Options o;
+    o.canvas_tray       = 2;
+    o.later_canvas_tray = 3;
+    Printer p(o);
+    REQUIRE(p.connected());
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "2");
+    // A caller's full status read is no resync: the tray stays and no CANVAS read follows.
+    (void) p.call(1002).get();
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "2");
+    CHECK(p.seen->canvas_reads == 1);
+
+    (void) p.call(9004).get(); // a gap: the session reads the full status, then the CANVAS once
+    REQUIRE(until([&] { return p.seen->canvases == 2; }));
+    CHECK(p.seen->full_reads == 3);
+    CHECK(p.seen->canvas_reads == 2);
+    CHECK(until([&] { return tray_now(p.session->status_snapshot().push_status()) == "3"; }));
+    CHECK(until([&] { return tray_now(p.seen->pushes().back()) == "3"; }));
+    p.finish();
+}
+
+TEST_CASE("A CANVAS list in a delta refreshes the slots without a CANVAS request", "[ElegooCC2Session]")
+{
+    Options o;
+    o.canvas_tray = 2;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(p.seen->canvases == 1);
+
+    (void) p.call(9009).get();
+    REQUIRE(until([&] { return p.seen->canvases == 2; }));
+    {
+        std::lock_guard<std::mutex> lock(p.seen->mutex);
+        const json& result = p.seen->canvas_results.back();
+        // The 2005 shape the slots are read from, merged from the CANVAS read and the delta.
+        CHECK(result.at("error_code") == 0);
+        CHECK(result.at("canvas_info").at("active_tray_id") == 0);
+        CHECK(result.at("canvas_info").at("canvas_list") == connected_canvas(0));
+    }
+    CHECK(until([&] { return tray_now(p.seen->pushes().back()) == "0"; }));
+
+    // A delta with the tray alone moves the active slot and leaves the slots as they are.
+    (void) p.call(9010).get();
+    CHECK(until([&] { return tray_now(p.seen->pushes().back()) == "1"; }));
+    CHECK(p.seen->canvases == 2);
+    CHECK(p.seen->canvas_reads == 1);
     p.finish();
 }
 

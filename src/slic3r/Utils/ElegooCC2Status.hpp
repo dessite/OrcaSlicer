@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <optional>
 #include <string>
 
@@ -9,24 +10,28 @@ namespace Slic3r {
 
 // The status of an Elegoo Centauri Carbon 2, kept from its full status (method 1002) and the
 // deltas that follow it (method 6000), and rendered as the Bambu push_status that MachineObject
-// parses. Pure: no I/O, no clock, no locking; the session that owns it calls it from one thread.
+// parses. Pure: no I/O, no locking, and time only as the caller passes it; the session that owns it calls it from
+// one thread.
 class ElegooCC2Status
 {
 public:
+    using Clock = std::chrono::steady_clock;
     enum class GcodeState { Idle, Running, Pause, Finish, Failed };
     // Gap and Reset mean the deltas no longer add up to the printer's status: the caller asks for a
     // full status (1002).
     enum class Delta { Applied, Gap, Reset };
 
-    // Replaces the merged status with a full status.
-    void apply_full(const nlohmann::json& result_1002);
+    // Replaces the merged status with a full status. The CANVAS info, which a full status does not carry, is kept.
+    void apply_full(const nlohmann::json& result_1002, Clock::time_point now = Clock::now());
     // Merges a delta: objects recursively, arrays and exception_status replaced whole.
-    Delta apply_delta(int id, const nlohmann::json& result_6000);
+    Delta apply_delta(int id, const nlohmann::json& result_6000, Clock::time_point now = Clock::now());
+    // The canvas_info of a CANVAS read (2005); anything but an object, for a read that failed, forgets the CANVAS info.
+    void apply_canvas(const nlohmann::json& canvas_info, Clock::time_point now = Clock::now());
+    // The merged CANVAS info in the shape of a 2005 answer, for the slots; null before any CANVAS info arrived.
+    nlohmann::json canvas_result() const;
     // The layer count from the file details (1046) of the job with this uuid; ignored for any other job and
     // for a count that is not positive.
     void set_total_layers(const std::string& uuid, int layers);
-    // The CANVAS tray in the toolhead from 2005; -1 for none, nullopt when unknown.
-    void set_tray_now(std::optional<int> active_tray_id);
 
     GcodeState gcode_state() const;
     // Whether a new job may be started now: status 1 and Idle without a job, Finish, or Failed after a stop (2504).
@@ -52,6 +57,8 @@ private:
     // Follows the job, latches and releases FINISH and keeps the running stage, from the fields the incoming
     // frame (a delta or a full status) carries: values only inherited in the merged status may be stale.
     void track_job(const nlohmann::json& frame);
+    // Opens, advances and closes the filament change window from the fields the incoming frame carries.
+    void track_filament_change(const nlohmann::json& frame, Clock::time_point now);
 
     nlohmann::json m_status = nlohmann::json::object(); // the merged 1002 and 6000 results
     std::optional<int> m_last_delta_id;
@@ -70,7 +77,19 @@ private:
     };
     std::optional<FinishedJob> m_finished_job;
     std::optional<int> m_running_stage; // of m_job_uuid
-    std::optional<int> m_tray_now;
+    bool m_job_printing = false;        // m_job_uuid reached printing (2075): its preparation is over
+
+    // A CANVAS filament change during a print: from the tray leaving the toolhead (active_tray_id -1) until the
+    // nozzle waited for the new filament's temperature (the second M109 of the change), at most a fixed time.
+    struct FilamentChange
+    {
+        Clock::time_point opened;
+        bool loaded = false;                          // a new tray reached the toolhead
+        std::optional<Clock::time_point> wait_began;  // the latest nozzle wait (1045) after that
+        bool waited = false;                          // a nozzle wait of a few seconds ended (1066)
+    };
+    std::optional<FilamentChange> m_filament_change;
+    std::optional<int> m_last_tray; // the latest active_tray_id a frame carried
 };
 
 } // namespace Slic3r

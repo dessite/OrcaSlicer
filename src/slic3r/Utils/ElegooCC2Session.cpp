@@ -151,6 +151,10 @@ struct Connection
                 request_full();
                 return;
             }
+            // The printer sends the whole CANVAS list with a change of its trays, so the slots follow the merged
+            // CANVAS info without another read. A delta with the active tray alone changes only tray_now.
+            if (const auto canvas = frame.find("canvas_info"); canvas != frame.end() && canvas->is_object() && canvas->contains("canvas_list"))
+                events.canvas = status.canvas_result();
         } else {
             status.apply_full(frame);
             full_received = true;
@@ -189,6 +193,10 @@ struct Connection
                     initial_reads = 2;
                     request(2005, {}, due(), Purpose::InitialCanvas);
                     request(1048, {{"storage_media", "local"}}, due(), Purpose::InitialStorage);
+                } else if (call.purpose == Purpose::FullStatus) {
+                    // A resync after a gap: a CANVAS change may have been in the deltas it lost, and a full status has
+                    // no CANVAS info.
+                    request(2005, {}, due(), Purpose::Canvas);
                 }
             } else if (call.purpose == Purpose::FullStatus) {
                 close();
@@ -197,24 +205,19 @@ struct Connection
                 error = std::make_exception_ptr(ElegooCC2Session::BadReply());
             }
         } else if (call.method == 2005) {
-            std::optional<int> tray;
             json canvas; // null reports a read that failed: no answer, a refusal or a malformed one
             if (!error) {
                 std::vector<Agent::CanvasUnit> units;
                 const auto parsed = Agent::parse_canvas_info(*result, units);
-                if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas) {
-                    tray = Agent::integer<int>(result->at("canvas_info"), "active_tray_id");
-                    if (tray && (*tray < -1 || *tray > 3))
-                        tray.reset();
+                if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas)
                     canvas = *result;
-                }
             }
+            status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"));
             // Only the reads the session makes on its own; a caller's read answers through its future.
             if (call.purpose == Purpose::InitialCanvas)
                 initial_canvas = canvas;
             else if (call.purpose == Purpose::Canvas)
                 events.canvas = std::move(canvas);
-            status.set_tray_now(tray);
             if (ready())
                 events.status = status.push_status();
         } else if (call.purpose == Purpose::Layers && !error) {

@@ -258,6 +258,19 @@ change of job, so no guarded command is sent and no Print or Send decides on the
 status arrives; the Device tab keeps showing the last status meanwhile. A full status answer without a
 valid `machine_status.status` fails the read that asked for it.
 
+**CANVAS during a print.** The CANVAS info lives in the merged status: the 2005 read at connect, then the
+deltas, which carry `canvas_info.active_tray_id` and, with a change of trays, the whole `canvas_list`. A full
+status has no `canvas_info`, so it keeps the last one, and a resync after a gap reads 2005 once more. A delta
+with the list refreshes the slots through the same path as a 2005 answer, without another read. `tray_now`
+comes from `active_tray_id` (-1 sends 255) and `hw_switch_state` from the toolhead filament sensor, which
+together let the Device tab draw the path from the active slot. An automatic colour change reports no
+filament-change sub status: the tray leaves the toolhead (-1), the new one arrives about 5 s later, and the
+nozzle then waits twice, once at once and once 14-22 s for the new filament's temperature, each wait a
+1045/1066 pair of sub-second pulses. The status shows Bambu stage 4 "Changing filament" from the tray
+leaving until the 2075 after a 1066 that ends a wait of 5 s or more, for 120 s at most; a pause, a failure
+or the end of the print closes it, and a print that never had a tray in the toolhead (external spool) never
+opens it. Once a job prints, 1045 is such a pulse and no longer shows "Heating nozzle".
+
 **Commands.** Pause, resume and stop become 1021, 1023 and 1022 for the job the user sees: the agent
 records the job of a status only in a GUI call queued after the one in which the GUI applies that status,
 so a command issued before the GUI shows a new job still names the old one. The session sends a command
