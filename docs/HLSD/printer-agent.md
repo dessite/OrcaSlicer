@@ -287,17 +287,42 @@ start with forced leveling.
 firmware accepts each the way Elegoo's own clients send it. Uploads follow the shared `Http` redirect
 behaviour, as every other agent's requests do.
 
-**Shared opt-ins.** Two GUI behaviours change only for an agent that asks for them. The Device tab shows
-the chamber temperature when the status carries `orca_chamber_temp_display: true`; the key is Orca's own
-because Bambu firmware may send `support_chamber_temp_display`, whose meaning must stay unchanged for
-Bambu printers. `MachineObject` keeps a key a message leaves out, so the CC2 agent sends the key in
-every status, `false` without a chamber reading: the first full status of a new connection, a
-reconnect of the same session included, replaces the opt-in, while deltas within a connection keep
-the last reading. The device manager also clears it when it resets the printer object for another
-connection or agent. The device information panel shows `IPrinterAgent::display_serial()` instead of
-the device ID, which for LAN printers is the host address; the agent returns the serial number of its
-live session, and the serial number never travels in a status message because
-`MachineObject::parse_json` logs message payloads.
+**Shared opt-ins.** The Device tab is shared by every printer, so it changes only for an agent that
+asks; with the defaults it behaves as it does for Bambu printers. What the agent knows of itself it
+says through `IPrinterAgent` methods; what depends on the latest status it says through Orca-only keys
+in its status messages.
+
+- `supports_firmware_update()`, default `true`. `false` hides the Update page's update button,
+  release-notes link and beta and new-version marks, and shows the firmware version the printer
+  reports (`ota` module), or a dash, without "(Latest version)": Orca cannot check that printer for a
+  newer firmware.
+- `display_picture()`, default none. An image file the Update page shows for the printer, scaled to the
+  usual box; none, or a file that does not load, keeps the picture chosen by printer type. It is an
+  agent method and not a `resources/printers/*.json` descriptor, because those descriptors also feed
+  the preset updater's copy, its compatibility check and the Bambu manual-IP model list.
+- `display_serial(dev_id)`, default none. The device information panel shows it instead of the device
+  ID, which for LAN printers is the host address; the agent returns the serial number of its live
+  session. The serial number never travels in a status message because `MachineObject::parse_json`
+  logs message payloads.
+- `supports_fan_control()`, default `true`. `false` makes the fan popup's cards read-only: each shows
+  its fan's name and speed without the toggle, speed buttons or slider, and a click sends no command
+  and opens no dialog, not even an "unsupported" notice: the popup runs modally, and the non-modal
+  `SecondaryCheckDialog` the Device tab shows such notices in could not be used from it.
+- `orca_chamber_temp_display` status key, default absent. `true` shows the chamber temperature, which
+  otherwise only X1-series printers show. The key is Orca's own because Bambu firmware may send
+  `support_chamber_temp_display`, whose meaning must stay unchanged for Bambu printers.
+- `orca_fan_speeds_read` status key, default absent. An array of booleans in `fan_gear` byte order
+  (part, auxiliary and chamber fan); `false` marks a byte that holds no reading, and that fan's card
+  shows a dash instead of 0%. Absent, or without an entry for a byte, the byte is a reading, as for
+  every Bambu printer. The CC2 agent sends `fan_gear` once any fan has a speed, with 0 in the bytes of
+  fans not read yet, so each card shows its speed as soon as it arrives. The key is Orca's own so
+  `DevFan` parses `fan_gear` the same way for every printer.
+
+`MachineObject` keeps a key a message leaves out, so the CC2 agent sends both status keys in every
+status, with `false` for what has no reading: the first full status of a new connection, a reconnect
+of the same session included, replaces them, while deltas within a connection keep the last reading.
+The device manager also clears both when it resets the printer object for another connection or
+agent.
 
 ## Compatibility constraints
 
