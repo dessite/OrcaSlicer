@@ -298,8 +298,9 @@ in its status messages.
   newer firmware.
 - `display_picture()`, default none. An image file the Update page shows for the printer, scaled to the
   usual box; none, or a file that does not load, keeps the picture chosen by printer type. It is an
-  agent method and not a `resources/printers/*.json` descriptor, because those descriptors also feed
-  the preset updater's copy, its compatibility check and the Bambu manual-IP model list.
+  agent method and not a `resources/printers/*.json` descriptor, because those descriptors have other
+  readers: the preset updater copies them, `json_diff::load_compatible_settings` merges a model's
+  settings for its firmware version from them, and they make up the Bambu manual-IP model list.
 - `display_serial(dev_id)`, default none. The device information panel shows it instead of the device
   ID, which for LAN printers is the host address; the agent returns the serial number of its live
   session. The serial number never travels in a status message because `MachineObject::parse_json`
@@ -307,22 +308,27 @@ in its status messages.
 - `supports_fan_control()`, default `true`. `false` makes the fan popup's cards read-only: each shows
   its fan's name and speed without the toggle, speed buttons or slider, and a click sends no command
   and opens no dialog, not even an "unsupported" notice: the popup runs modally, and the non-modal
-  `SecondaryCheckDialog` the Device tab shows such notices in could not be used from it.
+  `SecondaryCheckDialog` the Device tab shows such notices in could not be used from it. Which cards
+  the popup has is a separate matter: the part fan always, the auxiliary and chamber fans according
+  to the status flags `support_aux_fan` and `support_chamber_fan`. The CC2 agent sends both as
+  `true`, since the printer has both fans, so its three cards are there before any fan has a reading.
 - `orca_chamber_temp_display` status key, default absent. `true` shows the chamber temperature, which
   otherwise only X1-series printers show. The key is Orca's own because Bambu firmware may send
   `support_chamber_temp_display`, whose meaning must stay unchanged for Bambu printers.
-- `orca_fan_speeds_read` status key, default absent. An array of booleans in `fan_gear` byte order
-  (part, auxiliary and chamber fan); `false` marks a byte that holds no reading, and that fan's card
-  shows a dash instead of 0%. Absent, or without an entry for a byte, the byte is a reading, as for
-  every Bambu printer. The CC2 agent sends `fan_gear` once any fan has a speed, with 0 in the bytes of
-  fans not read yet, so each card shows its speed as soon as it arrives. The key is Orca's own so
-  `DevFan` parses `fan_gear` the same way for every printer.
+- `orca_fan_speeds_read` status key, default absent. The speed (0–255) of each fan in `fan_gear` byte
+  order (part, auxiliary and chamber fan), or `null` for a fan with no reading yet; a read-only card
+  shows that speed, or a dash instead of 0% for `null`. Absent, or without an entry for a fan, the
+  card shows the speed `DevFan` parsed from `fan_gear`, as for every Bambu printer. `fan_gear` packs
+  three speeds into one number and has no way to say a byte is missing, so the CC2 agent sends it
+  only once all three fans have a reading and carries the speeds read so far in this key, which lets
+  each card show its own speed as soon as it arrives. The key is Orca's own so `DevFan` parses
+  `fan_gear` the same way for every printer.
 
 `MachineObject` keeps a key a message leaves out, so the CC2 agent sends both status keys in every
-status, with `false` for what has no reading: the first full status of a new connection, a reconnect
-of the same session included, replaces them, while deltas within a connection keep the last reading.
-The device manager also clears both when it resets the printer object for another connection or
-agent.
+status, with `false` or `null` for what has no reading: the first full status of a new connection, a
+reconnect of the same session included, replaces them, while deltas within a connection keep the last
+reading. The device manager also clears both when it resets the printer object for another connection
+or agent.
 
 ## Compatibility constraints
 

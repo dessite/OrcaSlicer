@@ -328,22 +328,27 @@ json ElegooCC2Status::push_status() const
         p["support_chamber_temp_display"] = true;
     }
 
-    // fan_gear bytes as DevFan reads them: 0 part fan, 1 aux fan, 2 box (chamber) fan. A fan not read yet keeps a 0
-    // byte, which would read as a stopped fan, so the Orca-only orca_fan_speeds_read says which bytes hold a reading,
-    // in the same order. Always said, so a new connection's first full status replaces an earlier one's.
+    // fan_gear bytes as DevFan reads them: 0 part fan, 1 aux fan, 2 box (chamber) fan; only with all three read,
+    // since a missing byte would read as a stopped fan. The Orca-only orca_fan_speeds_read carries each byte as soon as
+    // it is read, null before, for the CC2's fan cards. Always said, so a new connection's first full status replaces
+    // an earlier one's.
     std::uint32_t gear = 0;
     int shift          = 0;
+    bool all_read      = true;
     json read          = json::array();
-    bool any_read      = false;
     for (const char* fan : {"fan", "aux_fan", "box_fan"}) {
         const std::optional<double> speed = finite_at(m_status, {"fans", fan, "speed"});
-        read.push_back(speed.has_value());
-        any_read = any_read || speed;
-        if (speed)
-            gear |= static_cast<std::uint32_t>(std::lround(std::clamp(*speed, 0.0, 255.0))) << shift;
+        all_read                          = all_read && speed;
+        if (speed) {
+            const long byte = std::lround(std::clamp(*speed, 0.0, 255.0));
+            gear |= static_cast<std::uint32_t>(byte) << shift;
+            read.push_back(byte);
+        } else {
+            read.push_back(nullptr);
+        }
         shift += 8;
     }
-    if (any_read)
+    if (all_read)
         p["fan_gear"] = gear;
     p["orca_fan_speeds_read"] = read;
     // The CC2 has all three fans, so the fan popup shows a card for each.

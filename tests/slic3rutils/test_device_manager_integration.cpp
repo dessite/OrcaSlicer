@@ -1058,6 +1058,7 @@ TEST_CASE("A read-only fan card shows a dash until the printer reports that fan'
     CHECK(readings(p.printer) == Readings{"-", "-", "-"});
 
     // Two fans read: their cards show their speeds, the stopped one too; only the chamber fan's card keeps its dash.
+    // fan_gear waits for all three, so the cards take the speeds from the Orca-only key.
     status.apply_delta(1, {{"fans", {{"fan", {{"speed", 255}}}, {"aux_fan", {{"speed", 0}}}}}});
     receive(p.printer, status.push_status().at("print"));
     CHECK(readings(p.printer) == Readings{"100%", "0%", "-"});
@@ -1065,6 +1066,17 @@ TEST_CASE("A read-only fan card shows a dash until the printer reports that fan'
     status.apply_delta(2, {{"fans", {{"box_fan", {{"speed", 25.5}}}}}});
     receive(p.printer, status.push_status().at("print"));
     CHECK(readings(p.printer) == Readings{"100%", "0%", "10%"});
+}
+
+TEST_CASE("Each read-only fan card shows its own fan's reading", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    p.agent->offers_fan_control = false;
+
+    ElegooCC2Status status;
+    status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"fans", {{"aux_fan", {{"speed", 0}}}}}});
+    receive(p.printer, status.push_status().at("print"));
+    CHECK(readings(p.printer) == Readings{"-", "0%", "-"});
 }
 
 TEST_CASE("Fan cards show every speed when the printer does not say which fans it has read", "[DeviceManager]")

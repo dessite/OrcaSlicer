@@ -17,6 +17,8 @@
 #include "slic3r/GUI/DeviceCore/DevFan.h"
 #include <boost/log/trivial.hpp>
 #include <cmath>
+#include <cstddef>
+#include <optional>
 #include <algorithm>
 #include <wx/panel.h>
 #include "slic3r/GUI/SelectMachine.hpp"
@@ -608,8 +610,15 @@ wxString FanControlNew::reading_text(const MachineObject* obj, int part_id, int 
     const int gear_byte = part_id == AIR_FUN::FAN_COOLING_0_AIRDOOR    ? 0 :
                           part_id == AIR_FUN::FAN_REMOTE_COOLING_0_IDX ? 1 :
                           part_id == AIR_FUN::FAN_CHAMBER_0_IDX        ? 2 : -1;
-    if (obj && !obj->GetConfig()->FanSpeedRead(gear_byte))
-        return "-";
+    if (obj && gear_byte >= 0) {
+        const auto& reported = obj->GetConfig()->ReportedFanSpeeds();
+        if (size_t(gear_byte) < reported.size()) {
+            const std::optional<int>& byte = reported[gear_byte];
+            if (!byte)
+                return "-";
+            speed = int(std::round(*byte / 25.5f)); // in tens of percent, as the popup rounds fan_gear
+        }
+    }
     return wxString::Format("%d%%", speed * 10);
 }
 

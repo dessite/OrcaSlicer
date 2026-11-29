@@ -33,9 +33,9 @@ public:
     int  GetChamberTempEditMax() const { return m_chamber_temp_edit_max; }
     int  GetChamberTempSwitchHeat() const { return m_chamber_temp_switch_heat; }
 
-    // fans: false while the printer, through an Orca-only key, says it has reported no speed yet for the fan in byte
-    // gear_byte of fan_gear; true for a printer that does not say.
-    bool FanSpeedRead(int gear_byte) const;
+    // fans: the speed (0-255) of the fan in byte gear_byte of fan_gear, as the printer reports each fan through an
+    // Orca-only key: nullopt for no reading yet. Empty for a printer that does not say, whose speeds are in fan_gear.
+    const std::vector<std::optional<int>>& ReportedFanSpeeds() const { return m_orca_fan_speeds_read; }
     // The next connection, possibly another agent's, says it again for itself.
     void ResetFanSpeedsRead() { m_orca_fan_speeds_read.clear(); }
 
@@ -77,7 +77,7 @@ private:
     int  m_chamber_temp_switch_heat = std::numeric_limits<int>::max(); /* the min temp to start heating, default to max */
 
     // fans
-    std::vector<bool> m_orca_fan_speeds_read; // by fan_gear byte
+    std::vector<std::optional<int>> m_orca_fan_speeds_read; // by fan_gear byte
 
     // print options
     bool m_support_first_layer_inspect = false;
