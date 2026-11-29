@@ -21,6 +21,8 @@
 #include <wx/panel.h>
 #include "slic3r/GUI/SelectMachine.hpp"
 #include "slic3r/GUI/DeviceCore/DevConfigUtil.h"
+#include "slic3r/GUI/DeviceCore/DevConfig.h"
+#include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include <map>
@@ -30,6 +32,8 @@
 #include <wx/string.h>
 #include <wx/stattext.h>
 #include <wx/sizer.h>
+#include <wx/control.h>
+#include <wx/window.h>
 
 using json = nlohmann::json;
 
@@ -447,11 +451,10 @@ FanControlNew::FanControlNew(wxWindow *parent, const AirDuctData &fan_data, int 
 
 void FanControlNew::on_left_down(wxMouseEvent& evt)
 {
-    if (m_read_only) return;
     //auto mouse_pos = GetParent()->ClientToScreen(evt.GetPosition());
     //auto tag_pos = m_fan_operate->ScreenToClient(mouse_pos);
     //evt.SetPosition(tag_pos);
-    m_fan_operate->on_left_down(evt);
+    m_clicks.press([this, &evt] { m_fan_operate->on_left_down(evt); });
 }
 
 void FanControlNew::msw_rescale()
@@ -505,8 +508,7 @@ bool FanControlNew::check_printing_state()
 
 void FanControlNew::on_swith_fan(wxMouseEvent& evt)
 {
-    if (m_read_only) return;
-    if (!check_printing_state()) {
+    if (!m_clicks.toggle([this] { return check_printing_state(); })) {
         return;
     }
 
@@ -538,12 +540,8 @@ void FanControlNew::on_swith_fan(bool on)
 
 void FanControlNew::update_mode()
 {
-    if (m_read_only) {
-        m_static_status_name->SetLabelText(wxString::Format("%d%%", m_current_speed * 10));
-        m_static_status_name->Show();
-        m_switch_button->Hide();
-        m_fan_operate->Hide();
-        Layout(); // the label resized itself to its text
+    if (m_clicks.read_only()) {
+        update_reading();
         return;
     }
 
@@ -584,12 +582,36 @@ void FanControlNew::set_machine_obj(MachineObject* obj)
 {
     m_update_already = true;
     m_obj = obj;
-    m_read_only = is_read_only(obj);
+    const bool was_read_only = m_clicks.read_only();
+    m_clicks.set_machine_obj(obj);
+    if (m_clicks.read_only() != was_read_only) {
+        const bool read_only = m_clicks.read_only();
+        m_static_status_name->Show(read_only);
+        m_switch_button->Show(!read_only);
+        m_fan_operate->Show(!read_only);
+        Layout();
+    }
     if (m_fan_operate)
         m_fan_operate->set_machine_obj(obj);
 }
 
-bool FanControlNew::is_read_only(const MachineObject* obj)
+wxString FanControlNew::reading_text(const MachineObject* obj, int speed)
+{
+    if (obj && !obj->GetConfig()->FanSpeedsRead())
+        return "-";
+    return wxString::Format("%d%%", speed * 10);
+}
+
+void FanControlNew::update_reading()
+{
+    const wxString text = reading_text(m_obj, m_current_speed);
+    if (m_static_status_name->GetLabelText() == text)
+        return;
+    m_static_status_name->SetLabelText(text);
+    Layout(); // the label resized itself to its text
+}
+
+bool FanCardClicks::is_read_only(const MachineObject* obj)
 {
     NetworkAgent* network = obj ? obj->get_agent() : nullptr;
     const std::shared_ptr<IPrinterAgent> agent = network ? network->get_printer_agent() : nullptr;
@@ -647,8 +669,8 @@ void FanControlNew::set_fan_speed_percent(int speed)
         } else {
             on_swith_fan(true);
         }
-        if (m_read_only)
-            update_mode();
+        if (m_clicks.read_only())
+            update_reading();
     }
 }
 
@@ -829,6 +851,10 @@ void FanControlPopupNew::UpdatePartSubMode()
             m_cooling_filter_switch_panel = new FanControlNewSwitchPanel(m_sub_mode_panel, _L_CONTEXT("Filter", "air_duct"), _L("Enabling filtration redirects the right fan to filter gas, which may reduce cooling performance."));
             m_cooling_filter_switch_panel->Bind(EVT_FANCTRL_SWITCH, [this] (wxCommandEvent& evt) 
                 {
+                  if (FanCardClicks::is_read_only(m_obj)) {
+                      m_cooling_filter_switch_panel->SetSwitchOn(m_data.IsCoolingFilerOn()); // undo the click
+                      return;
+                  }
                   if (m_obj && m_obj->is_in_printing()) {
                       MessageDialog msg_wingow(nullptr, _L("Enabling filtration during printing may reduce cooling and affect print quality. Please choose carefully."), "", wxICON_WARNING | wxCANCEL | wxOK);
                       msg_wingow.SetButtonLabel(wxID_OK, _L("Change Anyway"));
@@ -995,6 +1021,8 @@ void FanControlPopupNew::paintEvent(wxPaintEvent& evt)
 
 void FanControlPopupNew::on_mode_changed(const wxMouseEvent &event)
 {
+    if (FanCardClicks::is_read_only(m_obj)) { return; }
+
     /* go check*/
     if (m_obj && m_obj->is_in_printing())
     {

@@ -197,6 +197,7 @@ TEST_CASE("A printing status reports temperatures, fans, light and speed", "[Ele
     CHECK(print.at("orca_chamber_temp_display") == true);
     // Bytes: 0 part fan (255), 1 aux fan (0), 2 box fan (25.5 rounds to 26).
     CHECK(print.at("fan_gear").get<std::uint32_t>() == (255u | (0u << 8) | (26u << 16)));
+    CHECK(print.at("orca_fan_speeds_read") == true);
     CHECK(print.at("lights_report") == json::parse(R"([{"node":"chamber_light","mode":"on"}])"));
     CHECK(print.at("spd_lvl") == 2); // speed_mode 1
     CHECK(print.at("support_send_to_sd") == true);
@@ -247,6 +248,8 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
     }
     // Said explicitly, so a status without the chamber withdraws a display an earlier connection turned on.
     CHECK(print.at("orca_chamber_temp_display") == false);
+    // Said explicitly too, so the fan cards tell no reading from a stopped fan.
+    CHECK(print.at("orca_fan_speeds_read") == false);
 }
 
 TEST_CASE("The built-in storage is always reported present", "[ElegooCC2Status]")

@@ -48,6 +48,7 @@
 #include <wx/string.h>
 
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <map>
 #include <cstdint>
@@ -963,17 +964,88 @@ TEST_CASE("A printer whose agent supplies no picture keeps its model thumbnail",
     CHECK_FALSE(GUI::MachineInfoPanel::load_printer_picture_image("/nonexistent/printer_picture.png", 160).has_value());
 }
 
+namespace {
+
+// What the two click paths of a fan card did: the toggle, with its warning while printing, and a press passed on to
+// the speed buttons, which warn and send the command themselves.
+struct FanCardClickLog
+{
+    int confirmations = 0;
+    int toggles       = 0;
+    int presses       = 0;
+
+    explicit FanCardClickLog(const GUI::FanCardClicks& clicks)
+    {
+        if (clicks.toggle([this] { ++confirmations; return true; }))
+            ++toggles;
+        clicks.press([this] { ++presses; });
+    }
+};
+
+// The text a read-only card shows for a fan speed DevFan holds (0-255), rounded to tens as the fan popup does.
+wxString reading(const MachineObject& printer, int speed) { return GUI::FanControlNew::reading_text(&printer, int(std::round(speed / 25.5f))); }
+
+} // namespace
+
 TEST_CASE("Fan cards are read-only when the agent offers no fan control", "[DeviceManager]")
 {
-    // Read-only cards have no toggle and no speed buttons, and a click sends no command and opens no dialog.
     ConnectedPrinter p("RUNNING");
     p.agent->offers_fan_control = false;
-    CHECK(GUI::FanControlNew::is_read_only(&p.printer));
+    GUI::FanCardClicks clicks;
+    clicks.set_machine_obj(&p.printer);
+    CHECK(clicks.read_only());
+
+    // Neither click path asks for the warning dialog or goes on to a command.
+    const FanCardClickLog log(clicks);
+    CHECK(log.confirmations == 0);
+    CHECK(log.toggles == 0);
+    CHECK(log.presses == 0);
 }
 
 TEST_CASE("Fan cards stay interactive when the agent offers fan control", "[DeviceManager]")
 {
     ConnectedPrinter p("RUNNING");
-    CHECK_FALSE(GUI::FanControlNew::is_read_only(&p.printer));
-    CHECK_FALSE(GUI::FanControlNew::is_read_only(nullptr));
+    GUI::FanCardClicks clicks;
+    clicks.set_machine_obj(&p.printer);
+    CHECK_FALSE(clicks.read_only());
+
+    const FanCardClickLog log(clicks);
+    CHECK(log.confirmations == 1);
+    CHECK(log.toggles == 1);
+    CHECK(log.presses == 1);
+    // A declined warning stops the toggle, as before.
+    CHECK_FALSE(clicks.toggle([] { return false; }));
+
+    // Without a printer, a network agent or a printer agent the cards stay as they were.
+    CHECK_FALSE(GUI::FanCardClicks::is_read_only(nullptr));
+    MachineObject offline(&p.manager, nullptr, "Offline printer", "SERIAL-0456", "192.0.2.11");
+    CHECK_FALSE(GUI::FanCardClicks::is_read_only(&offline));
+    NetworkAgent no_printer_agent(nullptr, nullptr);
+    MachineObject unbound(&p.manager, &no_printer_agent, "Unbound printer", "SERIAL-0789", "192.0.2.12");
+    CHECK_FALSE(GUI::FanCardClicks::is_read_only(&unbound));
+}
+
+TEST_CASE("A read-only fan card shows a dash until the printer reports its fan speeds", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    p.agent->offers_fan_control = false;
+    const auto receive = [&p](const ElegooCC2Status& status) {
+        const json print = status.push_status().at("print");
+        p.printer.GetConfig()->ParseConfig(print);
+        p.printer.GetFan()->ParseV1_0(print);
+    };
+
+    // A full status without the fans: DevFan holds 0 for each, which is no reading, not a stopped fan.
+    ElegooCC2Status status;
+    status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
+    receive(status);
+    CHECK(reading(p.printer, p.printer.GetFan()->GetCoolingFanSpeed()) == "-");
+    CHECK(reading(p.printer, p.printer.GetFan()->GetBigFan1Speed()) == "-");
+    CHECK(reading(p.printer, p.printer.GetFan()->GetBigFan2Speed()) == "-");
+
+    status.apply_delta(1, {{"fans", {{"fan", {{"speed", 255}}}, {"aux_fan", {{"speed", 0}}}, {"box_fan", {{"speed", 25.5}}}}}});
+    receive(status);
+    CHECK(reading(p.printer, p.printer.GetFan()->GetCoolingFanSpeed()) == "100%");
+    CHECK(reading(p.printer, p.printer.GetFan()->GetBigFan1Speed()) == "0%");
+    CHECK(reading(p.printer, p.printer.GetFan()->GetBigFan2Speed()) == "10%");
 }

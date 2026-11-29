@@ -29,6 +29,10 @@ void DevConfig::ParseConfig(const json& print_json)
     ParseChamberConfig(print_json);
     ParsePrintOptionsConfig(print_json);
     ParseCalibrationConfig(print_json);
+
+    if (print_json.contains("orca_fan_speeds_read")) {
+        m_orca_fan_speeds_read = DevJsonValParser::GetVal<bool>(print_json, "orca_fan_speeds_read");
+    }
 }
 
 void DevConfig::ParseChamberConfig(const json& print_json)

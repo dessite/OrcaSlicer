@@ -342,6 +342,8 @@ json ElegooCC2Status::push_status() const
     }
     if (all_read)
         p["fan_gear"] = gear;
+    // Always said, so the fan cards show no reading until the fans have one, rather than three stopped fans.
+    p["orca_fan_speeds_read"] = all_read;
     // The CC2 has all three fans, so the fan popup shows a card for each.
     p["support_aux_fan"]     = true;
     p["support_chamber_fan"] = true;

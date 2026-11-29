@@ -14,6 +14,7 @@
 #include <wx/checklst.h>
 #include <wx/event.h>
 #include <wx/dc.h>
+#include <functional>
 #include <vector>
 #include <wx/image.h>
 #include <memory>
@@ -133,6 +134,31 @@ private:
 
 
 /*************************************************
+Description:FanCardClicks
+**************************************************/
+// The click handling of a fan card that needs no window. A card is read-only when its printer's agent offers no
+// fan control; a click on it then asks for no warning and passes nothing on, so no command is sent.
+class FanCardClicks
+{
+public:
+    static bool is_read_only(const MachineObject* obj);
+
+    void set_machine_obj(const MachineObject* obj) { m_read_only = is_read_only(obj); }
+    bool read_only() const { return m_read_only; }
+    // A click on the toggle goes ahead once confirm (the warning while printing) agrees.
+    bool toggle(const std::function<bool()>& confirm) const { return !m_read_only && confirm(); }
+    // A press on the card is passed on to the speed buttons.
+    void press(const std::function<void()>& pass_on) const
+    {
+        if (!m_read_only)
+            pass_on();
+    }
+
+private:
+    bool m_read_only{false};
+};
+
+/*************************************************
 Description:FanControlNew
 **************************************************/
 class FanControlNew : public wxWindow
@@ -160,7 +186,7 @@ protected:
     wxBoxSizer *m_sizer_control_bottom{ nullptr };
     wxStaticText *m_static_status_name{nullptr};
     int           m_show_mode{0};// 0 - ctrl, 1 - auto, 2 - off
-    bool          m_read_only{false};
+    FanCardClicks m_clicks;
 
     //Fan and door may use the same mode_id, but they are different, they need to be distinguished by the m_type field
     AirDuctData m_fan_data;
@@ -191,8 +217,11 @@ public:
 
     void msw_rescale();
 
-    // Whether the cards for obj only show fan speeds: its printer agent offers no fan control.
-    static bool is_read_only(const MachineObject* obj);
+    // What a read-only card shows for speed (in tens of percent): a dash while obj has reported no fan speed.
+    static wxString reading_text(const MachineObject* obj, int speed);
+
+private:
+    void update_reading();
 };
 
 wxDECLARE_EVENT(EVT_FANCTRL_SWITCH, wxCommandEvent);
