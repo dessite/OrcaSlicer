@@ -1,6 +1,8 @@
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <optional>
+#include <vector>
 
 #include "DevConfig.h"
 #include "DevUtil.h"
@@ -31,8 +33,13 @@ void DevConfig::ParseConfig(const json& print_json)
     ParseCalibrationConfig(print_json);
 
     if (print_json.contains("orca_fan_speeds_read")) {
-        m_orca_fan_speeds_read = DevJsonValParser::GetVal<bool>(print_json, "orca_fan_speeds_read");
+        m_orca_fan_speeds_read = DevJsonValParser::GetVal<std::vector<bool>>(print_json, "orca_fan_speeds_read");
     }
+}
+
+bool DevConfig::FanSpeedRead(int gear_byte) const
+{
+    return gear_byte < 0 || size_t(gear_byte) >= m_orca_fan_speeds_read.size() || m_orca_fan_speeds_read[gear_byte];
 }
 
 void DevConfig::ParseChamberConfig(const json& print_json)

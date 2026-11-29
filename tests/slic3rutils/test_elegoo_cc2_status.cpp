@@ -197,7 +197,7 @@ TEST_CASE("A printing status reports temperatures, fans, light and speed", "[Ele
     CHECK(print.at("orca_chamber_temp_display") == true);
     // Bytes: 0 part fan (255), 1 aux fan (0), 2 box fan (25.5 rounds to 26).
     CHECK(print.at("fan_gear").get<std::uint32_t>() == (255u | (0u << 8) | (26u << 16)));
-    CHECK(print.at("orca_fan_speeds_read") == true);
+    CHECK(print.at("orca_fan_speeds_read") == json::array({true, true, true}));
     CHECK(print.at("lights_report") == json::parse(R"([{"node":"chamber_light","mode":"on"}])"));
     CHECK(print.at("spd_lvl") == 2); // speed_mode 1
     CHECK(print.at("support_send_to_sd") == true);
@@ -249,7 +249,7 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
     // Said explicitly, so a status without the chamber withdraws a display an earlier connection turned on.
     CHECK(print.at("orca_chamber_temp_display") == false);
     // Said explicitly too, so the fan cards tell no reading from a stopped fan.
-    CHECK(print.at("orca_fan_speeds_read") == false);
+    CHECK(print.at("orca_fan_speeds_read") == json::array({false, false, false}));
 }
 
 TEST_CASE("The built-in storage is always reported present", "[ElegooCC2Status]")
@@ -681,14 +681,18 @@ TEST_CASE("A layer count of zero is not reported", "[ElegooCC2Status]")
     CHECK_FALSE(status.push_status().at("print").contains("total_layer_num"));
 }
 
-TEST_CASE("Fan speeds are reported once all three fans are known", "[ElegooCC2Status]")
+TEST_CASE("Each fan speed is reported as soon as the printer reports it", "[ElegooCC2Status]")
 {
+    // The part and chamber fans' bytes stay 0 and are marked unread, so their cards show no reading rather than a
+    // stopped fan. The controller fan has no card.
     ElegooCC2Status status;
     status.apply_full({{"fans", {{"aux_fan", {{"speed", 10}}}, {"controller_fan", {{"speed", 255}}}}}});
-    CHECK_FALSE(status.push_status().at("print").contains("fan_gear"));
+    CHECK(fan_gear(status) == (10u << 8));
+    CHECK(status.push_status().at("print").at("orca_fan_speeds_read") == json::array({false, true, false}));
 
     status.apply_delta(1, {{"fans", {{"fan", {{"speed", 255}}}, {"box_fan", {{"speed", 0}}}}}});
     CHECK(fan_gear(status) == (255u | (10u << 8) | (0u << 16)));
+    CHECK(status.push_status().at("print").at("orca_fan_speeds_read") == json::array({true, true, true}));
 }
 
 TEST_CASE("A fan speed beyond a byte is clamped and a non-number is not a reading", "[ElegooCC2Status]")
@@ -703,7 +707,8 @@ TEST_CASE("A fan speed beyond a byte is clamped and a non-number is not a readin
     const json speed = GENERATE(json(std::numeric_limits<double>::quiet_NaN()), json(std::numeric_limits<double>::infinity()), json("fast"));
     CAPTURE(speed.dump());
     status.apply_delta(2, {{"fans", {{"fan", {{"speed", speed}}}}}});
-    CHECK_FALSE(status.push_status().at("print").contains("fan_gear"));
+    CHECK(status.push_status().at("print").at("orca_fan_speeds_read") == json::array({false, true, true}));
+    CHECK((fan_gear(status) & 0xFF) == 0);
 }
 
 TEST_CASE("A remaining time is whole minutes rounded up and never negative", "[ElegooCC2Status]")

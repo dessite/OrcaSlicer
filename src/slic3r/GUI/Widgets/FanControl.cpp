@@ -602,16 +602,20 @@ void FanControlNew::set_machine_obj(MachineObject* obj)
         m_fan_operate->set_machine_obj(obj);
 }
 
-wxString FanControlNew::reading_text(const MachineObject* obj, int speed)
+wxString FanControlNew::reading_text(const MachineObject* obj, int part_id, int speed)
 {
-    if (obj && !obj->GetConfig()->FanSpeedsRead())
+    // The fan_gear byte that holds this card's speed, as the popup reads them for the part, aux and chamber fan.
+    const int gear_byte = part_id == AIR_FUN::FAN_COOLING_0_AIRDOOR    ? 0 :
+                          part_id == AIR_FUN::FAN_REMOTE_COOLING_0_IDX ? 1 :
+                          part_id == AIR_FUN::FAN_CHAMBER_0_IDX        ? 2 : -1;
+    if (obj && !obj->GetConfig()->FanSpeedRead(gear_byte))
         return "-";
     return wxString::Format("%d%%", speed * 10);
 }
 
 void FanControlNew::update_reading()
 {
-    const wxString text = reading_text(m_obj, m_current_speed);
+    const wxString text = reading_text(m_obj, m_part_id, m_current_speed);
     if (m_static_status_name->GetLabelText() == text)
         return;
     m_static_status_name->SetLabelText(text);

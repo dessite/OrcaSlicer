@@ -983,7 +983,28 @@ struct FanCardClickLog
 };
 
 // The text a read-only card shows for a fan speed DevFan holds (0-255), rounded to tens as the fan popup does.
-wxString reading(const MachineObject& printer, int speed) { return GUI::FanControlNew::reading_text(&printer, int(std::round(speed / 25.5f))); }
+wxString reading(const MachineObject& printer, AIR_FUN fan, int speed)
+{
+    return GUI::FanControlNew::reading_text(&printer, fan, int(std::round(speed / 25.5f)));
+}
+
+// The texts of the part, auxiliary and chamber fan cards.
+std::vector<wxString> readings(MachineObject& printer)
+{
+    DevFan& fan = *printer.GetFan();
+    return {reading(printer, AIR_FUN::FAN_COOLING_0_AIRDOOR, fan.GetCoolingFanSpeed()),
+            reading(printer, AIR_FUN::FAN_REMOTE_COOLING_0_IDX, fan.GetBigFan1Speed()),
+            reading(printer, AIR_FUN::FAN_CHAMBER_0_IDX, fan.GetBigFan2Speed())};
+}
+
+// What the device manager does with each status push: the config, then the fans.
+void receive(MachineObject& printer, const json& print)
+{
+    printer.GetConfig()->ParseConfig(print);
+    printer.GetFan()->ParseV1_0(print);
+}
+
+using Readings = std::vector<wxString>;
 
 } // namespace
 
@@ -1025,27 +1046,69 @@ TEST_CASE("Fan cards stay interactive when the agent offers fan control", "[Devi
     CHECK_FALSE(GUI::FanCardClicks::is_read_only(&unbound));
 }
 
-TEST_CASE("A read-only fan card shows a dash until the printer reports its fan speeds", "[DeviceManager]")
+TEST_CASE("A read-only fan card shows a dash until the printer reports that fan's speed", "[DeviceManager]")
 {
     ConnectedPrinter p("RUNNING");
     p.agent->offers_fan_control = false;
-    const auto receive = [&p](const ElegooCC2Status& status) {
-        const json print = status.push_status().at("print");
-        p.printer.GetConfig()->ParseConfig(print);
-        p.printer.GetFan()->ParseV1_0(print);
-    };
 
     // A full status without the fans: DevFan holds 0 for each, which is no reading, not a stopped fan.
     ElegooCC2Status status;
     status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
-    receive(status);
-    CHECK(reading(p.printer, p.printer.GetFan()->GetCoolingFanSpeed()) == "-");
-    CHECK(reading(p.printer, p.printer.GetFan()->GetBigFan1Speed()) == "-");
-    CHECK(reading(p.printer, p.printer.GetFan()->GetBigFan2Speed()) == "-");
+    receive(p.printer, status.push_status().at("print"));
+    CHECK(readings(p.printer) == Readings{"-", "-", "-"});
 
-    status.apply_delta(1, {{"fans", {{"fan", {{"speed", 255}}}, {"aux_fan", {{"speed", 0}}}, {"box_fan", {{"speed", 25.5}}}}}});
-    receive(status);
-    CHECK(reading(p.printer, p.printer.GetFan()->GetCoolingFanSpeed()) == "100%");
-    CHECK(reading(p.printer, p.printer.GetFan()->GetBigFan1Speed()) == "0%");
-    CHECK(reading(p.printer, p.printer.GetFan()->GetBigFan2Speed()) == "10%");
+    // Two fans read: their cards show their speeds, the stopped one too; only the chamber fan's card keeps its dash.
+    status.apply_delta(1, {{"fans", {{"fan", {{"speed", 255}}}, {"aux_fan", {{"speed", 0}}}}}});
+    receive(p.printer, status.push_status().at("print"));
+    CHECK(readings(p.printer) == Readings{"100%", "0%", "-"});
+
+    status.apply_delta(2, {{"fans", {{"box_fan", {{"speed", 25.5}}}}}});
+    receive(p.printer, status.push_status().at("print"));
+    CHECK(readings(p.printer) == Readings{"100%", "0%", "10%"});
+}
+
+TEST_CASE("Fan cards show every speed when the printer does not say which fans it has read", "[DeviceManager]")
+{
+    // Every other printer sends no orca_fan_speeds_read; a stopped fan reads 0%, as before.
+    ConnectedPrinter p("RUNNING");
+    p.agent->offers_fan_control = false;
+    CHECK(readings(p.printer) == Readings{"0%", "0%", "0%"});
+
+    receive(p.printer, json{{"fan_gear", 255u | (128u << 16)}});
+    CHECK(readings(p.printer) == Readings{"100%", "0%", "50%"});
+}
+
+TEST_CASE("The fan readings flags end when the printer object is reset for a new connection", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    p.agent->offers_fan_control = false;
+    ElegooCC2Status status;
+    status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
+    receive(p.printer, status.push_status().at("print"));
+    REQUIRE(readings(p.printer) == Readings{"-", "-", "-"});
+
+    // The device manager reuses the object for the next connection, whose status lacks the key.
+    p.printer.reset();
+    receive(p.printer, json{{"fan_gear", 255u}});
+    CHECK(readings(p.printer) == Readings{"100%", "0%", "0%"});
+}
+
+TEST_CASE("A CC2 reconnect whose first full status has no fans shows no fan reading", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    p.agent->offers_fan_control = false;
+    const json idle = {{"machine_status", {{"status", 1}, {"sub_status", 0}}}};
+    auto with_fans  = idle;
+    with_fans["fans"] = {{"fan", {{"speed", 255}}}, {"aux_fan", {{"speed", 0}}}, {"box_fan", {{"speed", 25.5}}}};
+
+    ElegooCC2Status a;
+    a.apply_full(with_fans);
+    receive(p.printer, a.push_status().at("print"));
+    REQUIRE(readings(p.printer) == Readings{"100%", "0%", "10%"});
+
+    // The session reconnects without a reset of the printer object; generation B starts from its own full status.
+    ElegooCC2Status b;
+    b.apply_full(idle);
+    receive(p.printer, b.push_status().at("print"));
+    CHECK(readings(p.printer) == Readings{"-", "-", "-"});
 }

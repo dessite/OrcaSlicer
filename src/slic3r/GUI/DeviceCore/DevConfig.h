@@ -6,6 +6,7 @@
 
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace Slic3r
 {
@@ -32,8 +33,11 @@ public:
     int  GetChamberTempEditMax() const { return m_chamber_temp_edit_max; }
     int  GetChamberTempSwitchHeat() const { return m_chamber_temp_switch_heat; }
 
-    // fans: false while the printer, through an Orca-only key, says it has reported no fan speed yet
-    bool FanSpeedsRead() const { return m_orca_fan_speeds_read.value_or(true); }
+    // fans: false while the printer, through an Orca-only key, says it has reported no speed yet for the fan in byte
+    // gear_byte of fan_gear; true for a printer that does not say.
+    bool FanSpeedRead(int gear_byte) const;
+    // The next connection, possibly another agent's, says it again for itself.
+    void ResetFanSpeedsRead() { m_orca_fan_speeds_read.clear(); }
 
     // print options
     bool SupportFirstLayerInspect() const { return m_support_first_layer_inspect; }
@@ -73,7 +77,7 @@ private:
     int  m_chamber_temp_switch_heat = std::numeric_limits<int>::max(); /* the min temp to start heating, default to max */
 
     // fans
-    std::optional<bool> m_orca_fan_speeds_read;
+    std::vector<bool> m_orca_fan_speeds_read; // by fan_gear byte
 
     // print options
     bool m_support_first_layer_inspect = false;

@@ -217,8 +217,9 @@ public:
 
     void msw_rescale();
 
-    // What a read-only card shows for speed (in tens of percent): a dash while obj has reported no fan speed.
-    static wxString reading_text(const MachineObject* obj, int speed);
+    // What a read-only card for fan part_id shows for speed (in tens of percent): a dash while obj has reported no
+    // speed for that fan.
+    static wxString reading_text(const MachineObject* obj, int part_id, int speed);
 
 private:
     void update_reading();

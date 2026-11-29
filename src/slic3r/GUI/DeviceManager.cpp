@@ -2635,8 +2635,10 @@ void MachineObject::reset()
     m_push_count = 0;
     m_full_msg_count = 0;
     m_filament_snapshot_ready = false;
-    if (m_config)
+    if (m_config) {
         m_config->ResetExplicitChamberTempDisplay();
+        m_config->ResetFanSpeedsRead();
+    }
     is_220V_voltage = false;
     get_version_retry = 0;
     camera_recording = false;
