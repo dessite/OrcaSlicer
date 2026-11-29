@@ -486,6 +486,9 @@ public:
     // Whether the Device page offers firmware updates and release notes for this agent.
     virtual bool supports_firmware_update() const { return true; }
 
+    // Whether the Device page's fan cards may change fan speeds for this agent; false shows them read-only.
+    virtual bool supports_fan_control() const { return true; }
+
     // Path to an optional printer picture image file for the Update page.
     virtual std::optional<std::string> display_picture() const { return std::nullopt; }
 };

@@ -1,4 +1,5 @@
 #include "slic3r/Utils/ElegooCC2Status.hpp"
+#include "slic3r/GUI/DeviceCore/DevFan.h"
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -207,6 +208,30 @@ TEST_CASE("A printing status reports temperatures, fans, light and speed", "[Ele
     const json next = status.push_status().at("print");
     CHECK(next.at("lights_report").at(0).at("mode") == "off");
     CHECK((next.at("fan_gear").get<std::uint32_t>() & 0xFF) == 255); // clamped
+}
+
+TEST_CASE("A CC2 status announces its auxiliary and chamber fans", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+
+    const json print = status.push_status().at("print");
+    CHECK(print.at("support_aux_fan") == true);
+    CHECK(print.at("support_chamber_fan") == true);
+
+    // The Device tab's fan popup makes one card per part DevFan lists: part, auxiliary and chamber fan.
+    DevFan fan(nullptr);
+    fan.ParseV1_0(print);
+    fan.ParseV2_0(print);
+    fan.converse_to_duct(true, fan.GetSupportAuxFanData(), fan.GetSupportChamberFan());
+    std::vector<int> cards;
+    for (const AirParts& part : fan.GetAirDuctData().parts)
+        cards.push_back(part.id);
+    CHECK(cards == std::vector<int>{int(AIR_FUN::FAN_COOLING_0_AIRDOOR), int(AIR_FUN::FAN_REMOTE_COOLING_0_IDX),
+                                    int(AIR_FUN::FAN_CHAMBER_0_IDX)});
+    CHECK(fan.GetCoolingFanSpeed() == 255);
+    CHECK(fan.GetBigFan1Speed() == 0);
+    CHECK(fan.GetBigFan2Speed() == 26);
 }
 
 TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")

@@ -27,6 +27,7 @@
 #include <slic3r/GUI/DeviceCore/DevStorage.h>
 #include <slic3r/GUI/DeviceManager.hpp>
 #include <slic3r/GUI/UpgradePanel.hpp>
+#include <slic3r/GUI/Widgets/FanControl.hpp>
 #include <slic3r/GUI/Mcp/McpTools.hpp>
 #include <slic3r/GUI/Operations/Outcome.hpp>
 #include <slic3r/GUI/Operations/PrinterOps.hpp>
@@ -99,6 +100,8 @@ public:
         return send_message(std::move(dev_id), std::move(json_str), qos, flag);
     }
 
+    bool supports_fan_control() const override { return offers_fan_control && OrcaPrinterAgent::supports_fan_control(); }
+
     int connect_printer(const PrinterConnectionParams& params) override
     {
         connected_ca_file = params.ca_file;
@@ -115,6 +118,7 @@ public:
     json published_message;
     std::string connected_ca_file;
     int reply = 0; // what a send returns: 0 when the printer took the message
+    bool offers_fan_control = true; // false stands in for an agent without fan control, such as the CC2's
     int selections{0};
 
 private:
@@ -957,4 +961,19 @@ TEST_CASE("A printer whose agent supplies no picture keeps its model thumbnail",
     CHECK(source.fallback_resource == p.printer.get_printer_thumbnail_img_str() + "_png");
     CHECK_FALSE(GUI::MachineInfoPanel::load_printer_picture_image("", 160).has_value());
     CHECK_FALSE(GUI::MachineInfoPanel::load_printer_picture_image("/nonexistent/printer_picture.png", 160).has_value());
+}
+
+TEST_CASE("Fan cards are read-only when the agent offers no fan control", "[DeviceManager]")
+{
+    // Read-only cards have no toggle and no speed buttons, and a click sends no command and opens no dialog.
+    ConnectedPrinter p("RUNNING");
+    p.agent->offers_fan_control = false;
+    CHECK(GUI::FanControlNew::is_read_only(&p.printer));
+}
+
+TEST_CASE("Fan cards stay interactive when the agent offers fan control", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    CHECK_FALSE(GUI::FanControlNew::is_read_only(&p.printer));
+    CHECK_FALSE(GUI::FanControlNew::is_read_only(nullptr));
 }

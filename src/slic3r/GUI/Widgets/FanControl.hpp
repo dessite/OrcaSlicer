@@ -160,6 +160,7 @@ protected:
     wxBoxSizer *m_sizer_control_bottom{ nullptr };
     wxStaticText *m_static_status_name{nullptr};
     int           m_show_mode{0};// 0 - ctrl, 1 - auto, 2 - off
+    bool          m_read_only{false};
 
     //Fan and door may use the same mode_id, but they are different, they need to be distinguished by the m_type field
     AirDuctData m_fan_data;
@@ -189,6 +190,9 @@ public:
     void on_mode_change(wxMouseEvent& event);
 
     void msw_rescale();
+
+    // Whether the cards for obj only show fan speeds: its printer agent offers no fan control.
+    static bool is_read_only(const MachineObject* obj);
 };
 
 wxDECLARE_EVENT(EVT_FANCTRL_SWITCH, wxCommandEvent);

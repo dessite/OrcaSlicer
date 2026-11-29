@@ -21,7 +21,10 @@
 #include <wx/panel.h>
 #include "slic3r/GUI/SelectMachine.hpp"
 #include "slic3r/GUI/DeviceCore/DevConfigUtil.h"
+#include "slic3r/Utils/IPrinterAgent.hpp"
+#include "slic3r/Utils/NetworkAgent.hpp"
 #include <map>
+#include <memory>
 #include <wx/simplebook.h>
 #include <wx/dcgraph.h>
 #include <wx/string.h>
@@ -444,6 +447,7 @@ FanControlNew::FanControlNew(wxWindow *parent, const AirDuctData &fan_data, int 
 
 void FanControlNew::on_left_down(wxMouseEvent& evt)
 {
+    if (m_read_only) return;
     //auto mouse_pos = GetParent()->ClientToScreen(evt.GetPosition());
     //auto tag_pos = m_fan_operate->ScreenToClient(mouse_pos);
     //evt.SetPosition(tag_pos);
@@ -501,6 +505,7 @@ bool FanControlNew::check_printing_state()
 
 void FanControlNew::on_swith_fan(wxMouseEvent& evt)
 {
+    if (m_read_only) return;
     if (!check_printing_state()) {
         return;
     }
@@ -533,6 +538,15 @@ void FanControlNew::on_swith_fan(bool on)
 
 void FanControlNew::update_mode()
 {
+    if (m_read_only) {
+        m_static_status_name->SetLabelText(wxString::Format("%d%%", m_current_speed * 10));
+        m_static_status_name->Show();
+        m_switch_button->Hide();
+        m_fan_operate->Hide();
+        Layout(); // the label resized itself to its text
+        return;
+    }
+
     int cur_mode = m_mode_id;
     if (cur_mode < 0) {
         m_static_status_name->Hide();
@@ -570,8 +584,16 @@ void FanControlNew::set_machine_obj(MachineObject* obj)
 {
     m_update_already = true;
     m_obj = obj;
+    m_read_only = is_read_only(obj);
     if (m_fan_operate)
         m_fan_operate->set_machine_obj(obj);
+}
+
+bool FanControlNew::is_read_only(const MachineObject* obj)
+{
+    NetworkAgent* network = obj ? obj->get_agent() : nullptr;
+    const std::shared_ptr<IPrinterAgent> agent = network ? network->get_printer_agent() : nullptr;
+    return agent && !agent->supports_fan_control();
 }
 
 void FanControlNew::set_name(wxString name)
@@ -625,6 +647,8 @@ void FanControlNew::set_fan_speed_percent(int speed)
         } else {
             on_swith_fan(true);
         }
+        if (m_read_only)
+            update_mode();
     }
 }
 

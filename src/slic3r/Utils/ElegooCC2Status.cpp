@@ -342,6 +342,9 @@ json ElegooCC2Status::push_status() const
     }
     if (all_read)
         p["fan_gear"] = gear;
+    // The CC2 has all three fans, so the fan popup shows a card for each.
+    p["support_aux_fan"]     = true;
+    p["support_chamber_fan"] = true;
 
     if (const std::optional<int> led = int_at(m_status, {"led", "status"}))
         p["lights_report"] = json::array({{{"node", "chamber_light"}, {"mode", *led != 0 ? "on" : "off"}}});
