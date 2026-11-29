@@ -589,6 +589,13 @@ void FanControlNew::set_machine_obj(MachineObject* obj)
         m_static_status_name->Show(read_only);
         m_switch_button->Show(!read_only);
         m_fan_operate->Show(!read_only);
+        // A reading takes the title's colour, so the dark mode pass, here and when the popup shows, maps both alike.
+        if (read_only) {
+            m_static_status_name->SetForegroundColour(m_static_name->GetForegroundColour());
+        } else {
+            m_static_status_name->SetForegroundColour(wxColour("#009688"));
+            wxGetApp().UpdateDarkUI(m_static_status_name);
+        }
         Layout();
     }
     if (m_fan_operate)
