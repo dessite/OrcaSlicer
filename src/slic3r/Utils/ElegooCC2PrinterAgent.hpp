@@ -191,6 +191,7 @@ public:
     // GUI thread: the MJPEG stream at the preset host while a session runs with use_printer_agents on.
     CameraStreamMode get_camera_stream_mode() const override;
     std::string get_camera_url() const override;
+    bool camera_autoplay() const override { return !get_camera_url().empty(); }
     // The CANVAS units of the last filament read at use_printer_agents on that returned true; nullopt after any other
     // read. Without the application (unit tests) a parsed read counts as that success.
     std::optional<std::vector<CanvasUnit>> dialog_canvas() const;

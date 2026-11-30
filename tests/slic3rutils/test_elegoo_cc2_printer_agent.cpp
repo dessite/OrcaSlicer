@@ -1744,6 +1744,27 @@ TEST_CASE("With the flag on the CC2 offers its camera stream from the preset hos
     CHECK(rig.agent->get_camera_url().empty());
 }
 
+TEST_CASE("The CC2 starts its camera preview by itself only while it offers the stream", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    CHECK_FALSE(rig.agent->camera_autoplay());
+
+    *rig.flag = false;
+    REQUIRE(rig.connect());
+    CHECK_FALSE(rig.agent->camera_autoplay());
+
+    *rig.flag = true;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    CHECK(rig.agent->camera_autoplay());
+    *rig.flag = false;
+    CHECK_FALSE(rig.agent->camera_autoplay());
+    *rig.flag = true;
+
+    rig.finish();
+    CHECK_FALSE(rig.agent->camera_autoplay());
+}
+
 TEST_CASE("A camera URL from the printer never changes the host", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;

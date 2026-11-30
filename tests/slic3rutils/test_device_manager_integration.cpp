@@ -26,6 +26,7 @@
 #include <slic3r/GUI/DeviceCore/DevFirmware.h>
 #include <slic3r/GUI/DeviceCore/DevStorage.h>
 #include <slic3r/GUI/DeviceManager.hpp>
+#include <slic3r/GUI/MediaPlayCtrl.h>
 #include <slic3r/GUI/UpgradePanel.hpp>
 #include <slic3r/GUI/Widgets/FanControl.hpp>
 #include <slic3r/GUI/Mcp/McpTools.hpp>
@@ -35,6 +36,7 @@
 #include <libslic3r/Utils.hpp>
 #include <boost/filesystem/path.hpp>
 #include "catch2/catch_message.hpp"
+#include "slic3r/Utils/BBLPrinterAgent.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/CloudProvider.hpp"
 #include "slic3r/Utils/ElegooCC2Status.hpp"
@@ -102,6 +104,7 @@ public:
     }
 
     bool supports_fan_control() const override { return offers_fan_control && OrcaPrinterAgent::supports_fan_control(); }
+    bool camera_autoplay() const override { return autoplays_camera || OrcaPrinterAgent::camera_autoplay(); }
 
     int connect_printer(const PrinterConnectionParams& params) override
     {
@@ -120,6 +123,7 @@ public:
     std::string connected_ca_file;
     int reply = 0; // what a send returns: 0 when the printer took the message
     bool offers_fan_control = true; // false stands in for an agent without fan control, such as the CC2's
+    bool autoplays_camera = false;  // true stands in for an agent that opts in to camera autoplay, such as the CC2
     int selections{0};
 
 private:
@@ -949,6 +953,40 @@ TEST_CASE("A printer whose agent offers firmware updates keeps the update contro
     const auto info = GUI::MachineInfoPanel::firmware_update_info(p.agent->supports_firmware_update(), p.printer);
     CHECK(info.show_controls);
     CHECK(info.current_version_text == "01.06.01.00(Latest version)");
+}
+
+TEST_CASE("An agent that opts in to camera autoplay starts the preview when the Device tab shows", "[DeviceManager]")
+{
+    TestPrinterAgent agent("integration-agent");
+    agent.autoplays_camera = true;
+    CHECK(GUI::MediaPlayCtrl::autoplay_due(&agent, false, 0));
+    // A refused connection is retried a few times (Stop() spaces the attempts out), then left to the user.
+    CHECK(GUI::MediaPlayCtrl::autoplay_due(&agent, false, 2));
+    CHECK_FALSE(GUI::MediaPlayCtrl::autoplay_due(&agent, false, 3));
+    // A preview the user stopped stays stopped.
+    CHECK_FALSE(GUI::MediaPlayCtrl::autoplay_due(&agent, true, 0));
+}
+
+TEST_CASE("Agents without the opt-in keep the manual start", "[DeviceManager]")
+{
+    TestPrinterAgent orca("integration-agent");
+    const BBLPrinterAgent bbl;
+    CHECK_FALSE(orca.camera_autoplay());
+    CHECK_FALSE(bbl.camera_autoplay());
+    CHECK_FALSE(GUI::MediaPlayCtrl::autoplay_due(&orca, false, 0));
+    CHECK_FALSE(GUI::MediaPlayCtrl::autoplay_due(&bbl, false, 0));
+    CHECK_FALSE(GUI::MediaPlayCtrl::autoplay_due(nullptr, false, 0));
+}
+
+TEST_CASE("A click on the video area toggles play only with the opt-in", "[DeviceManager]")
+{
+    TestPrinterAgent agent("integration-agent");
+    const BBLPrinterAgent bbl;
+    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(&agent));
+    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(&bbl));
+    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(nullptr));
+    agent.autoplays_camera = true;
+    CHECK(GUI::MediaPlayCtrl::click_toggles_play(&agent));
 }
 
 TEST_CASE("A printer whose agent supplies no picture keeps its model thumbnail", "[DeviceManager]")

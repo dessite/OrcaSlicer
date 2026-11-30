@@ -489,6 +489,9 @@ public:
     // Whether the Device page's fan cards may change fan speeds for this agent; false shows them read-only.
     virtual bool supports_fan_control() const { return true; }
 
+    // Whether the Device page starts this agent's camera preview by itself and a click on the video plays or stops it.
+    virtual bool camera_autoplay() const { return false; }
+
     // Path to an optional printer picture image file for the Update page.
     virtual std::optional<std::string> display_picture() const { return std::nullopt; }
 };

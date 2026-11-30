@@ -67,6 +67,13 @@ public:
 
     void jump_to_play();
 
+    // Whether a refresh starts the preview by itself: only for an agent that opts in to camera autoplay, until the
+    // user stops it, and for at most three attempts in a row (Stop() spaces out the ones after a refused connection).
+    static bool autoplay_due(const IPrinterAgent* agent, bool user_stopped, int failed_attempts);
+
+    // Whether a click on the video area plays or stops the preview: only for an agent that opts in to camera autoplay.
+    static bool click_toggles_play(const IPrinterAgent* agent);
+
 protected:
     void onStateChanged(wxMediaEvent & event);
 
@@ -94,6 +101,7 @@ private:
     static bool get_stream_url(std::string *url = nullptr);
 
     CameraStreamMode current_mode() const;
+    static std::shared_ptr<IPrinterAgent> printer_agent();
     void set_active_media_controller(CameraStreamMode mode);
 
 private:

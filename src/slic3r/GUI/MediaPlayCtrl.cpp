@@ -135,6 +135,11 @@ MediaPlayCtrl::MediaPlayCtrl(wxWindow *parent, wxMediaCtrl3 *media_ctrl, const w
     });
 
     m_button_play->Bind(wxEVT_COMMAND_BUTTON_CLICKED, [this](auto &e) { TogglePlay(); });
+    m_media_ctrl->Bind(wxEVT_LEFT_UP, [this](wxMouseEvent &e) {
+        e.Skip();
+        if (IsEnabled() && click_toggles_play(printer_agent().get()))
+            TogglePlay();
+    });
     m_button_play->Bind(wxEVT_RIGHT_UP, [this](auto & e) {
         if (m_active_media_controller)
             m_active_media_controller->Play();
@@ -229,6 +234,19 @@ void MediaPlayCtrl::set_active_media_controller(CameraStreamMode mode)
         break;
     }
 }
+
+std::shared_ptr<IPrinterAgent> MediaPlayCtrl::printer_agent()
+{
+    auto agent = wxGetApp().getAgent();
+    return agent ? agent->get_printer_agent() : nullptr;
+}
+
+bool MediaPlayCtrl::autoplay_due(const IPrinterAgent* agent, bool user_stopped, int failed_attempts)
+{
+    return agent && agent->camera_autoplay() && !user_stopped && failed_attempts < 3;
+}
+
+bool MediaPlayCtrl::click_toggles_play(const IPrinterAgent* agent) { return agent && agent->camera_autoplay(); }
 
 CameraStreamMode MediaPlayCtrl::current_mode() const
 {
@@ -333,19 +351,21 @@ void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
     }
 
     m_machine = machine;
-    if (!changed)
-        return;
-
-    // A genuine target switch is not a stream failure and should clear the
-    // manual-stop state before the new target is allowed to play.
-    m_web_user_stopped = false;
-    if (uses_local_camera_url) {
-        m_failed_code = 0;
-        m_failed_retry = 0;
-        m_next_retry = wxDateTime();
+    if (changed) {
+        // A genuine target switch is not a stream failure and should clear the
+        // manual-stop state before the new target is allowed to play.
+        m_web_user_stopped = false;
+        if (uses_local_camera_url) {
+            m_failed_code = 0;
+            m_failed_retry = 0;
+            m_next_retry = wxDateTime();
+        }
+        if (m_last_state != MEDIASTATE_IDLE)
+            Stop(" ");
     }
-    if (m_last_state != MEDIASTATE_IDLE)
-        Stop(" ");
+    // Play() keeps its own guards: on screen, idle, and past the back-off after a failure.
+    if (uses_local_camera_url && IsEnabled() && autoplay_due(printer_agent().get(), m_web_user_stopped, m_failed_retry))
+        Play();
 }
 
 wxString hide_id_middle_string(wxString const &str, size_t offset = 0, size_t length = -1)
@@ -982,8 +1002,10 @@ void MediaPlayCtrl::on_show_hide(wxShowEvent &evt)
     evt.Skip();
     if (m_isBeingDeleted) return;
     m_failed_retry = 0;
-    if (!IsShownOnScreen())
+    if (!IsShownOnScreen()) {
+        m_web_user_stopped = false; // a manual stop lasts until the view is left
         Stop();
+    }
     else
         update_idle_image(); // before the first refresh, which waits for the printer to connect
 }
