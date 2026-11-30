@@ -626,6 +626,9 @@ void AMSControl::ClearAms() {
     m_sizer_prv_left->Clear();
     m_item_ids = { {}, {} };
     pair_id.clear();
+    // The AMS items that drew the last path are gone, and the new ones draw none.
+    m_last_ams_id.clear();
+    m_last_tray_id.clear();
 }
 
 void AMSControl::CreateAmsDoubleNozzle(const std::string &series_name, const std::string &printer_type)
@@ -1516,8 +1519,23 @@ void AMSControl::SetExtruder(bool on_off, int nozzle_id, std::string ams_id, std
     }
 }
 
+// An empty ams_id is the slot a single-extruder printer reports when no slot is loaded (tray_now 255,
+// see ExtderSystemParser::ParseV1_0). With no filament in the toolhead either, nothing should be drawn,
+// so clear the path drawn last instead of returning on the unknown id and leaving it on screen.
+// That matters when "no slot" and "no filament" arrive in one status update. Bambu printers pass
+// through "old slot, no filament" first, which already clears that path, so for them this repeats a
+// clear that has happened. A printer switch or an AMS rebuild forgets the last AMS (ClearAms); a
+// reconnect that keeps the AMS items keeps it, so a path left from before the reconnect is cleared.
+// The condition is deliberately limited to an empty ams_id: ParseV2_0 (two extruders) reports an
+// empty slot as "255" and shares m_last_ams_id, so redirecting it could clear the other extruder's path.
+std::string AMSControl::path_ams_id(const std::string& ams_id, AMSPassRoadSTEP step, const std::string& last_ams_id)
+{
+    return ams_id.empty() && step == AMSPassRoadSTEP::AMS_ROAD_STEP_NONE ? last_ams_id : ams_id;
+}
+
 void AMSControl::SetAmsStep(std::string ams_id, std::string canid, AMSPassRoadType type, AMSPassRoadSTEP step)
 {
+    ams_id = path_ams_id(ams_id, step, m_last_ams_id);
     AmsItem* ams = nullptr;
     auto amsit = m_ams_item_list.find(ams_id);
     bool in_same_page = false;

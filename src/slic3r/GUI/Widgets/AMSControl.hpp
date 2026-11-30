@@ -209,6 +209,8 @@ public:
     //void AddExtraAms(std::vector<AMSinfo>single_info);
     void SetExtruder(bool on_off, int nozzle_id, std::string ams_id, std::string slot_id);
     void SetAmsStep(std::string ams_id, std::string canid, AMSPassRoadType type, AMSPassRoadSTEP step);
+    // The AMS whose filament path a SetAmsStep(ams_id, ..., step) call draws or clears.
+    static std::string path_ams_id(const std::string& ams_id, AMSPassRoadSTEP step, const std::string& last_ams_id);
     void SwitchAms(std::string ams_id);
 
     void msw_rescale();
