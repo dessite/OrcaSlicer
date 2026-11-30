@@ -258,6 +258,14 @@ change of job, so no guarded command is sent and no Print or Send decides on the
 status arrives; the Device tab keeps showing the last status meanwhile. A full status answer without a
 valid `machine_status.status` fails the read that asked for it.
 
+**Activities outside a print.** Filament loading (status 3) and unloading (4) from the printer's panel, bed
+leveling (5), PID calibration (6), the resonance test (7), the self-check (8), a firmware update (9), homing (10),
+extruder loading or unloading (13) and any status this code does not know show as RUNNING with an existing Bambu
+stage where one fits (Filament loading or unloading, Heating nozzle, Auto bed leveling, Vibration compensation,
+Homing toolhead) and none otherwise. They show no job: the status sends zero progress, time and layer and an empty
+file name, because `MachineObject` would otherwise keep the last print's, which the printer still reports. Such a
+status releases the FINISH latch, so the return to status 1 shows idle. `start_allowed()` refuses them all.
+
 **CANVAS during a print.** The CANVAS info lives in the merged status: the 2005 read at connect, then the
 deltas, which carry `canvas_info.active_tray_id` and, with a change of trays, the whole `canvas_list`. A full
 status has no `canvas_info`, so it keeps the last one, and a resync after a gap reads 2005 once more. A delta

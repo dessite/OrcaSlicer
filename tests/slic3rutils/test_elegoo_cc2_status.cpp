@@ -477,9 +477,9 @@ TEST_CASE("A disconnect forgets a finished print", "[ElegooCC2Status]")
     CHECK(status.push_status().at("print").at("subtask_name") == "");
 }
 
-TEST_CASE("FileSending, update and unknown states do not allow a start", "[ElegooCC2Status]")
+TEST_CASE("FileSending, initialization and video composing read as idle and do not allow a start", "[ElegooCC2Status]")
 {
-    const int status_code = GENERATE(0, 11, 12, 99);
+    const int status_code = GENERATE(0, 11, 12);
     CAPTURE(status_code);
 
     ElegooCC2Status status;
@@ -1033,4 +1033,212 @@ TEST_CASE("The version answer needs a firmware version", "[ElegooCC2Status]")
     CHECK_FALSE(info.at("module").at(0).contains("sn"));
 
     CHECK_THROWS_AS(ElegooCC2Status::version_info("", "Centauri Carbon 2"), std::invalid_argument);
+}
+
+namespace {
+
+// The full status at connect before the load and unload below (sniff.log of 2026-11-30, 1002 id 4): idle, no filament
+// in the toolhead.
+json idle_before_load()
+{
+    json result = result_of(IDLE_1002);
+    result["gcode_move"]["x"] = 52.5;
+    result["gcode_move"]["y"] = 264.0;
+    return result;
+}
+
+// A filament load and an unload started from the printer's panel (diagnostics/filament-load-20261130/sniff.log,
+// 2026-11-30 10:06-10:15): the 6000 deltas that carry the status, the sub status, the filament sensor or the CANVAS
+// (the others carry temperatures, fans and positions). The recorded ids are in the comments; the tests number the
+// deltas in order, since the frames left out would otherwise read as gaps. The CANVAS lists are the recorded trays
+// without their filament codes.
+struct RecordedDelta
+{
+    int id;
+    json result;
+    int stage; // stg_cur after it, -1 for none
+};
+
+std::vector<RecordedDelta> recorded_load()
+{
+    json loaded = delta_tray(1);
+    loaded["gcode_move"] = {{"extruder", 25.0}, {"speed", 150}};
+    return {
+        {1724, {{"machine_status", {{"status", 3}}}}, 24},
+        {1725, delta_sub(1150), 24},
+        {1726, delta_sub(1151), 24},
+        {1727, delta_sub(1045), 7}, // the nozzle heats to 140 °C
+        {1750, delta_sub(1066), 24},
+        {1751, delta_sub(1045), 7}, // then to 230 °C
+        {1783, delta_sub(1066), 24},
+        {1784, delta_sub(1152), 24},
+        {1785, delta_sub(1153), 24},
+        {1786, delta_sub(1154), 24},
+        {1787, delta_sub(1155), 24},
+        {1790, {{"extruder", {{"filament_detected", 1}, {"temperature", 232}}}}, 24},
+        {1791, loaded, 24},
+        {1795, delta_sub(1156), 24},
+        {1808, delta_sub(1157), 24},
+        {1809, machine_status(1, 0), -1},
+    };
+}
+
+std::vector<RecordedDelta> recorded_unload()
+{
+    json unloaded = delta_tray(-1);
+    unloaded["extruder"]   = {{"filament_detected", 0}, {"temperature", 250}};
+    unloaded["gcode_move"] = {{"extruder", 15.0}, {"speed", 3000}};
+    return {
+        {1837, {{"machine_status", {{"status", 4}}}}, 22},
+        {1838, delta_sub(1160), 22},
+        {1839, delta_sub(1161), 22},
+        {1840, delta_sub(1045), 7},
+        {1862, delta_sub(1066), 22},
+        {1863, delta_sub(1162), 22},
+        {1864, delta_sub(1163), 22},
+        {1875, delta_sub(1164), 22},
+        {1877, unloaded, 22}, // tray 1 leaves the toolhead (status 2 -> 1) and the sensor reads no filament
+        {1878, delta_sub(1165), 22},
+        {1879, machine_status(1, 0), -1},
+    };
+}
+
+// Replays deltas after the ones already applied, checking each against its expected stage.
+void replay(ElegooCC2Status& status, int& next_id, const std::vector<RecordedDelta>& deltas)
+{
+    for (const RecordedDelta& delta : deltas) {
+        CAPTURE(delta.id, delta.result.dump());
+        REQUIRE(status.apply_delta(next_id++, delta.result) == Delta::Applied);
+        const json print = status.push_status().at("print");
+        const bool busy  = delta.stage >= 0;
+        CHECK(print.at("gcode_state") == (busy ? "RUNNING" : "IDLE"));
+        CHECK(stage_of(status) == delta.stage);
+        CHECK(status.start_allowed() == !busy);
+        if (busy) {
+            // No job: no file name, no progress, no layers.
+            CHECK(print.at("subtask_name") == "");
+            CHECK(print.at("mc_percent") == 0);
+            CHECK_FALSE(print.contains("job_id"));
+            CHECK_FALSE(print.contains("total_layer_num"));
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("A filament load and an unload from the recording show the printer busy with the right stage", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(idle_before_load());
+    status.apply_canvas(canvas_info(-1));
+    int next_id = 1;
+
+    replay(status, next_id, recorded_load());
+    CHECK(status.push_status().at("print").at("ams").at("tray_now") == "1");
+    replay(status, next_id, recorded_unload());
+}
+
+TEST_CASE("After the recorded unload the CANVAS view shows no filament loaded", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(idle_before_load());
+    status.apply_canvas(canvas_info(-1));
+    int next_id = 1;
+    replay(status, next_id, recorded_load());
+    replay(status, next_id, recorded_unload());
+
+    const json print = status.push_status().at("print");
+    CHECK(print.at("ams").at("tray_now") == "255");
+    CHECK(print.at("hw_switch_state") == 0);
+    const json& trays = status.canvas_result().at("canvas_info").at("canvas_list").at(0).at("tray_list");
+    for (const json& tray : trays)
+        CHECK(tray.at("status") == 1);
+}
+
+TEST_CASE("Bed leveling outside a print shows leveling", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", 5}}}});
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(stage_of(status) == 1); // Auto bed leveling
+    status.apply_delta(2, delta_sub(2901));
+    CHECK(stage_of(status) == 1);
+    status.apply_delta(3, delta_sub(2902));
+    CHECK(stage_of(status) == 1);
+    status.apply_delta(4, machine_status(1, 0));
+    CHECK(status.gcode_state() == GcodeState::Idle);
+    CHECK(stage_of(status) == -1);
+}
+
+TEST_CASE("PID calibration, resonance test, self-check and firmware update show the printer busy", "[ElegooCC2Status]")
+{
+    const auto [status_code, sub_status, stage] = GENERATE(table<int, int, int>({
+        {6, 1503, -1}, // PID calibration: no Bambu stage fits
+        {7, 5934, 3},  // resonance test: Vibration compensation
+        {8, 1503, -1}, // self-check, its PID step
+        {8, 5934, 3},  // self-check, its resonance step
+        {8, 2901, 1},  // self-check, its bed leveling step
+        {9, 2061, -1}, // firmware update: no Bambu stage fits
+        {9, 2075, -1}, // a failed update is not printing
+        {10, 2801, 13}, // homing: Homing toolhead
+        {13, 1061, 24}, // extruder loading
+        {13, 1062, 22}, // extruder unloading
+    }));
+    CAPTURE(status_code, sub_status);
+
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, machine_status(status_code, sub_status));
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(stage_of(status) == stage);
+    CHECK(status.push_status().at("print").at("subtask_name") == "");
+}
+
+TEST_CASE("An unknown status shows busy, not idle", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, machine_status(99, 0));
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(stage_of(status) == -1);
+    CHECK_FALSE(status.start_allowed());
+}
+
+TEST_CASE("None of these allows a print to start", "[ElegooCC2Status]")
+{
+    const int status_code = GENERATE(3, 4, 5, 6, 7, 8, 9, 10, 13, 99);
+    CAPTURE(status_code);
+
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, machine_status(status_code, 0));
+    CHECK_FALSE(status.start_allowed());
+}
+
+TEST_CASE("Returning to status 1 shows idle, not the print before the activity", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.set_total_layers(PRINT_UUID, 45);
+    for (const Frame& frame : END_OF_PRINT)
+        apply_frame(status, frame.text);
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+
+    // A load after the print: the printer still reports the print's progress (100) and last layer (45).
+    status.apply_delta(63175, {{"machine_status", {{"status", 3}}}});
+    json print = status.push_status().at("print");
+    CHECK(print.at("gcode_state") == "RUNNING");
+    CHECK(print.at("subtask_name") == "");
+    CHECK(print.at("mc_percent") == 0);
+    CHECK(print.at("layer_num") == 0);
+    CHECK_FALSE(print.contains("total_layer_num"));
+    CHECK(stage_of(status) == 24);
+
+    status.apply_delta(63176, machine_status(1, 0));
+    print = status.push_status().at("print");
+    CHECK(print.at("gcode_state") == "IDLE");
+    CHECK(print.at("subtask_name") == "");
+    CHECK(stage_of(status) == -1);
+    CHECK(status.start_allowed());
 }
