@@ -3469,6 +3469,12 @@ TEST_CASE("The CC2 agent offers no fan control", "[ElegooCC2PrinterAgent]")
     CHECK_FALSE(agent.supports_fan_control());
 }
 
+TEST_CASE("The CC2 agent clears the filament path its one-status unload leaves", "[ElegooCC2PrinterAgent]")
+{
+    ElegooCC2PrinterAgent agent("");
+    CHECK(agent.clears_filament_path_without_tray());
+}
+
 TEST_CASE("The CC2 printer type resolves to its own picture", "[ElegooCC2PrinterAgent]")
 {
     const boost::filesystem::path profiles(PROFILES_DIR);

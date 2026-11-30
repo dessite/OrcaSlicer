@@ -148,6 +148,8 @@ protected:
     std::string m_last_tray_id = "";
 
 public:
+    // The AMS of the last filament path step set, "" before any.
+    const std::string& GetLastAmsId() const { return m_last_ams_id; }
     std::string GetCurentAms();
     std::string GetCurentShowAms(AMSPanelPos pos = AMSPanelPos::RIGHT_PANEL);
     std::string GetCurrentCan(std::string amsid);

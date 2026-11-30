@@ -72,6 +72,7 @@ class StepIndicator;
 namespace Slic3r {
 
 class DevExtderSystem;
+class IPrinterAgent;
 
 namespace GUI {
 
@@ -833,6 +834,10 @@ protected:
 
 public:
     void update_error_message();
+
+    // The AMS whose filament path an extruder without filament clears: the one its slot names or, when the printer
+    // reports no slot and the agent opts in (IPrinterAgent::clears_filament_path_without_tray), the one drawn last.
+    static std::string unloaded_path_ams(const IPrinterAgent* agent, const std::string& slot_ams_id, const std::string& drawn_ams_id);
 
 public:
     StatusPanel(wxWindow *      parent,

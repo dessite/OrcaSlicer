@@ -492,6 +492,10 @@ public:
     // Whether the Device page starts this agent's camera preview by itself and a click on the video plays or stops it.
     virtual bool camera_autoplay() const { return false; }
 
+    // Whether the Device page clears the filament path it drew last when the printer reports neither a tray in the
+    // toolhead nor filament in it, as a printer whose unload ends in one status does; otherwise the path stays drawn.
+    virtual bool clears_filament_path_without_tray() const { return false; }
+
     // Path to an optional printer picture image file for the Update page.
     virtual std::optional<std::string> display_picture() const { return std::nullopt; }
 };

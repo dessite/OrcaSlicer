@@ -187,6 +187,8 @@ public:
     std::optional<std::string> display_serial(const std::string& dev_id) const override;
     bool supports_firmware_update() const override { return false; }
     bool supports_fan_control() const override { return false; }
+    // An unload reports the tray leaving and the filament sensor going off in one status delta.
+    bool clears_filament_path_without_tray() const override { return true; }
     std::optional<std::string> display_picture() const override;
     // GUI thread: the MJPEG stream at the preset host while a session runs with use_printer_agents on.
     CameraStreamMode get_camera_stream_mode() const override;

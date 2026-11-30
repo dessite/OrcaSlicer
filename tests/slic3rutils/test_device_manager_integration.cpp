@@ -27,6 +27,7 @@
 #include <slic3r/GUI/DeviceCore/DevStorage.h>
 #include <slic3r/GUI/DeviceManager.hpp>
 #include <slic3r/GUI/MediaPlayCtrl.h>
+#include <slic3r/GUI/StatusPanel.hpp>
 #include <slic3r/GUI/UpgradePanel.hpp>
 #include <slic3r/GUI/Widgets/FanControl.hpp>
 #include <slic3r/GUI/Mcp/McpTools.hpp>
@@ -105,6 +106,8 @@ public:
 
     bool supports_fan_control() const override { return offers_fan_control && OrcaPrinterAgent::supports_fan_control(); }
     bool camera_autoplay() const override { return autoplays_camera || OrcaPrinterAgent::camera_autoplay(); }
+    bool clears_filament_path_without_tray() const override
+    { return clears_path_without_tray || OrcaPrinterAgent::clears_filament_path_without_tray(); }
 
     int connect_printer(const PrinterConnectionParams& params) override
     {
@@ -124,6 +127,7 @@ public:
     int reply = 0; // what a send returns: 0 when the printer took the message
     bool offers_fan_control = true; // false stands in for an agent without fan control, such as the CC2's
     bool autoplays_camera = false;  // true stands in for an agent that opts in to camera autoplay, such as the CC2
+    bool clears_path_without_tray = false; // true stands in for an agent that opts in, such as the CC2
     int selections{0};
 
 private:
@@ -976,6 +980,20 @@ TEST_CASE("Agents without the opt-in keep the manual start", "[DeviceManager]")
     CHECK_FALSE(GUI::MediaPlayCtrl::autoplay_due(&orca, false, 0));
     CHECK_FALSE(GUI::MediaPlayCtrl::autoplay_due(&bbl, false, 0));
     CHECK_FALSE(GUI::MediaPlayCtrl::autoplay_due(nullptr, false, 0));
+}
+
+TEST_CASE("An extruder without filament or a reported slot clears the path drawn last only with the opt-in", "[DeviceManager]")
+{
+    // A CC2 unload ends in one status: no tray in the toolhead (tray_now 255, no slot) and no filament at once.
+    TestPrinterAgent agent("integration-agent");
+    const BBLPrinterAgent bbl;
+    CHECK(GUI::StatusPanel::unloaded_path_ams(&agent, "", "0") == "");
+    CHECK(GUI::StatusPanel::unloaded_path_ams(&bbl, "", "0") == "");
+    CHECK(GUI::StatusPanel::unloaded_path_ams(nullptr, "", "0") == "");
+    agent.clears_path_without_tray = true;
+    CHECK(GUI::StatusPanel::unloaded_path_ams(&agent, "", "0") == "0");
+    // A reported slot keeps its own path, with or without the opt-in.
+    CHECK(GUI::StatusPanel::unloaded_path_ams(&agent, "1", "0") == "1");
 }
 
 TEST_CASE("A click on the video area toggles play only with the opt-in", "[DeviceManager]")

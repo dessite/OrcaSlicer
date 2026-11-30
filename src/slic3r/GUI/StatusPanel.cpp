@@ -3478,6 +3478,11 @@ void StatusPanel::update_extruder_status(MachineObject* obj)
     if (!obj) return;
 }
 
+std::string StatusPanel::unloaded_path_ams(const IPrinterAgent* agent, const std::string& slot_ams_id, const std::string& drawn_ams_id)
+{
+    return slot_ams_id.empty() && agent && agent->clears_filament_path_without_tray() ? drawn_ams_id : slot_ams_id;
+}
+
 void StatusPanel::update_ams(MachineObject *obj)
 {
     // update obj in sub dlg
@@ -3606,7 +3611,11 @@ void StatusPanel::update_ams(MachineObject *obj)
                 m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, AMSPassRoadType::AMS_ROAD_TYPE_LOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_COMBO_LOAD_STEP2);
             }
         } else {
-            m_ams_control->SetAmsStep(ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id, AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
+            // Orca: SetAmsStep ignores an AMS it does not know, so without a slot the path drawn last would stay.
+            NetworkAgent* network = obj->get_agent();
+            const std::shared_ptr<IPrinterAgent> agent = network ? network->get_printer_agent() : nullptr;
+            m_ams_control->SetAmsStep(unloaded_path_ams(agent.get(), ext->GetSlotNow().ams_id, m_ams_control->GetLastAmsId()),
+                                      ext->GetSlotNow().slot_id, AMSPassRoadType::AMS_ROAD_TYPE_UNLOAD, AMSPassRoadSTEP::AMS_ROAD_STEP_NONE);
         }
         m_ams_control->SetExtruder(ext->HasFilamentInExt(), MAIN_EXTRUDER_ID, ext->GetSlotNow().ams_id, ext->GetSlotNow().slot_id);
     }

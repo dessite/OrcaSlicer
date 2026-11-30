@@ -263,7 +263,9 @@ deltas, which carry `canvas_info.active_tray_id` and, with a change of trays, th
 status has no `canvas_info`, so it keeps the last one, and a resync after a gap reads 2005 once more. A delta
 with the list refreshes the slots through the same path as a 2005 answer, without another read. `tray_now`
 comes from `active_tray_id` (-1 sends 255) and `hw_switch_state` from the toolhead filament sensor, which
-together let the Device tab draw the path from the active slot. An automatic colour change reports no
+together let the Device tab draw the path from the active slot. An unload ends in one delta that carries
+both the tray leaving (-1) and the sensor going off, so the agent opts in to clearing the path without a tray
+(see Shared opt-ins). An automatic colour change reports no
 filament-change sub status: the tray leaves the toolhead (-1), the new one arrives about 5 s later, and the
 nozzle then waits twice, once at once and once 14-22 s for the new filament's temperature, each wait a
 1045/1066 pair of sub-second pulses. The status shows Bambu stage 4 "Changing filament" from the tray
@@ -325,6 +327,9 @@ in its status messages.
   the popup has is a separate matter: the part fan always, the auxiliary and chamber fans according
   to the status flags `support_aux_fan` and `support_chamber_fan`. The CC2 agent sends both as
   `true`, since the printer has both fans, so its three cards are there before any fan has a reading.
+- `clears_filament_path_without_tray()`, default `false`. The AMS view clears a filament path only for the
+  AMS a status names, so a printer that reports no tray (`tray_now` 255) and no filament in the same
+  status would leave the path of the unloaded slot drawn. `true` clears the path drawn last in that case.
 - `orca_chamber_temp_display` status key, default absent. `true` shows the chamber temperature, which
   otherwise only X1-series printers show. The key is Orca's own because Bambu firmware may send
   `support_chamber_temp_display`, whose meaning must stay unchanged for Bambu printers.
