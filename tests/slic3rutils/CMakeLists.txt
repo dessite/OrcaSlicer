@@ -10,6 +10,7 @@ add_executable(${_TEST_NAME}_tests
     test_creality_cfs_match.cpp
     test_creality_print.cpp
     test_dev_mapping.cpp
+    test_dev_extruder_system.cpp
     test_device_access.cpp
     test_elegoo_cc2_print.cpp
     test_elegoo_cc2_printer_agent.cpp
@@ -63,6 +64,7 @@ add_executable(${_TEST_NAME}_tests
     test_plugin_config.cpp
     test_plugin_capabilities_in_use.cpp
     test_plugin_status.cpp
+    test_orca_mqtt_connection.cpp
     test_printer_agent.cpp
     test_printer_agent_job.cpp
     test_qidi_printer_agent.cpp

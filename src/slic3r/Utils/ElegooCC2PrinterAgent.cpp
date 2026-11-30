@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -430,6 +431,13 @@ bool read_use_printer_agents()
 {
     GUI::GUI_App* app = running_app();
     return app && app->app_config && app->app_config->get_bool("use_printer_agents");
+}
+
+// GUI thread. Empty without the application, so the unit tests get a random client id.
+std::string installation_id()
+{
+    GUI::GUI_App* app = running_app();
+    return app && app->app_config ? app->app_config->get("slicer_uuid") : std::string();
 }
 
 void notify_in_app(const MachineObject* obj, const std::string& msg)
@@ -1406,8 +1414,7 @@ ElegooCC2PrinterAgent::ElegooCC2PrinterAgent(std::string /*log_dir*/,
                                              std::function<bool()> read_flag,
                                              std::function<void(const MachineObject*, const std::string&)> notify,
                                              TestConnection connection)
-    : m_client_id(make_client_id())
-    , m_shared(std::make_shared<Shared>(m_client_id, std::move(read_flag), std::move(notify), std::move(connection)))
+    : m_shared(std::make_shared<Shared>(client_id_for(installation_id()), std::move(read_flag), std::move(notify), std::move(connection)))
 {}
 
 // No command task, timer or session callback may outlive the agent's state.
@@ -1445,6 +1452,15 @@ std::shared_ptr<ElegooCC2Session> ElegooCC2PrinterAgent::session() const
 {
     std::lock_guard<std::mutex> lock(m_shared->mutex);
     return m_shared->session;
+}
+
+std::string ElegooCC2PrinterAgent::client_id_for(const std::string& install_id)
+{
+    std::string id = "orca";
+    for (const char c : install_id)
+        if (id.size() < 10 && std::isxdigit(static_cast<unsigned char>(c)))
+            id += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return id.size() == 10 ? id : make_client_id();
 }
 
 AgentInfo ElegooCC2PrinterAgent::get_agent_info_static()
@@ -1760,6 +1776,7 @@ bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
         error = [&] {
             GUI::GUI_App& app             = GUI::wxGetApp();
             PresetBundle* preset_bundle   = app.preset_bundle;
+            const std::string client_id   = client_id_for(app.app_config ? app.app_config->get("slicer_uuid") : "");
             DeviceManager* device_manager = app.getDeviceManager();
             if (device_manager)
                 obj = device_manager->get_my_machine(dev_id);
@@ -1780,7 +1797,7 @@ bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
                 return step;
 
             nlohmann::json canvas_result;
-            step = query_canvas(target->host, cc2_mqtt_port, info.sn, target->token, m_client_id, deadline, canvas_result);
+            step = query_canvas(target->host, cc2_mqtt_port, info.sn, target->token, client_id, deadline, canvas_result);
             if (step != Error::None)
                 return step;
 
