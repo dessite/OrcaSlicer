@@ -448,16 +448,20 @@ struct ElegooCC2Session::State
                     old->close();
             }
             old.reset(); // Close the transport outside the mutex before another attempt.
+            // Other clients' registrations expire, so a full client list is retried. Every other refusal ends the session.
+            const bool full = terminal_reason == "too_many_clients";
             if (!terminal_reason.empty()) {
                 if (!stopping && callbacks.on_connect)
                     callbacks.on_connect(gen, false, terminal_reason);
-                return;
+                if (!full)
+                    return;
             }
             if (healthy)
                 backoff = timings.reconnect_min;
             std::unique_lock<std::mutex> lock(mutex);
-            wake.wait_for(lock, backoff, [&] { return stopping.load(); });
-            backoff += std::min(backoff, timings.reconnect_max - backoff);
+            wake.wait_for(lock, full ? timings.too_many_clients_retry : backoff, [&] { return stopping.load(); });
+            if (!full)
+                backoff += std::min(backoff, timings.reconnect_max - backoff);
         }
     }
 };
@@ -466,7 +470,7 @@ std::shared_ptr<ElegooCC2Session> ElegooCC2Session::start(
     Agent::Target target, std::string mqtt_port, std::string client_id, Callbacks cb, ElegooCC2Timings t)
 {
     if (t.tick <= 0ms || t.app_ping <= 0ms || t.pong_timeout <= 0ms || t.heartbeat <= 0ms || t.rpc_default <= 0ms || t.rpc_start <= 0ms ||
-        t.reconnect_min <= 0ms || t.reconnect_max < t.reconnect_min || t.keepalive <= 0s)
+        t.reconnect_min <= 0ms || t.reconnect_max < t.reconnect_min || t.keepalive <= 0s || t.too_many_clients_retry <= 0ms)
         throw std::invalid_argument("Invalid CC2 session timings");
     auto session      = std::shared_ptr<ElegooCC2Session>(new ElegooCC2Session);
     session->m_state  = std::make_shared<State>(std::move(target), std::move(mqtt_port), std::move(client_id), std::move(cb), t);

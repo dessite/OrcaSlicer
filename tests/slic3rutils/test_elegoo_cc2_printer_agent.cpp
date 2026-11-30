@@ -1036,6 +1036,7 @@ struct FakePrinter
     unsigned unauthorized_requests = 0; // the first n /system/info requests answer 401
     std::string machine_model      = "Centauri Carbon 2";
     std::string registration       = "ok";
+    std::atomic<unsigned> full_for{0}, registrations{0}; // the first full_for registrations answer "too many clients"
     bool answer_full               = true; // false leaves 1002 unanswered, so the session never becomes ready
     // The result for pause, resume and stop; nullopt leaves them unanswered.
     std::optional<nlohmann::json> job_command_result = nlohmann::json{{"error_code", 0}};
@@ -1191,7 +1192,8 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", delta}});
 
                 if (message->topic == root + "api_register") {
-                    publish(topic + "register_response", {{"client_id", client}, {"error", printer->registration}});
+                    const bool full = ++printer->registrations <= printer->full_for;
+                    publish(topic + "register_response", {{"client_id", client}, {"error", full ? "too many clients" : printer->registration}});
                     continue;
                 }
                 const auto request = nlohmann::json::parse(message->payload);
@@ -2143,15 +2145,10 @@ TEST_CASE("Turning the flag off then syncing filaments only closes the session i
     rig.finish();
 }
 
-TEST_CASE("A full client list or another model fails with its neutral reason and no retry", "[ElegooCC2PrinterAgent]")
+TEST_CASE("Another model fails with its neutral reason and no retry", "[ElegooCC2PrinterAgent]")
 {
-    const bool full_list = GENERATE(true, false);
-    CAPTURE(full_list);
-    auto printer = std::make_shared<FakePrinter>();
-    if (full_list)
-        printer->registration = "too many clients";
-    else
-        printer->machine_model = "Centauri Carbon";
+    auto printer           = std::make_shared<FakePrinter>();
+    printer->machine_model = "Centauri Carbon";
     AgentRig rig(printer, 1, 20ms);
     REQUIRE(rig.connect());
     REQUIRE(rig.pump([&] { return !rig.connects.empty(); }));
@@ -2159,13 +2156,54 @@ TEST_CASE("A full client list or another model fails with its neutral reason and
 
     REQUIRE(rig.connects.size() == 1);
     CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusFailed);
-    CHECK(std::get<2>(rig.connects[0]) == (full_list ? "too_many_clients" : "not_cc2"));
+    CHECK(std::get<2>(rig.connects[0]) == "not_cc2");
     CHECK(rig.http.requests().size() == 1);
     // No flag checks and no session left behind, yet commands still answer for session mode: the flag is on.
     const unsigned reads = *rig.flag_reads;
     rig.settle();
     CHECK(*rig.flag_reads == reads);
     CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    rig.finish();
+}
+
+TEST_CASE("A full client list keeps the printer selected, notifies once and connects when a slot frees", "[ElegooCC2PrinterAgent]")
+{
+    auto printer      = std::make_shared<FakePrinter>();
+    printer->full_for = 2;
+    AgentRig rig(printer, 3, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 150ms; });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    // No failure reaches the GUI, which would deselect the printer and so end the retries.
+    REQUIRE(rig.connects.size() == 1);
+    CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusOk);
+    CHECK(printer->registrations == 3);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == std::string("Connect ") + agent_dev_id + " failed! [SN:" + agent_dev_id + ", code=too_many_clients]");
+    rig.finish();
+}
+
+TEST_CASE("Deselecting the printer, turning the flag off or closing the app ends the retries after too many clients",
+          "[ElegooCC2PrinterAgent]")
+{
+    const int way = GENERATE(0, 1, 2);
+    CAPTURE(way);
+    auto printer      = std::make_shared<FakePrinter>();
+    printer->full_for = 100;
+    AgentRig rig(printer, 2, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 150ms; });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.pump([&] { return !rig.notes.empty(); }));
+    if (way == 0)
+        rig.agent->disconnect_printer();
+    else if (way == 1)
+        *rig.flag = false;
+    else
+        rig.agent.reset();
+    rig.settle(500ms); // more than three retry intervals
+    CHECK(printer->registrations == 1);
+    CHECK(rig.http.requests().size() == 1);
+    CHECK(rig.connects.empty());
+    CHECK(rig.notes.size() == 1);
     rig.finish();
 }
 
@@ -2237,8 +2275,8 @@ TEST_CASE("Without a session to close the first flag-off sync takes the PR-1 pat
 {
     const bool terminal_failure = GENERATE(false, true);
     CAPTURE(terminal_failure);
-    auto printer = std::make_shared<FakePrinter>();
-    printer->registration = "too many clients";
+    auto printer           = std::make_shared<FakePrinter>();
+    printer->machine_model = "Centauri Carbon";
     AgentRig rig(printer);
     if (terminal_failure) {
         REQUIRE(rig.connect());

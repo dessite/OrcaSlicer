@@ -22,6 +22,8 @@ struct ElegooCC2Timings
     std::chrono::milliseconds tick{250}, app_ping{10000}, pong_timeout{65000}, heartbeat{10000}, rpc_default{10000}, rpc_start{60000},
         reconnect_min{2000}, reconnect_max{60000};
     std::chrono::seconds keepalive{30};
+    // After "too many clients": the printer frees a registration about a minute after its client's last request.
+    std::chrono::milliseconds too_many_clients_retry{30000};
     // A print start polls the full status while the printer still files the upload (status 11), and again when the
     // answer to the start is lost. Both limits are estimates until they are measured on the printer.
     std::chrono::milliseconds file_sending_poll{500}, file_sending_limit{120000}, outcome_poll{500}, outcome_limit{30000};
@@ -34,6 +36,7 @@ public:
     {
         // Invoked on the session thread. Use the generation again when delivering a queued GUI callback.
         std::function<void(std::uint64_t, nlohmann::json)> on_status;
+        // A failure with a reason ends the session, except "too_many_clients", which retries after too_many_clients_retry.
         std::function<void(std::uint64_t, bool, std::string)> on_connect;
         std::function<void(std::uint64_t, nlohmann::json)> on_canvas;
     };

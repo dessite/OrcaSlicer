@@ -17,6 +17,7 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/format.hpp"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/DeviceManager.hpp"
@@ -627,6 +628,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     // Print and Send reach the printer at its address.
     Target target;
     bool token_refreshed = false;
+    bool full_notified   = false; // a refusal for too many clients was shown since the last connect or selection
     // Raised by every start and stop, so callbacks of an earlier session are dropped even while generations read zero.
     std::uint64_t attempt = 0;
     std::shared_ptr<ElegooCC2Session> session;
@@ -743,6 +745,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         OnLocalConnectedFn callback;
         std::string device;
         bool refresh = false;
+        const bool full = !ok && reason == "too_many_clients";
+        bool first_full = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (id != attempt)
@@ -753,10 +757,25 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 refresh = reason == "unauthorized" && !token_refreshed;
                 token_refreshed |= refresh;
             }
+            first_full = full && !full_notified;
+            if (full || ok)
+                full_notified = full;
         }
         if (ok) {
             if (current(id, gen) && callback)
                 callback(ConnectStatusOk, device, "");
+            return;
+        }
+        // The session retries a full client list by itself. A failure would make the GUI deselect the printer, which
+        // ends the session, so the printer stays selected and offline and the reason is shown once per series.
+        if (full) {
+            BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2: the printer has too many clients, retrying in "
+                                       << std::chrono::duration_cast<std::chrono::seconds>(timings.too_many_clients_retry).count()
+                                       << " s";
+            if (first_full) {
+                const MachineObject* obj = find_machine(app, device);
+                notify(obj, format(_u8L("Connect %s failed! [SN:%s, code=%s]"), obj ? obj->get_dev_name() : device, device, reason));
+            }
             return;
         }
         // A 401 may only mean the access code changed in the preset since the session started: try that once.
@@ -1491,6 +1510,7 @@ int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params
         std::lock_guard<std::mutex> lock(m_shared->mutex);
         m_shared->dev_id          = params.dev_id;
         m_shared->token_refreshed = false;
+        m_shared->full_notified   = false;
         m_shared->pushing         = true;
         m_shared->shown_job.clear();
     }

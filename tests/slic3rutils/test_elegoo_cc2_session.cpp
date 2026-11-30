@@ -52,6 +52,7 @@ template<class Predicate> bool until(Predicate condition, std::chrono::milliseco
 struct Options
 {
     std::string registration  = "ok";
+    unsigned full_for         = 0; // the first n registrations answer "too many clients"
     unsigned http_status      = 200;
     std::string model         = "Centauri Carbon 2";
     std::string version       = "02.01.01.13";
@@ -79,6 +80,7 @@ struct Observations
     std::map<std::uint64_t, std::vector<std::string>> callbacks;
     std::vector<std::string> failures;
     std::vector<std::string> mqtt_clients;
+    std::vector<Clock::time_point> requests; // when each api_request arrived, PINGs included
     std::vector<std::string> passwords;
     std::vector<std::string> filters;
     std::vector<json> layer_params;
@@ -165,8 +167,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
         const auto reg           = Slic3r::Mqtt::parse_publish(peer.read_packet());
         if (!reg || reg->topic != root + "api_register" || json::parse(reg->payload) != json{{"request_id", id}, {"client_id", id}})
             throw std::runtime_error("Wrong registration");
-        ++seen->registrations;
-        publish(peer, client + "register_response", {{"error", options.registration}});
+        const unsigned registration = ++seen->registrations;
+        publish(peer, client + "register_response", {{"error", registration <= options.full_for ? "too many clients" : options.registration}});
         int delta_id = 100;
         auto delta   = [&](int id, const json& result) {
             publish(peer, root + "api_status", {{"method", 6000}, {"id", id}, {"result", result}});
@@ -184,6 +186,10 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 if (!message || message->topic != client + "api_request")
                     throw std::runtime_error("Wrong request topic");
                 const auto req = json::parse(message->payload);
+                {
+                    std::lock_guard<std::mutex> lock(seen->mutex);
+                    seen->requests.push_back(Clock::now());
+                }
                 if (req == json{{"type", "PING"}}) {
                     ++seen->pings;
                     if (options.pong)
@@ -451,26 +457,79 @@ TEST_CASE("A session requires full status and tolerates unanswered optional read
     }
 }
 
-TEST_CASE("Already registered counts as registered and too many clients stops retries", "[ElegooCC2Session]")
+TEST_CASE("A registration answered with already registered counts as registered", "[ElegooCC2Session]")
 {
     Options options;
-    SECTION("The existing client is accepted")
+    options.registration = "already registered";
+    Printer p(options);
+    CHECK(p.connected());
+    CHECK(p.seen->registrations == 1);
+    p.finish();
+}
+
+TEST_CASE("Too many clients retries after at least 30 seconds instead of giving up", "[ElegooCC2Session]")
+{
+    // The printer frees a registration about a minute after its client's last request.
+    CHECK(Slic3r::ElegooCC2Timings{}.too_many_clients_retry >= 30s);
+
+    Options options;
+    options.full_for         = 1;
+    auto t                   = timings();
+    t.too_many_clients_retry = 400ms;
+    // The fake printer serves one connection at a time: the retry connects only after the refused one is closed.
+    Printer p(options, 2, t);
+    REQUIRE(until([&] { return p.seen->failure() == "too_many_clients"; }));
+    CHECK_FALSE(p.session->ready());
+    // No attempt within the retry interval, although the reconnect backoff is far shorter.
+    CHECK_FALSE(until([&] { return p.http.requests().size() > 1; }, 200ms));
+    REQUIRE(until([&] { return p.seen->connects == 1; }, 2s));
+    CHECK(p.session->ready());
+    CHECK(p.seen->registrations == 2);
     {
-        options.registration = "already registered";
-        Printer p(options);
-        CHECK(p.connected());
-        p.finish();
+        std::lock_guard<std::mutex> lock(p.seen->mutex);
+        CHECK(p.seen->mqtt_clients == std::vector<std::string>{client_id, client_id});
     }
-    SECTION("A full client list ends the session")
+    p.finish();
+}
+
+TEST_CASE("Shutting down while waiting to retry after too many clients ends at once", "[ElegooCC2Session]")
+{
+    Options options;
+    options.full_for = 1;
+    Printer p(options); // the default 30-second retry
+    REQUIRE(until([&] { return p.seen->failure() == "too_many_clients"; }));
+    const auto start = Clock::now();
+    p.session->shutdown();
+    CHECK(Clock::now() - start < 1s);
+    CHECK(p.http.requests().size() == 1);
+    CHECK(p.seen->registrations == 1);
+    p.finish();
+}
+
+TEST_CASE("The session keeps its registration alive with a request at least every 30 seconds", "[ElegooCC2Session]")
+{
+    // The printer drops a registration about a minute after its client's last request. The application PING counts
+    // as one: on the printer a read after 100 s of PINGs alone was still answered.
+    CHECK(Slic3r::ElegooCC2Timings{}.app_ping <= 30s);
+
+    Printer p;
+    REQUIRE(p.connected());
+    const auto idle = Clock::now();
+    std::this_thread::sleep_for(20 * timings().app_ping);
+    std::vector<Clock::time_point> requests;
     {
-        options.registration = "too many clients";
-        Printer p(options);
-        REQUIRE(until([&] { return p.seen->failure() == "too_many_clients"; }));
-        CHECK_FALSE(until([&] { return p.http.requests().size() > 1; }, 3 * timings().reconnect_max));
-        CHECK(p.seen->registrations == 1);
-        CHECK_FALSE(p.session->ready());
-        p.finish();
+        std::lock_guard<std::mutex> lock(p.seen->mutex);
+        for (const auto at : p.seen->requests)
+            if (at >= idle)
+                requests.push_back(at);
     }
+    REQUIRE(requests.size() >= 10);
+    Clock::duration longest{};
+    for (std::size_t i = 1; i < requests.size(); ++i)
+        longest = std::max(longest, requests[i] - requests[i - 1]);
+    CHECK(longest < 4 * timings().app_ping);
+    CHECK(p.seen->registrations == 1);
+    p.finish();
 }
 
 TEST_CASE("A 401 is terminal and reported as unauthorized", "[ElegooCC2Session]")
