@@ -188,6 +188,9 @@ public:
     bool supports_firmware_update() const override { return false; }
     bool supports_fan_control() const override { return false; }
     std::optional<std::string> display_picture() const override;
+    // GUI thread: the MJPEG stream at the preset host while a session runs with use_printer_agents on.
+    CameraStreamMode get_camera_stream_mode() const override;
+    std::string get_camera_url() const override;
     // The CANVAS units of the last filament read at use_printer_agents on that returned true; nullopt after any other
     // read. Without the application (unit tests) a parsed read counts as that success.
     std::optional<std::vector<CanvasUnit>> dialog_canvas() const;

@@ -1557,6 +1557,26 @@ std::optional<std::string> ElegooCC2PrinterAgent::display_serial(const std::stri
     return info->sn;
 }
 
+CameraStreamMode ElegooCC2PrinterAgent::get_camera_stream_mode() const
+{ return get_camera_url().empty() ? CameraStreamMode::none : CameraStreamMode::http; }
+
+// Read on every Monitor refresh, and a changed URL stops the preview, so it is built from the session's preset target
+// alone: no I/O, and nothing the printer reports. The camera server's port and path are fixed on the CC2 and need no
+// token.
+std::string ElegooCC2PrinterAgent::get_camera_url() const
+{
+    std::string host;
+    {
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        if (!m_shared->session_mode || !m_shared->session)
+            return {};
+        host = m_shared->target.host;
+    }
+    if (host.empty() || !m_shared->read_flag())
+        return {};
+    return "http://" + host + ":8080/?action=stream";
+}
+
 std::optional<std::string> ElegooCC2PrinterAgent::display_picture() const
 {
     const std::string& dir = resources_dir();

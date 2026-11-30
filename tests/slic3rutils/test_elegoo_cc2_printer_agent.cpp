@@ -1724,6 +1724,56 @@ TEST_CASE("Display serial returns the live session serial only for its own print
     CHECK(log.count("TESTSN01") == 0);
 }
 
+TEST_CASE("With the flag on the CC2 offers its camera stream from the preset host", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK(rig.agent->get_camera_url().empty());
+
+    // The connection parameters name another host; the preset's (the rig resolves 127.0.0.1) is the one used.
+    Slic3r::PrinterConnectionParams params;
+    params.dev_id = agent_dev_id;
+    params.host   = "192.0.2.50";
+    REQUIRE(rig.agent->connect_printer(params) == BAMBU_NETWORK_SUCCESS);
+    REQUIRE(rig.connected());
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::http);
+    CHECK(rig.agent->get_camera_url() == "http://127.0.0.1:8080/?action=stream");
+
+    rig.finish();
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK(rig.agent->get_camera_url().empty());
+}
+
+TEST_CASE("A camera URL from the printer never changes the host", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.hidden_delta({{"url", "http://192.0.2.99:8081/stream"}, {"host", "192.0.2.99"}, {"ip", "192.0.2.99"}});
+    REQUIRE(rig.pump([&] { return rig.gui->size() == 0; }));
+    CHECK(rig.agent->get_camera_url() == "http://127.0.0.1:8080/?action=stream");
+    rig.finish();
+}
+
+TEST_CASE("With the flag off the camera stays off", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    *rig.flag = false;
+    REQUIRE(rig.connect());
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK(rig.agent->get_camera_url().empty());
+
+    // Switched off under a live session, before the flag check closes it.
+    *rig.flag = true;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    REQUIRE(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::http);
+    *rig.flag = false;
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK(rig.agent->get_camera_url().empty());
+    rig.finish();
+}
+
 TEST_CASE("Pushall delivers the current status at once", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
