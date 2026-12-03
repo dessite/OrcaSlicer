@@ -69,6 +69,9 @@ struct Options
     bool refuse_later_canvas      = false; // every CANVAS read after the first answers with an error code
     bool canvas_delta_during_storage_read = false; // a delta with tray 0 and its list just before the storage reply
     int resync_sub_status                 = -1;    // when set, every full status after the first prints with it
+    bool resync_without_sub_status        = false; // every full status after the first prints without a sub status
+    bool canvas_delta_before_first_canvas = false; // a delta with tray 0 and its list just before the first CANVAS reply
+    bool refuse_first_canvas              = false; // the first CANVAS read answers with an error code
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
     int later_canvas_tray = -1;
@@ -211,6 +214,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     result["machine_status"] = {{"status", 1}, {"sub_status", 0}};
                     if (options.resync_sub_status >= 0 && seen->full_reads > 1)
                         result["machine_status"] = {{"status", 2}, {"sub_status", options.resync_sub_status}};
+                    if (options.resync_without_sub_status && seen->full_reads > 1)
+                        result["machine_status"] = {{"status", 2}};
                     if (options.delta_after_resync && seen->full_reads > 1)
                         result["heater_bed"]["temperature"] = seen->full_reads == 2 ? 35 : 42;
                     break;
@@ -230,8 +235,14 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     break;
                 case 2005:
                     ++seen->canvas_reads;
+                    if (options.canvas_delta_before_first_canvas && seen->canvas_reads == 1)
+                        delta(++delta_id, {{"canvas_info", {{"active_tray_id", 0}, {"canvas_list", connected_canvas(0)}}}});
                     if (!options.answer_optional)
                         continue;
+                    if (options.refuse_first_canvas && seen->canvas_reads == 1) {
+                        result["error_code"] = 1;
+                        break;
+                    }
                     if (options.refuse_later_canvas && seen->canvas_reads > 1) {
                         result["error_code"] = 1;
                         break;
@@ -275,6 +286,9 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 1150}}}});
                     delta_id += 2;
                     delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
+                    break;
+                case 9013: // The print goes on.
+                    delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}});
                     break;
                 case 9008: // The printer files an upload, without a job.
                     delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
@@ -866,6 +880,44 @@ TEST_CASE("A CANVAS list in a delta during the initial reads is the one the slot
         CHECK(first.at("canvas_info").at("canvas_list") == connected_canvas(0));
     }
     CHECK(tray_now(p.session->status_snapshot().push_status()) == "0");
+    p.finish();
+}
+
+TEST_CASE("A failed initial CANVAS read keeps the list a delta brought before it", "[ElegooCC2Session]")
+{
+    Options o;
+    o.canvas_delta_before_first_canvas = true;
+    const bool refused                 = GENERATE(true, false);
+    CAPTURE(refused);
+    if (refused)
+        o.refuse_first_canvas = true;
+    else
+        o.answer_optional = false; // no answer: the initial reads expire
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvases >= 1; }));
+    {
+        std::lock_guard<std::mutex> lock(p.seen->mutex);
+        const json& first = p.seen->canvas_results.front();
+        REQUIRE(first.is_object());
+        CHECK(first.at("canvas_info").at("active_tray_id") == 0);
+        CHECK(first.at("canvas_info").at("canvas_list") == connected_canvas(0));
+    }
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "0");
+    p.finish();
+}
+
+TEST_CASE("A resync without a sub status during a manual filament change reads the CANVAS again at its end", "[ElegooCC2Session]")
+{
+    Options o;
+    o.resync_without_sub_status = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvas_reads == 1; }));
+    (void) p.call(9012).get(); // 1150, then a gap; the resync's full status has no sub status
+    REQUIRE(until([&] { return p.seen->canvas_reads == 2; }));
+    (void) p.call(9013).get(); // 2075: the manual change is over
+    CHECK(until([&] { return p.seen->canvas_reads == 3; }));
     p.finish();
 }
 

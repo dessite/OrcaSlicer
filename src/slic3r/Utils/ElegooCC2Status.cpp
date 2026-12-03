@@ -89,6 +89,9 @@ std::optional<int> tray_at(const json& j)
 
 int sub_status_of(const json& status) { return int_at(status, {"machine_status", "sub_status"}).value_or(-1); }
 
+// A manual filament load or unload during a print, which has stages of its own.
+bool manual_filament_step(int sub_status) { return sub_status >= 1150 && sub_status <= 1166; }
+
 std::string string_at(const json& j, std::initializer_list<const char*> path)
 {
     const json* node = find(j, path);
@@ -185,19 +188,26 @@ std::optional<int> activity_stage(int status, int sub_status)
 
 // A sub_status of a job's active phase: printing, its preparation, a filament change or a resume.
 bool active_phase(int sub_status)
-{ return running_stage(sub_status) || (sub_status >= 1150 && sub_status <= 1166) || sub_status == 2401 || sub_status == 2402; }
+{ return running_stage(sub_status) || manual_filament_step(sub_status) || sub_status == 2401 || sub_status == 2402; }
 
 } // namespace
 
 void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
 {
-    // A full status has no canvas_info: the CANVAS info stays as the last CANVAS read and the deltas left it.
-    json canvas = m_status.contains("canvas_info") ? m_status.at("canvas_info") : json();
-    m_status    = result_1002.is_object() ? result_1002 : json::object();
+    // A full status has no canvas_info: the CANVAS info stays as the last CANVAS read and the deltas left it. A full
+    // status without a sub status keeps the last one a frame reported.
+    const json full                   = result_1002.is_object() ? result_1002 : json::object();
+    json canvas                       = m_status.contains("canvas_info") ? m_status.at("canvas_info") : json();
+    const std::optional<int> last_sub = int_at(m_status, {"machine_status", "sub_status"});
+    m_status                          = full;
     if (canvas.is_object() && !m_status.contains("canvas_info"))
         m_status["canvas_info"] = std::move(canvas);
-    track_job(m_status);
-    track_filament_change(m_status, now);
+    if (const auto machine = m_status.find("machine_status");
+        last_sub && machine != m_status.end() && machine->is_object() && !int_at(*machine, {"sub_status"}))
+        (*machine)["sub_status"] = *last_sub;
+    // Only what the full status itself says: the kept values belong to what came before it.
+    track_job(full);
+    track_filament_change(full, now);
 }
 
 ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6000, Clock::time_point now)
@@ -225,8 +235,13 @@ void ElegooCC2Status::track_job(const json& frame)
         m_job_layers = 0;
         m_finished_job.reset();
         m_running_stage.reset();
-        m_job_printing = false;
         m_filament_change.reset();
+        // What the frames since the job before ended said is the new job's; without such an end it is the job before's.
+        if (!m_job_ended) {
+            m_job_printing = false;
+            m_last_tray.reset();
+        }
+        m_job_ended = false;
     }
     // A name belongs to the current job only when a frame carries it while that job is current, never
     // because the previous job's name is still in the merged status.
@@ -265,7 +280,10 @@ void ElegooCC2Status::track_job(const json& frame)
         if (const std::optional<int> stage = running_stage(sub_status); stage && !(sub_status == 1045 && m_job_printing))
             m_running_stage = stage;
     } else if (gcode_state() != GcodeState::Pause) {
-        m_job_printing = false; // the job ended: the next one prepares again, whichever frame comes first
+        // The job ended: the next one prepares again and has no tray yet, whichever of its frames comes first.
+        m_job_printing = false;
+        m_last_tray.reset();
+        m_job_ended = true;
     }
 }
 
@@ -309,9 +327,9 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
         }
     }
     // A pause, a failure, the end of the print or an activity outside it wins, and so does a manual load or unload
-    // (1150-1166), which shows its own stage; a change the printer never finishes shows for a limited time (push_status
-    // ends it on time).
-    if (m_filament_change && (!printing_run() || (sub_status >= 1150 && sub_status <= 1166) ||
+    // (1150-1166) in the merged status, whichever frame said it, which shows its own stage; a change the printer never
+    // finishes shows for a limited time (push_status ends it on time).
+    if (m_filament_change && (!printing_run() || manual_filament_step(sub_status_of(m_status)) ||
                               now - m_filament_change->opened >= FILAMENT_CHANGE_LIMIT))
         m_filament_change.reset();
 }
@@ -331,7 +349,8 @@ void ElegooCC2Status::apply_canvas(const json& canvas_info, Clock::time_point no
 json ElegooCC2Status::canvas_result() const
 {
     const json* canvas = find(m_status, {"canvas_info"});
-    return canvas && canvas->is_object() ? json{{"error_code", 0}, {"canvas_info", *canvas}} : json();
+    const json* list   = find(m_status, {"canvas_info", "canvas_list"});
+    return list && list->is_array() ? json{{"error_code", 0}, {"canvas_info", *canvas}} : json();
 }
 
 ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const

@@ -27,7 +27,7 @@ public:
     Delta apply_delta(int id, const nlohmann::json& result_6000, Clock::time_point now = Clock::now());
     // The canvas_info of a CANVAS read (2005); anything but an object, for a read that failed, forgets the CANVAS info.
     void apply_canvas(const nlohmann::json& canvas_info, Clock::time_point now = Clock::now());
-    // The merged CANVAS info in the shape of a 2005 answer, for the slots; null before any CANVAS info arrived.
+    // The merged CANVAS info in the shape of a 2005 answer, for the slots; null before a CANVAS list arrived.
     nlohmann::json canvas_result() const;
     // The layer count from the file details (1046) of the job with this uuid; ignored for any other job and
     // for a count that is not positive.
@@ -79,7 +79,10 @@ private:
     };
     std::optional<FinishedJob> m_finished_job;
     std::optional<int> m_running_stage; // of m_job_uuid
-    bool m_job_printing = false;        // m_job_uuid reached printing (2075): its preparation is over
+    // The job's printing latch and tray (m_last_tray) last from its start to its end: a frame in no running or paused
+    // state ends the job and clears them, and what frames say after that end belongs to the next job.
+    bool m_job_printing = false; // a frame carrying 2075 since the job began: its preparation is over
+    bool m_job_ended    = false; // the job ended and no new uuid came yet
     // The sub status an activity outside a print began over, until a frame reports another one.
     std::optional<int> m_inherited_sub_status;
 
@@ -93,7 +96,7 @@ private:
         bool waited = false;                          // a nozzle wait of a few seconds ended (1066)
     };
     std::optional<FilamentChange> m_filament_change;
-    std::optional<int> m_last_tray; // the latest active_tray_id a frame carried
+    std::optional<int> m_last_tray; // the latest active_tray_id a frame carried during the job
 };
 
 } // namespace Slic3r

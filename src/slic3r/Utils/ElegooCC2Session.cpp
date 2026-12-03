@@ -188,8 +188,9 @@ struct Connection
             if (!error && result->contains("machine_status") && Agent::integer<int>(result->at("machine_status"), "status")) {
                 const bool first  = !full_received;
                 const bool resync = !first && call.purpose == Purpose::FullStatus;
-                // The CANVAS read of a resync also covers a filament change the full status shows over.
-                if (resync)
+                // The CANVAS read of a resync also covers a filament change the full status shows over; one it does
+                // not say anything of may still go on.
+                if (resync && Agent::integer<int>(result->at("machine_status"), "sub_status"))
                     changing_filament = false;
                 status_frame(*result, {}, events);
                 if (first) {
@@ -215,7 +216,9 @@ struct Connection
                 if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas)
                     canvas = *result;
             }
-            status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"));
+            // A failed initial read leaves what the deltas brought since the connection began, which is newer.
+            if (!canvas.is_null() || call.purpose != Purpose::InitialCanvas)
+                status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"));
             // Only the reads the session makes on its own; a caller's read answers through its future. The initial
             // read shows once the connection is announced.
             if (call.purpose == Purpose::Canvas)

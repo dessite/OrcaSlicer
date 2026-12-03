@@ -115,9 +115,10 @@ struct TimedDelta
     json result;
 };
 
-// The stage pushed at a time: a filament change window shows until it closes or its time runs out. "stg" lists the
-// same stage, and is empty without one: MachineObject clears the stage it shows only from an empty "stg".
-int stage_of(const ElegooCC2Status& status, ElegooCC2Status::Clock::time_point now = ElegooCC2Status::Clock::now())
+// The stage pushed at a time on the test clock (at()): a filament change window shows until it closes or its time
+// runs out. "stg" lists the same stage, and is empty without one: MachineObject clears the stage it shows only from an
+// empty "stg".
+int stage_of(const ElegooCC2Status& status, ElegooCC2Status::Clock::time_point now)
 {
     const json print = status.push_status(now).at("print");
     const int stage  = print.contains("stg_cur") ? print.at("stg_cur").get<int>() : -1;
@@ -391,6 +392,18 @@ TEST_CASE("A full status keeps the CANVAS info it does not carry", "[ElegooCC2St
     status.apply_canvas(nullptr);
     CHECK_FALSE(status.push_status().at("print").contains("ams"));
     CHECK(status.canvas_result().is_null());
+}
+
+TEST_CASE("CANVAS info without a list gives no slots", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_canvas(nullptr); // a failed read
+    status.apply_delta(1, {{"canvas_info", {{"active_tray_id", 2}}}});
+    CHECK(status.push_status().at("print").at("ams").at("tray_now") == "2");
+    CHECK(status.canvas_result().is_null());
+    status.apply_delta(2, {{"canvas_info", {{"canvas_list", canvas_info(2).at("canvas_list")}}}});
+    CHECK(status.canvas_result().at("canvas_info").at("active_tray_id") == 2);
 }
 
 TEST_CASE("The CANVAS info merges a delta's list into the last CANVAS read", "[ElegooCC2Status]")
@@ -933,7 +946,7 @@ TEST_CASE("A colour change shows Changing filament until the nozzle is ready aga
     CAPTURE(change.name);
 
     ElegooCC2Status status = printing_on_tray_2();
-    REQUIRE(stage_of(status) == 0); // Printing
+    REQUIRE(stage_of(status, at(0)) == 0); // Printing
     int id = 1;
     for (std::size_t i = 0; i < change.frames.size(); ++i) {
         CAPTURE(i);
@@ -956,12 +969,12 @@ TEST_CASE("The changing-filament window closes on pause and after 120 s", "[Eleg
         REQUIRE(stage_of(status, at(0)) == 4);
         status.apply_delta(2, {{"machine_status", {{"status", 2}, {"sub_status", 2501}}}}, at(3));
         CHECK(status.gcode_state() == GcodeState::Pause);
-        CHECK(stage_of(status) == 16); // Paused by the user
+        CHECK(stage_of(status, at(3)) == 16); // Paused by the user
         // The resume does not reopen it.
         status.apply_delta(3, machine_status(2, 2075), at(30));
-        CHECK(stage_of(status) == 0);
+        CHECK(stage_of(status, at(30)) == 0);
         status.apply_delta(4, delta_tray(0), at(31));
-        CHECK(stage_of(status) == 0);
+        CHECK(stage_of(status, at(31)) == 0);
     }
     SECTION("a failure wins and closes the window")
     {
@@ -995,6 +1008,10 @@ TEST_CASE("The changing-filament window closes on pause and after 120 s", "[Eleg
         status.apply_delta(2, delta_sub(2077), at(3));
         CHECK(status.gcode_state() == GcodeState::Finish);
         CHECK(stage_of(status, at(3)) == -1);
+        // The same job prints again within 120 s: the window did not outlive the end.
+        status.apply_delta(3, machine_status(2, 2075), at(10));
+        REQUIRE(status.gcode_state() == GcodeState::Running);
+        CHECK(stage_of(status, at(10)) == 0);
     }
     SECTION("a failed CANVAS read closes the window")
     {
@@ -1007,13 +1024,33 @@ TEST_CASE("The changing-filament window closes on pause and after 120 s", "[Eleg
 
 TEST_CASE("Manual loading and unloading show their own stages during a filament change", "[ElegooCC2Status]")
 {
+    const int sub_status = GENERATE(1150, 1160, 1166);
+    const int stage      = sub_status <= 1158 ? 24 : 22; // Filament loading, Filament unloading
+    CAPTURE(sub_status);
     ElegooCC2Status status = printing_on_tray_2();
-    status.apply_delta(1, delta_tray(-1), at(0));
-    REQUIRE(stage_of(status, at(0)) == 4);
-    status.apply_delta(2, delta_sub(1150), at(1));
-    CHECK(stage_of(status, at(1)) == 24); // Filament loading
-    status.apply_delta(3, delta_sub(1166), at(2));
-    CHECK(stage_of(status, at(2)) == 22); // Filament unloading
+    SECTION("the manual step after the tray left")
+    {
+        status.apply_delta(1, delta_tray(-1), at(0));
+        REQUIRE(stage_of(status, at(0)) == 4);
+        status.apply_delta(2, delta_sub(sub_status), at(1));
+        CHECK(stage_of(status, at(1)) == stage);
+    }
+    SECTION("the tray leaving in a delta of its own during the manual step")
+    {
+        status.apply_delta(1, delta_sub(sub_status), at(0));
+        status.apply_delta(2, {{"canvas_info", {{"active_tray_id", -1}}}}, at(1));
+        CHECK(stage_of(status, at(1)) == stage);
+    }
+    SECTION("a full status without a sub status during the manual step")
+    {
+        status.apply_delta(1, delta_sub(sub_status), at(0));
+        json full = result_of(PRINT_1002);
+        full["machine_status"].erase("sub_status");
+        status.apply_full(full, at(1));
+        CHECK(stage_of(status, at(1)) == stage);
+        status.apply_delta(2, {{"canvas_info", {{"active_tray_id", -1}}}}, at(2));
+        CHECK(stage_of(status, at(2)) == stage);
+    }
 }
 
 TEST_CASE("A repeated end of a short nozzle wait does not end a filament change", "[ElegooCC2Status]")
@@ -1056,10 +1093,10 @@ TEST_CASE("A new job inherits neither the tray nor the printing state of the job
                            at(0));
     } else {
         status.apply_delta(id++, {{"print_status", {{"uuid", "job2"}}}}, at(0));
-        CHECK(stage_of(status, at(0)) != 4);
+        CHECK(stage_of(status, at(0)) == 0); // no stage of its own yet: the sub status left from the job before
         status.apply_delta(id++, delta_tray(-1), at(0.5));
     }
-    CHECK(stage_of(status, at(1)) != 4);
+    CHECK(stage_of(status, at(1)) == 0);
     // Its preparation shows: the 2075 left over from the job before does not count as printing.
     status.apply_delta(id++, delta_sub(1045), at(2));
     CHECK(stage_of(status, at(2)) == 7); // Heating nozzle
@@ -1077,8 +1114,51 @@ TEST_CASE("A new job whose state comes before its uuid shows its preparation", "
     status.apply_delta(1, delta_sub(2077), at(0));
     status.apply_delta(2, machine_status(1, 0), at(0.1));
     status.apply_delta(3, machine_status(2, 1045), at(10));
+    CHECK(stage_of(status, at(10)) == 7); // Heating nozzle
     status.apply_delta(4, {{"print_status", {{"uuid", "job2"}}}}, at(10.1));
-    CHECK(stage_of(status, at(10.1)) == 7); // Heating nozzle
+    CHECK(stage_of(status, at(10.1)) == 7);
+}
+
+TEST_CASE("A new job that prints before its uuid arrives keeps printing", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status = printing_on_tray_2();
+    status.apply_delta(1, delta_sub(2077), at(0));
+    status.apply_delta(2, machine_status(1, 0), at(0.1));
+    // The next job: printing, then its uuid; its first nozzle pulse is not its preparation.
+    status.apply_delta(3, machine_status(2, 2075), at(10));
+    status.apply_delta(4, {{"print_status", {{"uuid", "job2"}}}}, at(10.1));
+    status.apply_delta(5, delta_sub(1045), at(20));
+    CHECK(stage_of(status, at(20)) == 0);
+    // Its own colour change shows.
+    status.apply_delta(6, delta_tray(1), at(30));
+    status.apply_delta(7, delta_tray(-1), at(60));
+    CHECK(stage_of(status, at(60)) == 4);
+}
+
+TEST_CASE("The first frame of a new job from the external spool shows no colour change", "[ElegooCC2Status]")
+{
+    // The job before printed on tray 2 and its end was never seen.
+    ElegooCC2Status status = printing_on_tray_2();
+    SECTION("one frame names the job, prints and empties the toolhead")
+    {
+        status.apply_delta(1,
+                           {{"machine_status", {{"status", 2}, {"sub_status", 2075}}},
+                            {"print_status", {{"uuid", "job2"}}},
+                            {"canvas_info", {{"active_tray_id", -1}}}},
+                           at(0));
+        CHECK(stage_of(status, at(0)) == 0);
+    }
+    SECTION("a gap, then the full status of the new job and the CANVAS read")
+    {
+        status.apply_delta(1, delta_sub(2075), at(0));
+        REQUIRE(status.apply_delta(3, delta_sub(2075), at(1)) == Delta::Gap);
+        json full                        = result_of(PRINT_1002);
+        full["print_status"]["uuid"]     = "job2";
+        full["print_status"]["filename"] = "job2.gcode";
+        status.apply_full(full, at(2));
+        status.apply_canvas(canvas_info(-1), at(2.5));
+        CHECK(stage_of(status, at(2.5)) == 0);
+    }
 }
 
 TEST_CASE("A tray number beyond the CANVAS plays no part in a filament change", "[ElegooCC2Status]")
@@ -1107,24 +1187,24 @@ TEST_CASE("A short nozzle heating pulse during printing does not change the stag
     status.apply_full(result_of(IDLE_1002));
     // Before the job prints, a nozzle wait is its preparation.
     status.apply_delta(1, job_status(2, 1045, "job"));
-    CHECK(stage_of(status) == 7); // Heating nozzle
+    CHECK(stage_of(status, at(0)) == 7); // Heating nozzle
     status.apply_delta(2, delta_sub(1066));
-    CHECK(stage_of(status) == 7);
+    CHECK(stage_of(status, at(0)) == 7);
     status.apply_delta(3, delta_sub(2075));
-    CHECK(stage_of(status) == 0);
+    CHECK(stage_of(status, at(0)) == 0);
     // Once it prints, 1045 and 1066 are sub-second pulses around a wait (print-observe-2: 7 pulses in print 2).
     status.apply_delta(4, delta_sub(1045));
-    CHECK(stage_of(status) == 0);
+    CHECK(stage_of(status, at(0)) == 0);
     status.apply_delta(5, delta_sub(1066));
-    CHECK(stage_of(status) == 0);
+    CHECK(stage_of(status, at(0)) == 0);
     // Manual loading and unloading still show.
     status.apply_delta(6, delta_sub(1150));
-    CHECK(stage_of(status) == 24);
+    CHECK(stage_of(status, at(0)) == 24);
     status.apply_delta(7, delta_sub(1166));
-    CHECK(stage_of(status) == 22);
+    CHECK(stage_of(status, at(0)) == 22);
     // The next job has its own preparation.
     status.apply_delta(8, job_status(2, 1045, "next job"));
-    CHECK(stage_of(status) == 7);
+    CHECK(stage_of(status, at(0)) == 7);
 }
 
 TEST_CASE("A print from the external spool never shows Changing filament", "[ElegooCC2Status]")
@@ -1133,10 +1213,11 @@ TEST_CASE("A print from the external spool never shows Changing filament", "[Ele
     status.apply_full(result_of(PRINT_1002), at(0));
     status.apply_canvas(canvas_info(-1), at(0));
     status.apply_delta(1, delta_tray(-1), at(1));
+    CHECK(stage_of(status, at(1)) == 0);
     status.apply_delta(2, delta_sub(1045), at(2));
     status.apply_delta(3, delta_sub(2075), at(3));
     status.apply_delta(4, delta_sub(1066), at(20));
-    CHECK(stage_of(status) == 0);
+    CHECK(stage_of(status, at(20)) == 0);
     CHECK(status.push_status().at("print").at("ams").at("tray_now") == "255");
     // A tray that arrives and leaves again is a CANVAS change.
     status.apply_delta(5, delta_tray(1), at(30));
@@ -1234,7 +1315,7 @@ void replay(ElegooCC2Status& status, int& next_id, const std::vector<RecordedDel
         const json print = status.push_status().at("print");
         const bool busy  = delta.stage >= 0;
         CHECK(print.at("gcode_state") == (busy ? "RUNNING" : "IDLE"));
-        CHECK(stage_of(status) == delta.stage);
+        CHECK(stage_of(status, at(0)) == delta.stage);
         CHECK(status.start_allowed() == !busy);
         CHECK(print.at("orca_outside_print") == busy);
         if (busy) {
@@ -1291,14 +1372,14 @@ TEST_CASE("Bed leveling outside a print shows leveling", "[ElegooCC2Status]")
     status.apply_full(result_of(IDLE_1002));
     status.apply_delta(1, {{"machine_status", {{"status", 5}}}});
     CHECK(status.gcode_state() == GcodeState::Running);
-    CHECK(stage_of(status) == 1); // Auto bed leveling
+    CHECK(stage_of(status, at(0)) == 1); // Auto bed leveling
     status.apply_delta(2, delta_sub(2901));
-    CHECK(stage_of(status) == 1);
+    CHECK(stage_of(status, at(0)) == 1);
     status.apply_delta(3, delta_sub(2902));
-    CHECK(stage_of(status) == 1);
+    CHECK(stage_of(status, at(0)) == 1);
     status.apply_delta(4, machine_status(1, 0));
     CHECK(status.gcode_state() == GcodeState::Idle);
-    CHECK(stage_of(status) == -1);
+    CHECK(stage_of(status, at(0)) == -1);
 }
 
 TEST_CASE("PID calibration, resonance test, self-check and firmware update show the printer busy", "[ElegooCC2Status]")
@@ -1321,7 +1402,7 @@ TEST_CASE("PID calibration, resonance test, self-check and firmware update show 
     status.apply_full(result_of(IDLE_1002));
     status.apply_delta(1, machine_status(status_code, sub_status));
     CHECK(status.gcode_state() == GcodeState::Running);
-    CHECK(stage_of(status) == stage);
+    CHECK(stage_of(status, at(0)) == stage);
     CHECK(status.push_status().at("print").at("subtask_name") == "");
 }
 
@@ -1334,7 +1415,7 @@ TEST_CASE("An unknown status shows busy, not idle", "[ElegooCC2Status]")
     status.apply_full(result_of(IDLE_1002));
     status.apply_delta(1, machine_status(status_code, 0));
     CHECK(status.gcode_state() == GcodeState::Running);
-    CHECK(stage_of(status) == -1);
+    CHECK(stage_of(status, at(0)) == -1);
     CHECK_FALSE(status.start_allowed());
 }
 
@@ -1368,14 +1449,14 @@ TEST_CASE("Returning to status 1 shows idle, not the print before the activity",
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
-    CHECK(stage_of(status) == 24);
+    CHECK(stage_of(status, at(0)) == 24);
 
     status.apply_delta(63176, machine_status(1, 0));
     print = status.push_status().at("print");
     CHECK(print.at("gcode_state") == "IDLE");
     CHECK(print.at("orca_outside_print") == false);
     CHECK(print.at("subtask_name") == "");
-    CHECK(stage_of(status) == -1);
+    CHECK(stage_of(status, at(0)) == -1);
     CHECK(status.start_allowed());
 }
 
@@ -1396,10 +1477,10 @@ TEST_CASE("A self-check step without a stage clears the stage of the step before
     ElegooCC2Status status;
     status.apply_full(result_of(IDLE_1002));
     status.apply_delta(1, machine_status(8, 2901));
-    CHECK(stage_of(status) == 1); // Auto bed leveling
+    CHECK(stage_of(status, at(0)) == 1); // Auto bed leveling
     status.apply_delta(2, delta_sub(1503));
     CHECK(status.gcode_state() == GcodeState::Running);
-    CHECK(stage_of(status) == -1); // its PID step: no Bambu stage fits
+    CHECK(stage_of(status, at(0)) == -1); // its PID step: no Bambu stage fits
 }
 
 TEST_CASE("An error or a pause reported during an activity is not hidden by the activity", "[ElegooCC2Status]")
@@ -1425,7 +1506,7 @@ TEST_CASE("An error or a pause reported during an activity is not hidden by the 
         REQUIRE(status.gcode_state() == shown);
         status.apply_delta(2, {{"machine_status", {{"status", 3}}}});
         CHECK(status.gcode_state() == GcodeState::Running);
-        CHECK(stage_of(status) == 24); // Filament loading
+        CHECK(stage_of(status, at(0)) == 24); // Filament loading
         // A full status read in between repeats the inherited sub status: still the activity.
         json full = result_of(IDLE_1002);
         full["machine_status"]["status"]     = 3;
