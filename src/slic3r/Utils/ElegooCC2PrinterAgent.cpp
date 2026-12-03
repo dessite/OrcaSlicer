@@ -629,6 +629,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     Target target;
     bool token_refreshed = false;
     bool full_notified   = false; // a refusal for too many clients was shown since the last connect or selection
+    // The session confirmed target with /system/info and a registration. The camera shows only then, and keeps showing
+    // through reconnects to the same target, until a check fails for good.
+    bool confirmed = false;
     // Raised by every start and stop, so callbacks of an earlier session are dropped even while generations read zero.
     std::uint64_t attempt = 0;
     std::shared_ptr<ElegooCC2Session> session;
@@ -709,7 +712,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         std::uint64_t id;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            id           = ++attempt;
+            id        = ++attempt;
+            confirmed = confirmed && std::tie(this->target.dev_id, this->target.host, this->target.http_port, this->target.token) ==
+                                         std::tie(target.dev_id, target.host, target.http_port, target.token);
             this->target = target;
         }
         const std::weak_ptr<Shared> weak = weak_from_this();
@@ -762,7 +767,13 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 full_notified = full;
         }
         if (ok) {
-            if (current(id, gen) && callback)
+            if (!current(id, gen))
+                return;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                confirmed = true;
+            }
+            if (callback)
                 callback(ConnectStatusOk, device, "");
             return;
         }
@@ -795,6 +806,10 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         }
         // The session has given up for good.
         leave();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            confirmed = false;
+        }
         // Neutral reasons only: the GUI clears the access code on "5" and shows a network hint on "-1".
         if (callback)
             callback(ConnectStatusFailed, device, reason);
@@ -1598,13 +1613,13 @@ CameraStreamMode ElegooCC2PrinterAgent::get_camera_stream_mode() const
 
 // Read on every Monitor refresh, and a changed URL stops the preview, so it is built from the session's preset target
 // alone: no I/O, and nothing the printer reports. The camera server's port and path are fixed on the CC2 and need no
-// token.
+// token. Empty until the session has confirmed the printer, so nothing connects to a host that is not the preset's CC2.
 std::string ElegooCC2PrinterAgent::get_camera_url() const
 {
     std::string host;
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
-        if (!m_shared->session_mode || !m_shared->session)
+        if (!m_shared->session_mode || !m_shared->session || !m_shared->confirmed)
             return {};
         host = m_shared->target.host;
     }

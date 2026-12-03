@@ -1739,6 +1739,99 @@ TEST_CASE("With the flag on the CC2 offers its camera stream from the preset hos
     CHECK(rig.agent->get_camera_url().empty());
 }
 
+TEST_CASE("The CC2 shows its camera only once the printer is confirmed", "[ElegooCC2PrinterAgent]")
+{
+    auto printer       = std::make_shared<FakePrinter>();
+    printer->hold_info = true;
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(until([&] { return printer->info_held.load(); }));
+    rig.settle(50ms);
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK(rig.agent->get_camera_url().empty());
+
+    printer->hold_info = false;
+    REQUIRE(rig.connected());
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::http);
+    rig.finish();
+}
+
+TEST_CASE("A CC2 that refuses the registration shows no camera", "[ElegooCC2PrinterAgent]")
+{
+    auto printer      = std::make_shared<FakePrinter>();
+    printer->full_for = 100;
+    AgentRig rig(printer, 2, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 150ms; });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.pump([&] { return !rig.notes.empty(); }));
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK(rig.agent->get_camera_url().empty());
+    rig.finish();
+}
+
+TEST_CASE("A reconnect to the confirmed CC2 keeps its camera", "[ElegooCC2PrinterAgent]")
+{
+    const bool by_session = GENERATE(true, false);
+    CAPTURE(by_session);
+    AgentRig rig(std::make_shared<FakePrinter>(), 2);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    const std::string url = rig.agent->get_camera_url();
+    REQUIRE_FALSE(url.empty());
+
+    // The new connection checks /system/info again; the camera stays while it waits.
+    rig.printer->hold_info = true;
+    if (by_session)
+        rig.printer->drop = true;
+    else
+        REQUIRE(rig.connect());
+    REQUIRE(until([&] { return rig.printer->info_held.load(); }));
+    rig.settle(50ms);
+    CHECK(rig.agent->get_camera_url() == url);
+
+    rig.printer->hold_info = false;
+    REQUIRE(rig.pump([&] { return rig.printer->connections == 2 && rig.connects.size() == 2; }));
+    CHECK(rig.agent->get_camera_url() == url);
+    rig.finish();
+}
+
+TEST_CASE("A CC2 that fails its check after a reconnect shows no camera until it is confirmed again", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig(std::make_shared<FakePrinter>(), 2);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    REQUIRE_FALSE(rig.agent->get_camera_url().empty());
+
+    rig.printer->refuse_token = true;
+    rig.printer->drop         = true;
+    REQUIRE(rig.pump([&] { return rig.connects.size() == 2; }));
+    CHECK(std::get<2>(rig.connects[1]) == "unauthorized");
+    CHECK(rig.agent->get_camera_url().empty());
+
+    rig.printer->refuse_token = false;
+    rig.printer->hold_info    = true;
+    REQUIRE(rig.connect());
+    REQUIRE(until([&] { return rig.printer->info_held.load(); }));
+    rig.settle(50ms);
+    CHECK(rig.agent->get_camera_url().empty());
+    rig.printer->hold_info = false;
+    REQUIRE(rig.pump([&] { return !rig.agent->get_camera_url().empty(); }));
+    rig.finish();
+}
+
+TEST_CASE("A printer the preset no longer points at shows no camera", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    REQUIRE_FALSE(rig.agent->get_camera_url().empty());
+
+    rig.tokens.clear();
+    CHECK_FALSE(rig.connect());
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK(rig.agent->get_camera_url().empty());
+    rig.finish();
+}
+
 TEST_CASE("The CC2 starts its camera preview by itself only while it offers the stream", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
