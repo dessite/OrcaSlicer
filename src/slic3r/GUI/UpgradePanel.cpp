@@ -666,12 +666,13 @@ void MachineInfoPanel::update_printer_imgs(MachineObject* obj)
     try
     {
         m_img_extra_ams = ScalableBitmap(this, "extra_icon_png", 160);
+        // Also behind a custom picture: rescale_bitmaps() falls back to it when the file no longer loads.
+        m_img_printer   = ScalableBitmap(this, source.fallback_resource, 160);
         if (custom_bmp.IsOk()) {
             m_custom_printer_picture = *source.custom_file;
             m_printer_img->SetBitmap(custom_bmp);
         } else {
             m_custom_printer_picture.reset();
-            m_img_printer = ScalableBitmap(this, source.fallback_resource, 160);
             m_printer_img->SetBitmap(m_img_printer.bmp());
         }
         m_printer_img->Refresh();
