@@ -2139,8 +2139,7 @@ TEST_CASE("While a delta gap is repaired a pause is not sent", "[ElegooCC2Printe
     REQUIRE(rig.connected());
     // A first delta, so the next one can miss an id; shown once the GUI has applied it.
     rig.printer->push_delta({{"heater_bed", {{"temperature", 40}}}});
-    rig.pump([&] { return bed_shown(rig, 40.0); });
-    REQUIRE(bed_shown(rig, 40.0));
+    REQUIRE(rig.pump([&] { return bed_shown(rig, 40.0); }));
     // A delta is missing; the full status that repairs the model waits.
     rig.printer->gap_next_delta = true;
     rig.printer->push_delta({{"heater_bed", {{"temperature", 41}}}});
@@ -2151,8 +2150,7 @@ TEST_CASE("While a delta gap is repaired a pause is not sent", "[ElegooCC2Printe
     // The repairing status is recognisable by its bed temperature; it reaches the GUI once the session applied it.
     rig.printer->locked([](FakePrinter& p) { return p.full["heater_bed"] = {{"temperature", 55}}; });
     rig.printer->hold_full = false;
-    rig.pump([&] { return bed_shown(rig, 55.0); });
-    REQUIRE(bed_shown(rig, 55.0));
+    REQUIRE(rig.pump([&] { return bed_shown(rig, 55.0); }));
     CHECK(rig.printer->count(1021) == 0);
     REQUIRE(rig.notes.size() == 1);
     CHECK(rig.notes[0].second == pause_failed);
@@ -2327,7 +2325,8 @@ TEST_CASE("Deselecting the printer, turning the flag off or closing the app ends
     CAPTURE(way);
     auto printer      = std::make_shared<FakePrinter>();
     printer->full_for = 100;
-    AgentRig rig(printer, 2, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 150ms; });
+    // A retry interval far above the 20 ms flag timer, so a slow test machine still notices the flag before a retry.
+    AgentRig rig(printer, 2, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 400ms; });
     REQUIRE(rig.connect());
     REQUIRE(rig.pump([&] { return !rig.notes.empty(); }));
     if (way == 0)
@@ -2336,7 +2335,7 @@ TEST_CASE("Deselecting the printer, turning the flag off or closing the app ends
         *rig.flag = false;
     else
         rig.agent.reset();
-    rig.settle(500ms); // more than three retry intervals
+    rig.settle(1000ms); // more than two retry intervals
     CHECK(printer->registrations == 1);
     CHECK(rig.http.requests().size() == 1);
     CHECK(rig.connects.empty());
@@ -2773,8 +2772,7 @@ TEST_CASE("While a delta gap is repaired a Print sends nothing", "[ElegooCC2Prin
     REQUIRE(dialog_ready(rig));
     // A first delta, so the next one can miss an id; shown once the GUI has applied it.
     rig.printer->push_delta({{"heater_bed", {{"temperature", 40}}}});
-    rig.pump([&] { return bed_shown(rig, 40.0); });
-    REQUIRE(bed_shown(rig, 40.0));
+    REQUIRE(rig.pump([&] { return bed_shown(rig, 40.0); }));
     // After the first status read a delta is missing, and the full status that repairs the model waits.
     rig.printer->gap_next_delta = true;
     rig.printer->locked([](FakePrinter& p) { return p.delta_on_storage = nlohmann::json{{"heater_bed", {{"temperature", 41}}}}; });

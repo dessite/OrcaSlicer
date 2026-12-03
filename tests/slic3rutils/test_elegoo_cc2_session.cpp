@@ -93,6 +93,7 @@ struct Observations
     std::vector<std::string> failures;
     std::vector<std::string> mqtt_clients;
     std::vector<Clock::time_point> requests; // when each api_request arrived, PINGs included
+    std::vector<Clock::time_point> registered; // when each api_register arrived
     std::vector<std::string> passwords;
     std::vector<std::string> filters;
     std::vector<json> layer_params;
@@ -179,6 +180,10 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
         const auto reg           = Slic3r::Mqtt::parse_publish(peer.read_packet());
         if (!reg || reg->topic != root + "api_register" || json::parse(reg->payload) != json{{"request_id", id}, {"client_id", id}})
             throw std::runtime_error("Wrong registration");
+        {
+            std::lock_guard<std::mutex> lock(seen->mutex);
+            seen->registered.push_back(Clock::now());
+        }
         const unsigned registration = ++seen->registrations;
         publish(peer, client + "register_response", {{"error", registration <= options.full_for ? "too many clients" : options.registration}});
         int delta_id = 100;
@@ -546,14 +551,16 @@ TEST_CASE("Too many clients retries after at least 30 seconds instead of giving 
     Printer p(options, 2, t);
     REQUIRE(until([&] { return p.seen->failure() == "too_many_clients"; }));
     CHECK_FALSE(p.session->ready());
-    // No attempt within the retry interval, although the reconnect backoff is far shorter.
-    CHECK_FALSE(until([&] { return p.http.requests().size() > 1; }, 200ms));
     REQUIRE(until([&] { return p.seen->connects == 1; }, 2s));
     CHECK(p.session->ready());
     CHECK(p.seen->registrations == 2);
     {
         std::lock_guard<std::mutex> lock(p.seen->mutex);
         CHECK(p.seen->mqtt_clients == std::vector<std::string>{client_id, client_id});
+        // The whole retry interval passes between the refused registration and the next, although the reconnect
+        // backoff is far shorter. A slow test machine can only make the gap longer.
+        REQUIRE(p.seen->registered.size() == 2);
+        CHECK(p.seen->registered[1] - p.seen->registered[0] >= t.too_many_clients_retry);
     }
     p.finish();
 }
@@ -578,22 +585,27 @@ TEST_CASE("The session keeps its registration alive with a request at least ever
     // as one: on the printer a read after 100 s of PINGs alone was still answered.
     CHECK(Slic3r::ElegooCC2Timings{}.app_ping <= 30s);
 
-    Printer p;
+    auto t     = timings();
+    t.app_ping = 50ms;
+    Printer p({}, 1, t);
     REQUIRE(p.connected());
+    // From the start to the end of an idle window, no gap is longer than one period plus room for a busy test machine.
     const auto idle = Clock::now();
-    std::this_thread::sleep_for(20 * timings().app_ping);
-    std::vector<Clock::time_point> requests;
+    std::this_thread::sleep_for(20 * t.app_ping);
+    const auto end = Clock::now();
+    std::vector<Clock::time_point> marks{idle};
     {
         std::lock_guard<std::mutex> lock(p.seen->mutex);
         for (const auto at : p.seen->requests)
-            if (at >= idle)
-                requests.push_back(at);
+            if (at >= idle && at <= end)
+                marks.push_back(at);
     }
-    REQUIRE(requests.size() >= 10);
+    REQUIRE(marks.size() >= 11);
+    marks.push_back(end);
     Clock::duration longest{};
-    for (std::size_t i = 1; i < requests.size(); ++i)
-        longest = std::max(longest, requests[i] - requests[i - 1]);
-    CHECK(longest < 4 * timings().app_ping);
+    for (std::size_t i = 1; i < marks.size(); ++i)
+        longest = std::max(longest, marks[i] - marks[i - 1]);
+    CHECK(longest < t.app_ping + 150ms);
     CHECK(p.seen->registrations == 1);
     p.finish();
 }
