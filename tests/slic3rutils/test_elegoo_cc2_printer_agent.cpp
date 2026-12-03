@@ -2304,6 +2304,22 @@ TEST_CASE("A full client list keeps the printer selected, notifies once and conn
     rig.finish();
 }
 
+TEST_CASE("A full client list the GUI learns of only after the retry got in shows no notice", "[ElegooCC2PrinterAgent]")
+{
+    auto printer      = std::make_shared<FakePrinter>();
+    printer->full_for = 1;
+    AgentRig rig(printer, 2, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 100ms; });
+    REQUIRE(rig.connect());
+    // The GUI is busy until the retry got in (the serial number shows only on a ready connection): the refusal
+    // waits in its queue meanwhile.
+    REQUIRE(until([&] { return rig.agent->display_serial(agent_dev_id).has_value(); }));
+    CHECK(printer->registrations == 2);
+    REQUIRE(rig.pump([&] { return !rig.connects.empty(); }));
+    CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusOk);
+    CHECK(rig.notes.empty());
+    rig.finish();
+}
+
 TEST_CASE("Deselecting the printer, turning the flag off or closing the app ends the retries after too many clients",
           "[ElegooCC2PrinterAgent]")
 {

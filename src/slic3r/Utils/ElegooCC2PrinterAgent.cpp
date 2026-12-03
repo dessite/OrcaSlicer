@@ -753,7 +753,6 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         std::string device;
         bool refresh = false;
         const bool full = !ok && reason == "too_many_clients";
-        bool first_full = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (id != attempt)
@@ -764,16 +763,14 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 refresh = reason == "unauthorized" && !token_refreshed;
                 token_refreshed |= refresh;
             }
-            first_full = full && !full_notified;
-            if (full || ok)
-                full_notified = full;
         }
         if (ok) {
             if (!current(id, gen))
                 return;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                confirmed = true;
+                confirmed     = true;
+                full_notified = false;
             }
             if (callback)
                 callback(ConnectStatusOk, device, "");
@@ -785,6 +782,15 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2: the printer has too many clients, retrying in "
                                        << std::chrono::duration_cast<std::chrono::seconds>(timings.too_many_clients_retry).count()
                                        << " s";
+            // Generation 0: the session still waits for a slot. Once a retry got in, the refusal is old news.
+            if (!current(id, 0))
+                return;
+            bool first_full;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                first_full    = !full_notified;
+                full_notified = true;
+            }
             if (first_full) {
                 const MachineObject* obj = find_machine(app, device);
                 notify(obj, format(_u8L("Connect %s failed! [SN:%s, code=%s]"), obj ? obj->get_dev_name() : device, device, reason));
@@ -1814,7 +1820,7 @@ bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
         error = [&] {
             GUI::GUI_App& app             = GUI::wxGetApp();
             PresetBundle* preset_bundle   = app.preset_bundle;
-            const std::string client_id   = client_id_for(app.app_config ? app.app_config->get("slicer_uuid") : "");
+            const std::string client_id   = client_id_for(installation_id());
             DeviceManager* device_manager = app.getDeviceManager();
             if (device_manager)
                 obj = device_manager->get_my_machine(dev_id);
