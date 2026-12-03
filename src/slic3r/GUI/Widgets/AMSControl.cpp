@@ -847,6 +847,8 @@ void AMSControl::Reset()
     m_ams_info.clear();
     m_ext_info.clear();
     m_dev_id.clear();
+    m_last_ams_id.clear();
+    m_last_tray_id.clear();
     ClearAms();
 
     Layout();

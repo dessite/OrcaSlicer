@@ -145,9 +145,17 @@ std::optional<int> pause_stage(int code)
 
 // A status of something the printer does outside a print (SDK elegoo_fdm_cc2_message_adapter.cpp:726-890: 3 filament
 // loading, 4 unloading, 5 bed leveling, 6 PID calibration, 7 resonance test, 8 self-check, 9 firmware update, 10 homing,
-// 13 extruder loading or unloading) or one this code does not know. 0 initialization, 11 file transfer and 12 video
-// composing read as idle; start_allowed() still refuses them.
-bool activity(int status) { return status >= 3 && status != 11 && status != 12 && status != 14 && status != 15; }
+// 13 extruder loading or unloading) or one this code does not know, negative ones included. 0 initialization, 11 file
+// transfer, 12 video composing and a status that is missing or not a number read as idle; start_allowed() still
+// refuses them.
+bool activity(const json& status)
+{
+    const std::optional<int> code = int_at(status, {"machine_status", "status"});
+    return code && (*code < 0 || (*code >= 3 && *code != 11 && *code != 12 && *code != 14 && *code != 15));
+}
+
+bool failed_sub_status(int sub_status) { return sub_status == 2503 || sub_status == 2504; }
+bool paused_sub_status(int sub_status) { return sub_status == 2501 || sub_status == 2502 || sub_status == 2505; }
 
 // Orca's stage (get_stage_string) for an activity outside a print, nullopt where no Bambu stage fits (PID calibration,
 // firmware update, an unknown status or step).
@@ -231,24 +239,32 @@ void ElegooCC2Status::track_job(const json& frame)
     // or by a frame changing the status or sub status to running (2 without 2077, which may come in two frames).
     // A field that is not a valid integer counts as missing, so it changes nothing.
     const int sub_status     = sub_status_of(m_status);
-    const bool status_change = int_at(frame, {"machine_status", "status"}) || int_at(frame, {"machine_status", "sub_status"});
-    if (status_change && ((raw_status() == 2 && sub_status != 2077) || activity(raw_status())))
+    const std::optional<int> frame_sub = int_at(frame, {"machine_status", "sub_status"});
+    const bool status_change           = int_at(frame, {"machine_status", "status"}) || frame_sub;
+    if (status_change && ((raw_status() == 2 && sub_status != 2077) || activity(m_status)))
         m_finished_job.reset();
     // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
-    // do not change what the finished print shows.
-    if (int_at(frame, {"machine_status", "sub_status"}) == 2077 || string_at(frame, {"print_status", "state"}) == "complete")
+    // do not change what the finished print shows. During an activity a full status still says "complete" of the
+    // print before, which is over.
+    if (!activity(m_status) && (frame_sub == 2077 || string_at(frame, {"print_status", "state"}) == "complete"))
         m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
+    // The sub status an activity's first frame, which carries the status alone, leaves from before it: until a frame
+    // reports another one (a full status repeats it), it says nothing of the activity.
+    if (!activity(m_status) || (frame_sub && frame_sub != m_inherited_sub_status))
+        m_inherited_sub_status.reset();
+    else if (!frame_sub && int_at(frame, {"machine_status", "status"}))
+        m_inherited_sub_status = sub_status;
+
     // An activity outside a print has stages of its own (push_status), which never become the job's.
-    const GcodeState state = gcode_state();
-    if (state == GcodeState::Running && !activity(raw_status())) {
+    if (printing_run()) {
         // Once the job prints, a nozzle wait (1045) is a pulse of under a second around a temperature change, as 1066
         // ends one: it keeps the stage. Only a frame carrying 2075 says so: a 2075 left in the merged status may be
         // the job before's.
         m_job_printing = m_job_printing || int_at(frame, {"machine_status", "sub_status"}) == 2075;
         if (const std::optional<int> stage = running_stage(sub_status); stage && !(sub_status == 1045 && m_job_printing))
             m_running_stage = stage;
-    } else if (state != GcodeState::Pause) {
+    } else if (gcode_state() != GcodeState::Pause) {
         m_job_printing = false; // the job ended: the next one prepares again, whichever frame comes first
     }
 }
@@ -268,7 +284,7 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
     // Only a job that prints changes colour: the tray a job's preparation loads or unloads, or the tray the job before
     // left in the toolhead, opens no window.
     if (const std::optional<int> tray = tray_at(frame)) {
-        if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && gcode_state() == GcodeState::Running && m_job_printing)
+        if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && printing_run() && m_job_printing)
             m_filament_change = FilamentChange{now};
         else if (*tray >= 0 && m_filament_change)
             m_filament_change->loaded = true;
@@ -292,9 +308,10 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
             break;
         }
     }
-    // A pause, a failure or the end of the print wins, and so does a manual load or unload (1150-1166), which shows
-    // its own stage; a change the printer never finishes shows for a limited time (push_status ends it on time).
-    if (m_filament_change && (gcode_state() != GcodeState::Running || (sub_status >= 1150 && sub_status <= 1166) ||
+    // A pause, a failure, the end of the print or an activity outside it wins, and so does a manual load or unload
+    // (1150-1166), which shows its own stage; a change the printer never finishes shows for a limited time (push_status
+    // ends it on time).
+    if (m_filament_change && (!printing_run() || (sub_status >= 1150 && sub_status <= 1166) ||
                               now - m_filament_change->opened >= FILAMENT_CHANGE_LIMIT))
         m_filament_change.reset();
 }
@@ -320,21 +337,24 @@ json ElegooCC2Status::canvas_result() const
 ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
 {
     // The first matching row wins: a print that pauses, stops or ends still reports status 2. An activity outside a
-    // print comes first, as its first frame carries the status alone, over the sub status of what came before.
+    // print comes first, as its first frame carries the status alone, over the sub status of what came before; a
+    // failure or a pause reported during the activity still wins.
     const int status       = raw_status();
     const int sub_status   = sub_status_of(m_status);
     const std::string uuid = job_uuid();
-    if (activity(status))
+    if (activity(m_status) &&
+        (sub_status == m_inherited_sub_status || !(failed_sub_status(sub_status) || paused_sub_status(sub_status))))
         return GcodeState::Running;
-    if (status == 14 || sub_status == 2503 || sub_status == 2504)
+    if (status == 14 || failed_sub_status(sub_status))
         return GcodeState::Failed;
-    if (status == 15 || sub_status == 2501 || sub_status == 2502 || sub_status == 2505)
+    if (status == 15 || paused_sub_status(sub_status))
         return GcodeState::Pause;
     if (m_finished_job && (uuid.empty() || uuid == m_finished_job->uuid))
         return GcodeState::Finish;
     if (status == 2 || (!uuid.empty() && active_phase(sub_status)))
         return GcodeState::Running;
-    // Idle, and also FileSending (11), initialization, update and unknown states: start_allowed() tells them apart.
+    // Idle (1), and also initialization (0), FileSending (11), video composing (12) and a missing status:
+    // start_allowed() tells them apart.
     return GcodeState::Idle;
 }
 
@@ -343,7 +363,7 @@ bool ElegooCC2Status::start_allowed() const
     if (raw_status() != 1)
         return false;
     const int sub_status = sub_status_of(m_status);
-    if (active_phase(sub_status) || sub_status == 2501 || sub_status == 2502 || sub_status == 2503 || sub_status == 2505)
+    if (active_phase(sub_status) || paused_sub_status(sub_status) || sub_status == 2503)
         return false;
     switch (gcode_state()) {
     case GcodeState::Idle: return job_uuid().empty() && !active_phase(sub_status);
@@ -364,8 +384,10 @@ std::string ElegooCC2Status::job_filename() const
 bool ElegooCC2Status::started_after(const std::string& previous_uuid, const std::string& name) const
 {
     const std::string uuid = job_uuid();
-    return gcode_state() == GcodeState::Running && !uuid.empty() && uuid != previous_uuid && job_filename() == name;
+    return printing_run() && !uuid.empty() && uuid != previous_uuid && job_filename() == name;
 }
+
+bool ElegooCC2Status::printing_run() const { return gcode_state() == GcodeState::Running && !activity(m_status); }
 
 int ElegooCC2Status::raw_status() const { return int_at(m_status, {"machine_status", "status"}).value_or(-1); }
 
@@ -385,15 +407,14 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
     p["print_error"]         = 0;
     p["mc_print_error_code"] = 0;
 
-    // Busy outside a print: no job shows, and the zeros and the empty name replace what MachineObject keeps of the last
-    // print (a key a message leaves out keeps its value), whose progress and layer the printer still reports.
-    const bool outside_print = activity(raw_status());
+    // Busy outside a print: no job. The Orca-only orca_outside_print, always said so that the end of the activity
+    // turns it off, has the Device tab show the stage without job values, so the progress, time and layer of the last
+    // print, which the printer still reports, are left out; the empty name replaces the one MachineObject keeps.
+    const bool outside_print = activity(m_status);
+    p["orca_outside_print"]  = outside_print;
     if (outside_print) {
-        p["mc_percent"]        = 0;
-        p["mc_remaining_time"] = 0;
-        p["layer_num"]         = 0;
-        p["subtask_name"]      = "";
-        p["gcode_file"]        = "";
+        p["subtask_name"] = "";
+        p["gcode_file"]   = "";
     } else {
         if (const std::optional<int> percent = int_at(m_status, {"machine_status", "progress"}))
             p["mc_percent"] = *percent;
@@ -425,7 +446,7 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
         p["job_id"] = uuid;
 
     std::optional<int> stage;
-    if (outside_print) {
+    if (state == GcodeState::Running && outside_print) {
         stage = activity_stage(raw_status(), sub_status_of(m_status));
     } else if (state == GcodeState::Running) {
         // 4: Changing filament, until the window closes or its time runs out without another frame (a heartbeat).

@@ -59,6 +59,8 @@ private:
     void track_job(const nlohmann::json& frame);
     // Opens, advances and closes the filament change window from the fields the incoming frame carries.
     void track_filament_change(const nlohmann::json& frame, Clock::time_point now);
+    // Running a job: Running, and not because of an activity outside a print.
+    bool printing_run() const;
 
     nlohmann::json m_status = nlohmann::json::object(); // the merged 1002 and 6000 results
     std::optional<int> m_last_delta_id;
@@ -78,6 +80,8 @@ private:
     std::optional<FinishedJob> m_finished_job;
     std::optional<int> m_running_stage; // of m_job_uuid
     bool m_job_printing = false;        // m_job_uuid reached printing (2075): its preparation is over
+    // The sub status an activity outside a print began over, until a frame reports another one.
+    std::optional<int> m_inherited_sub_status;
 
     // A CANVAS filament change during a print: from the tray leaving the toolhead (active_tray_id -1) until the
     // nozzle waited for the new filament's temperature (the second M109 of the change), at most a fixed time.

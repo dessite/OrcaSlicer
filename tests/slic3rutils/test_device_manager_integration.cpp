@@ -996,6 +996,69 @@ TEST_CASE("An extruder without filament or a reported slot clears the path drawn
     CHECK(GUI::StatusPanel::unloaded_path_ams(&agent, "1", "0") == "1");
 }
 
+TEST_CASE("A CC2 busy outside a print after a finished print shows no job values", "[DeviceManager]")
+{
+    // parse_json needs the running app for every status push; the flag is read by the same call it makes.
+    ConnectedPrinter p("IDLE");
+    const auto parse = [&](const ElegooCC2Status& status) {
+        const json print = status.push_status().at("print");
+        p.printer.parse_outside_print(print);
+        return print;
+    };
+
+    ElegooCC2Status status;
+    status.apply_full({{"machine_status", {{"status", 2}, {"sub_status", 2075}, {"progress", 64}}},
+                       {"print_status", {{"uuid", "job-1"}, {"filename", "cube.gcode"}, {"remaining_time_sec", 2400}, {"current_layer", 21}}}});
+    json print = parse(status);
+    REQUIRE(print.at("gcode_state") == "RUNNING");
+    CHECK(print.at("mc_percent") == 64);
+    CHECK_FALSE(p.printer.outside_print);
+    // The end of the print: the printer still reports its progress and last layer afterwards.
+    status.apply_delta(1, {{"machine_status", {{"sub_status", 2077}}}});
+    status.apply_delta(2, {{"machine_status", {{"status", 1}, {"sub_status", 0}, {"progress", 100}}},
+                           {"print_status", {{"uuid", ""}, {"remaining_time_sec", 0}, {"current_layer", 45}, {"state", "complete"}}}});
+    print = parse(status);
+    REQUIRE(print.at("gcode_state") == "FINISH");
+    CHECK_FALSE(p.printer.outside_print);
+
+    // A filament load: busy with its stage, and none of the print's progress, time or layer.
+    status.apply_delta(3, {{"machine_status", {{"status", 3}}}});
+    print = parse(status);
+    CHECK(print.at("gcode_state") == "RUNNING");
+    CHECK(print.at("stg_cur") == 24); // Filament loading
+    CHECK(p.printer.outside_print);
+    for (const char* key : {"mc_percent", "mc_remaining_time", "layer_num", "total_layer_num", "job_id"}) {
+        CAPTURE(key);
+        CHECK_FALSE(print.contains(key));
+    }
+
+    // The load ends: the normal idle view.
+    status.apply_delta(4, {{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
+    print = parse(status);
+    CHECK(print.at("gcode_state") == "IDLE");
+    CHECK_FALSE(p.printer.outside_print);
+}
+
+TEST_CASE("A status without the outside-print key shows the job as before", "[DeviceManager]")
+{
+    ConnectedPrinter p("IDLE");
+    p.printer.outside_print = true; // as a CC2 left it before another agent's status
+    p.printer.parse_outside_print({{"command", "push_status"}, {"gcode_state", "RUNNING"}, {"mc_percent", 42}});
+    CHECK_FALSE(p.printer.outside_print);
+    // A value that is not a boolean counts as missing.
+    p.printer.parse_outside_print({{"orca_outside_print", 1}});
+    CHECK_FALSE(p.printer.outside_print);
+}
+
+TEST_CASE("The outside-print flag ends when the printer object is reset for a new connection", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    p.printer.parse_outside_print({{"orca_outside_print", true}});
+    REQUIRE(p.printer.outside_print);
+    p.printer.reset();
+    CHECK_FALSE(p.printer.outside_print);
+}
+
 TEST_CASE("A click on the video area toggles play only with the opt-in", "[DeviceManager]")
 {
     TestPrinterAgent agent("integration-agent");

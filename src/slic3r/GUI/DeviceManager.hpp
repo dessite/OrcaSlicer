@@ -479,6 +479,9 @@ public:
     int     curr_layer = 0;
     int     total_layers = 0;
     bool    is_support_layer_num { false };
+    // Orca: busy outside a print (the Orca-only orca_outside_print, false when a status leaves it out): the Device
+    // tab shows the stage and no job values.
+    bool    outside_print { false };
     bool    nozzle_blob_detection_enabled{ false };
     time_t  nozzle_blob_detection_hold_start = 0;
 
@@ -899,6 +902,8 @@ public:
 
     void set_print_state(std::string status);
     void update_print_progress(const nlohmann::json& value);
+    // Reads orca_outside_print from a status push.
+    void parse_outside_print(const nlohmann::json& push);
 
     bool is_connected();
     bool is_connecting();

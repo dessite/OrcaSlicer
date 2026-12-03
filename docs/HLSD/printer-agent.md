@@ -262,9 +262,13 @@ valid `machine_status.status` fails the read that asked for it.
 leveling (5), PID calibration (6), the resonance test (7), the self-check (8), a firmware update (9), homing (10),
 extruder loading or unloading (13) and any status this code does not know show as RUNNING with an existing Bambu
 stage where one fits (Filament loading or unloading, Heating nozzle, Auto bed leveling, Vibration compensation,
-Homing toolhead) and none otherwise. They show no job: the status sends zero progress, time and layer and an empty
-file name, because `MachineObject` would otherwise keep the last print's, which the printer still reports. Such a
-status releases the FINISH latch, so the return to status 1 shows idle. `start_allowed()` refuses them all.
+Homing toolhead) and none otherwise. They show no job: the status says `orca_outside_print` (below) and leaves out
+progress, time and layer, which the printer still reports for the last print, and an empty file name replaces the one
+`MachineObject` keeps. The first frame of an activity carries the status alone, over the sub status of what came
+before, so that sub status is ignored until a frame reports another one; a failure or a pause reported during the
+activity shows as such. Such a status releases the FINISH latch, and a full status read during it does not set the
+latch again from the last print's "complete", so the return to status 1 shows idle. A filament change window of a
+print neither opens nor stays open during an activity. `start_allowed()` refuses them all.
 
 **CANVAS during a print.** The CANVAS info lives in the merged status: the 2005 read at connect, then the
 deltas, which carry `canvas_info.active_tray_id` and, with a change of trays, the whole `canvas_list`. A full
@@ -352,11 +356,16 @@ in its status messages.
   only once all three fans have a reading and carries the speeds read so far in this key, which lets
   each card show its own speed as soon as it arrives. The key is Orca's own so `DevFan` parses
   `fan_gear` the same way for every printer.
+- `orca_outside_print` status key, read only from a status push, where absent reads as `false`. `true`, for
+  a printer busy outside a print, has the Device tab show the stage alone, with the job name, progress,
+  remaining time and layers not available and the job buttons disabled, as for an idle printer. A status
+  cannot do this otherwise: `MachineObject` keeps the progress of the last print once one was reported,
+  and no remaining time shows as not available in both the remaining and the end time.
 
-`MachineObject` keeps a key a message leaves out, so the CC2 agent sends both status keys in every
+`MachineObject` keeps a key a message leaves out, so the CC2 agent sends these status keys in every
 status, with `false` or `null` for what has no reading: the first full status of a new connection, a
 reconnect of the same session included, replaces them, while deltas within a connection keep the last
-reading. The device manager also clears both when it resets the printer object for another connection
+reading. The device manager also clears them when it resets the printer object for another connection
 or agent.
 
 ## Compatibility constraints
