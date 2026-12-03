@@ -1235,6 +1235,17 @@ TEST_CASE("Each read-only fan card shows its own fan's reading", "[DeviceManager
     CHECK(readings(p.printer) == Readings{"-", "0%", "-"});
 }
 
+TEST_CASE("A fan speed outside one byte in the Orca-only key shows as no reading", "[DeviceManager]")
+{
+    ConnectedPrinter p("RUNNING");
+    p.agent->offers_fan_control = false;
+    receive(p.printer, json{{"orca_fan_speeds_read", json::array({510, -1, 1e300})}});
+    CHECK(readings(p.printer) == Readings{"-", "-", "-"});
+
+    receive(p.printer, json{{"orca_fan_speeds_read", json::array({255, 0, 127.5})}});
+    CHECK(readings(p.printer) == Readings{"100%", "0%", "-"});
+}
+
 TEST_CASE("Fan cards show every speed when the printer does not say which fans it has read", "[DeviceManager]")
 {
     // Every other printer sends no orca_fan_speeds_read; a stopped fan reads 0%, as before.

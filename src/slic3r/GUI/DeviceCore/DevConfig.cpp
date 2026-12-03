@@ -33,8 +33,11 @@ void DevConfig::ParseConfig(const json& print_json)
 
     if (const auto speeds = print_json.find("orca_fan_speeds_read"); speeds != print_json.end() && speeds->is_array()) {
         m_orca_fan_speeds_read.clear();
-        for (const json& speed : *speeds)
-            m_orca_fan_speeds_read.push_back(speed.is_number() ? std::optional<int>(speed.get<int>()) : std::nullopt);
+        // A whole byte (0-255) is a reading; anything else is none.
+        for (const json& speed : *speeds) {
+            const bool byte = speed.is_number_integer() && speed >= 0 && speed <= 255;
+            m_orca_fan_speeds_read.push_back(byte ? std::optional<int>(speed.get<int>()) : std::nullopt);
+        }
     }
 }
 
