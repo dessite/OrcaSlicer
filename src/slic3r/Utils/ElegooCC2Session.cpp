@@ -79,8 +79,8 @@ struct Connection
     bool announced         = false;
     bool received_pong     = false;
     int initial_reads      = 0;
-    bool changing_filament = false;
-    std::optional<std::uint64_t> canvas_run; // the status's run when the latest CANVAS read was sent
+    std::optional<std::uint64_t> changing_filament; // the status's run a manual load or unload (1150-1166) was reported in
+    std::optional<std::uint64_t> canvas_run;        // the status's run when the latest CANVAS read was sent
     std::string layer_uuid;
     std::string terminal_reason;
     Clock::time_point registration_deadline, last_pong, next_ping, next_heartbeat;
@@ -174,9 +174,10 @@ struct Connection
         if (machine != frame.end()) {
             if (const auto sub = Agent::integer<int>(*machine, "sub_status")) {
                 const bool changing = *sub >= 1150 && *sub <= 1166;
-                if (changing_filament && !changing)
+                // Its end refreshes the slots within its own run: a later job's frame ends nothing of it.
+                if (!changing && changing_filament == status.run_serial())
                     request(2005, {}, due(), Purpose::Canvas);
-                changing_filament = changing;
+                changing_filament = changing ? std::optional<std::uint64_t>(status.run_serial()) : std::nullopt;
             }
         }
 
@@ -203,7 +204,7 @@ struct Connection
                 // The CANVAS read of a resync also covers a filament change the full status shows over; one it does
                 // not say anything of may still go on.
                 if (resync && Agent::integer<int>(result->at("machine_status"), "sub_status"))
-                    changing_filament = false;
+                    changing_filament.reset();
                 status_frame(*result, {}, events);
                 if (first) {
                     initial_reads = 2;
@@ -235,7 +236,7 @@ struct Connection
             } else {
                 // A failed initial read leaves what the deltas brought since the connection began, which is newer.
                 if (!canvas.is_null() || call.purpose != Purpose::InitialCanvas)
-                    status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"));
+                    status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"), call.run);
                 // Only the reads the session makes on its own; a caller's read answers through its future. The initial
                 // read shows once the connection is announced.
                 if (call.purpose == Purpose::Canvas)

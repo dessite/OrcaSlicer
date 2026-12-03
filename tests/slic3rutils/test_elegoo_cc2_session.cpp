@@ -67,6 +67,7 @@ struct Options
     bool delta_after_resync       = false;
     bool wait_for_storage_release = false;
     bool refuse_later_canvas      = false; // every CANVAS read after the first answers with an error code
+    bool drop_later_canvas                = false; // every CANVAS read after the first goes unanswered
     bool canvas_delta_during_storage_read = false; // a delta with tray 0 and its list just before the storage reply
     int resync_sub_status                 = -1;    // when set, every full status after the first prints with it
     bool resync_without_sub_status        = false; // every full status after the first prints without a sub status
@@ -74,7 +75,10 @@ struct Options
     bool refuse_first_canvas              = false; // the first CANVAS read answers with an error code
     bool print_at_connect                 = false; // the first full status shows job "jobA" printing (2/2075)
     std::string resync_uuid;                       // when set, every full status after the first names this job
-    int before_second_canvas = 0; // 1: a delta with tray 1 and its list, 2: a new job's preparation, just before it
+    bool tray_before_second_canvas = false;        // a delta with tray 1 and its list just before the second CANVAS reply
+    // n > 0: jobC begins printing from the external spool just before the nth CANVAS reply, so the reads after that
+    // one report tray -1.
+    unsigned new_job_before_canvas = 0;
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
     int later_canvas_tray = -1;
@@ -246,11 +250,11 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     ++seen->canvas_reads;
                     if (options.canvas_delta_before_first_canvas && seen->canvas_reads == 1)
                         delta(++delta_id, {{"canvas_info", {{"active_tray_id", 0}, {"canvas_list", connected_canvas(0)}}}});
-                    if (options.before_second_canvas == 1 && seen->canvas_reads == 2)
+                    if (options.tray_before_second_canvas && seen->canvas_reads == 2)
                         delta(++delta_id, {{"canvas_info", {{"active_tray_id", 1}, {"canvas_list", connected_canvas(1)}}}});
-                    if (options.before_second_canvas == 2 && seen->canvas_reads == 2)
-                        delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 1045}}}, {"print_status", {{"uuid", "jobC"}}}});
-                    if (!options.answer_optional)
+                    if (options.new_job_before_canvas && seen->canvas_reads == options.new_job_before_canvas)
+                        delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobC"}}}});
+                    if (!options.answer_optional || (options.drop_later_canvas && seen->canvas_reads > 1))
                         continue;
                     if (options.refuse_first_canvas && seen->canvas_reads == 1) {
                         result["error_code"] = 1;
@@ -260,8 +264,12 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         result["error_code"] = 1;
                         break;
                     }
-                    result["canvas_info"] = {{"active_tray_id", seen->canvas_reads > 1 ? options.later_canvas_tray : options.canvas_tray},
-                                             {"canvas_list", json::array({{{"connected", 0}}})}};
+                    {
+                        int tray = seen->canvas_reads > 1 ? options.later_canvas_tray : options.canvas_tray;
+                        if (options.new_job_before_canvas && seen->canvas_reads > options.new_job_before_canvas)
+                            tray = -1;
+                        result["canvas_info"] = {{"active_tray_id", tray}, {"canvas_list", json::array({{{"connected", 0}}})}};
+                    }
                     break;
                 case 1046: {
                     std::lock_guard<std::mutex> lock(seen->mutex);
@@ -314,6 +322,11 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     break;
                 case 9016: // The tray leaves the toolhead.
                     delta(++delta_id, {{"canvas_info", {{"active_tray_id", -1}}}});
+                    break;
+                case 9017: // A delta, then a gap.
+                    delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
+                    delta_id += 2;
+                    delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
                     break;
                 case 9008: // The printer files an upload, without a job.
                     delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
@@ -1008,24 +1021,95 @@ TEST_CASE("The job's CANVAS read tells a tray from the external spool", "[Elegoo
     p.finish();
 }
 
-// Table rows E4, E5, E6.
-TEST_CASE("A job's CANVAS read that comes too late or fails changes nothing", "[ElegooCC2Session]")
+// Table row E4.
+TEST_CASE("A job's CANVAS read answered after a delta reported the tray changes nothing", "[ElegooCC2Session]")
 {
-    const int variant = GENERATE(1, 2, 3); // 1 a tray arrived first, 2 another job began first, 3 the read is refused
-    CAPTURE(variant);
     Options o;
-    o.later_canvas_tray    = 2;
-    o.before_second_canvas = variant < 3 ? variant : 0;
-    o.refuse_later_canvas  = variant == 3;
-    const std::string expected_tray = variant == 1 ? "1" : "255";
+    o.later_canvas_tray         = 2;
+    o.tray_before_second_canvas = true;
     Printer p(o);
     REQUIRE(p.connected());
     REQUIRE(until([&] { return p.seen->canvases == 1; }));
     (void) p.call(9014).get();
     REQUIRE(until([&] { return p.seen->canvas_reads == 2; }));
     (void) p.call(9010).get(); // the answer to the read has been handled
-    CHECK(tray_now(p.session->status_snapshot().push_status()) == expected_tray);
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "1");
     CHECK(p.seen->null_canvases == 0);
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > 2; }, 5 * timings().heartbeat));
+    p.finish();
+}
+
+// Table rows F4, F5, F6 (E5).
+TEST_CASE("A CANVAS read answered after the next job began leaves that job's tray to its own read", "[ElegooCC2Session]")
+{
+    // The read jobC overtakes: 1 the read at connect and 2 a resync's read while jobA prints on tray 2, 3 the read of
+    // jobB, which prints without a known tray. Its answer reports tray 2; jobC's own read, the last one, tray -1.
+    const unsigned read = GENERATE(1u, 2u, 3u);
+    CAPTURE(read);
+    Options o;
+    o.print_at_connect      = read < 3;
+    o.canvas_tray           = 2;
+    o.later_canvas_tray     = 2;
+    o.resync_uuid           = "jobA"; // the resync finds jobA printing
+    o.resync_sub_status     = 2075;
+    o.new_job_before_canvas = read == 1 ? 1 : 2;
+    const unsigned reads    = read == 1 ? 2 : 3; // one for each run, and one at connect when no job ran
+    // The slots show every answer but a job's read answered in another run, which is ignored whole.
+    const unsigned slot_views = read == 2 ? 3 : 2;
+    Printer p(o);
+    REQUIRE(p.connected());
+    if (read == 2)
+        (void) p.call(9017).get(); // a gap: the resync of jobA reads the CANVAS
+    if (read == 3)
+        (void) p.call(9014).get();
+    REQUIRE(until([&] { return p.seen->canvas_reads == reads; }));
+    (void) p.call(9010).get(); // the answers have been handled
+    CHECK(p.seen->canvases == slot_views);
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "255");
+    (void) p.call(9016).get(); // the toolhead stays empty: no colour change
+    CHECK(stage_now(p) == 0);
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > reads; }, 5 * timings().heartbeat));
+    p.finish();
+}
+
+// Table row E6.
+TEST_CASE("A job's CANVAS read that fails keeps the slots and is not repeated", "[ElegooCC2Session]")
+{
+    const bool refused = GENERATE(true, false); // refused, or never answered
+    CAPTURE(refused);
+    Options o;
+    o.canvas_tray         = 3;
+    o.refuse_later_canvas = refused;
+    o.drop_later_canvas   = !refused;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvases == 1; }));
+    const json slots = p.session->status_snapshot().canvas_result(); // from the read at connect
+    REQUIRE(slots.is_object());
+    (void) p.call(9014).get(); // jobB prints without a known tray
+    REQUIRE(until([&] { return p.seen->canvas_reads == 2; }));
+    // Past the read's time, and after another frame of jobB, nothing is read again.
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > 2; }, 2 * timings().rpc_default));
+    (void) p.call(9013).get();
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > 2; }, 5 * timings().heartbeat));
+    CHECK(p.session->status_snapshot().canvas_result() == slots);
+    CHECK(p.seen->null_canvases == 0);
+    p.finish();
+}
+
+// Table row F7.
+TEST_CASE("A manual filament change of the job before a resync reads no CANVAS for the next job", "[ElegooCC2Session]")
+{
+    Options o;
+    o.print_at_connect          = true; // jobA
+    o.resync_uuid               = "jobB";
+    o.resync_without_sub_status = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    // jobA loads filament by hand, then a gap; the resync names jobB, without a sub status, and reads the CANVAS.
+    (void) p.call(9012).get();
+    REQUIRE(until([&] { return p.seen->canvas_reads == 2; }));
+    (void) p.call(9013).get(); // jobB prints: the manual change it ends is jobA's
     CHECK_FALSE(until([&] { return p.seen->canvas_reads > 2; }, 5 * timings().heartbeat));
     p.finish();
 }

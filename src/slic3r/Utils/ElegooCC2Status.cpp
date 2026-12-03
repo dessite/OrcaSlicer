@@ -369,23 +369,28 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
         m_filament_change.reset();
 }
 
-void ElegooCC2Status::apply_canvas(const json& canvas_info, Clock::time_point now)
+void ElegooCC2Status::apply_canvas(const json& canvas_info, std::uint64_t run, Clock::time_point now)
 {
+    // The slots are the printer's whichever run read them; the tray and the window are only the reading run's.
+    const bool reading_run = run == m_run_serial;
     if (!canvas_info.is_object()) {
         m_status.erase("canvas_info");
-        m_last_tray.reset();
-        m_filament_change.reset();
+        if (reading_run) {
+            m_last_tray.reset();
+            m_filament_change.reset();
+        }
         return;
     }
     m_status["canvas_info"] = canvas_info;
-    track_filament_change({{"canvas_info", canvas_info}}, now);
+    if (reading_run)
+        track_filament_change({{"canvas_info", canvas_info}}, now);
 }
 
 bool ElegooCC2Status::apply_job_canvas(const json& canvas_info, std::uint64_t run, Clock::time_point now)
 {
     if (!canvas_info.is_object() || run != m_run_serial || !needs_job_tray())
         return false;
-    apply_canvas(canvas_info, now);
+    apply_canvas(canvas_info, run, now);
     return true;
 }
 

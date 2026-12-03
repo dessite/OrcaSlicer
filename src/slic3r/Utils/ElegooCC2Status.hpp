@@ -26,8 +26,10 @@ public:
     void apply_full(const nlohmann::json& result_1002, Clock::time_point now = Clock::now());
     // Merges a delta: objects recursively, arrays and exception_status replaced whole.
     Delta apply_delta(int id, const nlohmann::json& result_6000, Clock::time_point now = Clock::now());
-    // The canvas_info of a CANVAS read (2005); anything but an object, for a read that failed, forgets the CANVAS info.
-    void apply_canvas(const nlohmann::json& canvas_info, Clock::time_point now = Clock::now());
+    // The canvas_info of a CANVAS read (2005) sent during run `run`; anything but an object, for a read that failed,
+    // forgets the CANVAS info. Only a read of the current run tells the tray and the filament change: one sent before
+    // a new job began says nothing of that job's tray.
+    void apply_canvas(const nlohmann::json& canvas_info, std::uint64_t run, Clock::time_point now = Clock::now());
     // The merged CANVAS info in the shape of a 2005 answer, for the slots; null before a CANVAS list arrived.
     nlohmann::json canvas_result() const;
     // The current run of a job (see JobState); a job's CANVAS read is applied only while its run lasts.
@@ -90,7 +92,7 @@ private:
         int layers = 0;
     };
     std::optional<FinishedJob> m_finished_job;
-    std::optional<int> m_running_stage; // of m_job_uuid
+    std::optional<int> m_running_stage; // of the run
     // A run of a job: from the first frame that shows it printing or paused until a frame shows neither (the end).
     // None before any run and Ended after one read alike: no run. Started: preparing, or resumed, until a frame
     // carries 2075 (Printing). The tray (m_last_tray) and the stage belong to the run.

@@ -173,7 +173,7 @@ ElegooCC2Status printing_on_tray_2()
 {
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002), at(-10));
-    status.apply_canvas(canvas_info(2), at(-10));
+    status.apply_canvas(canvas_info(2), status.run_serial(), at(-10));
     return status;
 }
 
@@ -357,7 +357,7 @@ TEST_CASE("The active slot follows active_tray_id in status deltas", "[ElegooCC2
     status.apply_full(result_of(PRINT_1002));
     CHECK_FALSE(status.push_status().at("print").contains("ams")); // no CANVAS info yet
 
-    status.apply_canvas(canvas_info(2));
+    status.apply_canvas(canvas_info(2), status.run_serial());
     CHECK(status.push_status().at("print").at("ams").at("tray_now") == "2");
     // The tray leaves the toolhead, then another one arrives; each delta carries the tray alone or with the list.
     status.apply_delta(1, {{"canvas_info", {{"active_tray_id", -1}}}});
@@ -384,13 +384,13 @@ TEST_CASE("A full status keeps the CANVAS info it does not carry", "[ElegooCC2St
 {
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002));
-    status.apply_canvas(canvas_info(2));
+    status.apply_canvas(canvas_info(2), status.run_serial());
     status.apply_full(result_of(PRINT_1002));
     CHECK(status.push_status().at("print").at("ams").at("tray_now") == "2");
     CHECK(status.canvas_result().at("canvas_info").at("active_canvas_id") == 0);
 
     // A failed CANVAS read forgets it.
-    status.apply_canvas(nullptr);
+    status.apply_canvas(nullptr, status.run_serial());
     CHECK_FALSE(status.push_status().at("print").contains("ams"));
     CHECK(status.canvas_result().is_null());
 }
@@ -399,7 +399,7 @@ TEST_CASE("CANVAS info without a list gives no slots", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002));
-    status.apply_canvas(nullptr); // a failed read
+    status.apply_canvas(nullptr, status.run_serial()); // a failed read
     status.apply_delta(1, {{"canvas_info", {{"active_tray_id", 2}}}});
     CHECK(status.push_status().at("print").at("ams").at("tray_now") == "2");
     CHECK(status.canvas_result().is_null());
@@ -412,7 +412,7 @@ TEST_CASE("The CANVAS info merges a delta's list into the last CANVAS read", "[E
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002));
     CHECK(status.canvas_result().is_null());
-    status.apply_canvas(canvas_info(2));
+    status.apply_canvas(canvas_info(2), status.run_serial());
     status.apply_delta(1, {{"canvas_info", {{"active_tray_id", -1}, {"canvas_list", canvas_info(-1).at("canvas_list")}}}});
 
     const json result = status.canvas_result();
@@ -1022,7 +1022,7 @@ TEST_CASE("The changing-filament window closes on pause and after 120 s", "[Eleg
     {
         ElegooCC2Status status = printing_on_tray_2();
         status.apply_delta(1, delta_tray(-1), at(0));
-        status.apply_canvas(nullptr, at(1));
+        status.apply_canvas(nullptr, status.run_serial(), at(1));
         CHECK(stage_of(status, at(1)) == 0);
     }
 }
@@ -1155,6 +1155,9 @@ TEST_CASE("A print that is named late keeps its stage and its filament change", 
         CHECK(stage_of(status, at(20)) == 0);
         status.apply_delta(6, {{"print_status", {{"uuid", "job2"}}}}, at(21));
         CHECK(stage_of(status, at(21)) == 0);
+        // The name holds: another uuid is the next job, with a preparation of its own.
+        status.apply_delta(7, job_status(2, 1045, "job3"), at(40));
+        CHECK(stage_of(status, at(40)) == 7);
     }
     SECTION("its filament change")
     {
@@ -1163,6 +1166,13 @@ TEST_CASE("A print that is named late keeps its stage and its filament change", 
         CHECK(stage_of(status, at(30)) == 4);
         status.apply_delta(7, {{"print_status", {{"uuid", "job2"}}}}, at(31));
         CHECK(stage_of(status, at(31)) == 4);
+        // The name holds: the next job, from the external spool, does not inherit the change.
+        status.apply_delta(8,
+                           {{"machine_status", {{"status", 2}, {"sub_status", 2075}}},
+                            {"print_status", {{"uuid", "job3"}}},
+                            {"canvas_info", {{"active_tray_id", -1}}}},
+                           at(40));
+        CHECK(stage_of(status, at(40)) == 0);
     }
 }
 
@@ -1175,7 +1185,7 @@ TEST_CASE("A tray reported between jobs is not the next job's", "[ElegooCC2Statu
     status.apply_full(result_of(IDLE_1002), at(0));
     int id = 1;
     if (source == 0) {
-        status.apply_canvas(canvas_info(2), at(0));
+        status.apply_canvas(canvas_info(2), status.run_serial(), at(0));
     } else {
         if (source == 2)
             status.apply_delta(id++, {{"machine_status", {{"status", 4}}}}, at(1));
@@ -1197,7 +1207,7 @@ TEST_CASE("A print from the external spool started after a CANVAS read at connec
 {
     ElegooCC2Status status;
     status.apply_full(result_of(IDLE_1002), at(0));
-    status.apply_canvas(canvas_info(2), at(0));
+    status.apply_canvas(canvas_info(2), status.run_serial(), at(0));
     status.apply_delta(1, job_status(2, 1045, "job1"), at(10));
     CHECK(stage_of(status, at(10)) == 7);
     status.apply_delta(2, delta_sub(2075), at(20));
@@ -1240,9 +1250,13 @@ TEST_CASE("A job that leaves printing for a moment does not hand its tray to the
 {
     const int pause = GENERATE(0, 1, 2);
     CAPTURE(pause); // 0 file transfer (11), 1 a filament load (3), 2 the end of the print (2077)
-    ElegooCC2Status status = printing_on_tray_2();
+    ElegooCC2Status status  = printing_on_tray_2();
+    const std::uint64_t run = status.run_serial();
     status.apply_delta(1, pause == 2 ? delta_sub(2077) : machine_status(pause == 0 ? 11 : 3, 0), at(0));
     status.apply_delta(2, machine_status(2, 2075), at(5));
+    // Back to printing: a run of its own, which does not know its tray yet.
+    CHECK(status.run_serial() == run + 1);
+    CHECK(status.needs_job_tray());
     status.apply_delta(3, delta_tray(2), at(6));
     status.apply_delta(4,
                        {{"machine_status", {{"status", 2}, {"sub_status", 2075}}},
@@ -1255,12 +1269,76 @@ TEST_CASE("A job that leaves printing for a moment does not hand its tray to the
 // Table row B16.
 TEST_CASE("A new job after a paused one shows its preparation", "[ElegooCC2Status]")
 {
-    ElegooCC2Status status = printing_on_tray_2();
+    ElegooCC2Status status  = printing_on_tray_2();
+    const std::uint64_t run = status.run_serial();
     status.apply_delta(1, machine_status(2, 2501), at(0));
     REQUIRE(stage_of(status, at(0)) == 16);
     status.apply_delta(2, job_status(2, 1045, "job2"), at(10));
     CHECK(status.gcode_state() == GcodeState::Running);
     CHECK(stage_of(status, at(10)) == 7);
+    // job2 prints in a run of its own, without job1's tray: its tray leaving changes no colour.
+    status.apply_delta(3, delta_sub(2075), at(20));
+    CHECK(status.run_serial() == run + 1);
+    CHECK(status.needs_job_tray());
+    status.apply_delta(4, delta_tray(-1), at(21));
+    CHECK(stage_of(status, at(21)) == 0);
+}
+
+// Table row D16 (decision 3).
+TEST_CASE("A resumed print heats its nozzle again before it prints", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status  = printing_on_tray_2();
+    const std::uint64_t run = status.run_serial();
+    status.apply_delta(1, machine_status(2, 2501), at(0));
+    REQUIRE(stage_of(status, at(0)) == 16);
+    status.apply_delta(2, delta_sub(1045), at(10));
+    CHECK(stage_of(status, at(10)) == 7); // Heating nozzle
+    status.apply_delta(3, delta_sub(2075), at(20));
+    CHECK(stage_of(status, at(20)) == 0);
+    // Printing again, a nozzle wait is a pulse; the run, and the tray it knows, are the same.
+    status.apply_delta(4, delta_sub(1045), at(30));
+    CHECK(stage_of(status, at(30)) == 0);
+    CHECK(status.run_serial() == run);
+    CHECK_FALSE(status.needs_job_tray());
+}
+
+// Table rows F1, F2, F3.
+TEST_CASE("A CANVAS read sent before the next job began gives that job no tray", "[ElegooCC2Status]")
+{
+    // jobA prints on tray 2 and reads the CANVAS; jobC begins before the answer comes.
+    ElegooCC2Status status    = printing_on_tray_2();
+    const std::uint64_t run_a = status.run_serial();
+    json job_c                = job_status(2, 2075, "jobC");
+    SECTION("an answer changes the slots, not the tray jobC still needs")
+    {
+        status.apply_delta(1, job_c, at(0));
+        status.apply_canvas(canvas_info(2), run_a, at(1));
+        CHECK(status.push_status(at(1)).at("print").at("ams").at("tray_now") == "2");
+        CHECK(status.needs_job_tray());
+        // jobC's own read says it prints from the external spool.
+        REQUIRE(status.apply_job_canvas(canvas_info(-1), status.run_serial(), at(2)));
+        status.apply_delta(2, delta_tray(-1), at(3));
+        CHECK(stage_of(status, at(3)) == 0);
+    }
+    SECTION("an answer opens no filament change in jobC")
+    {
+        job_c["canvas_info"] = {{"active_tray_id", 2}};
+        status.apply_delta(1, job_c, at(0));
+        status.apply_canvas(canvas_info(-1), run_a, at(1));
+        CHECK(stage_of(status, at(1)) == 0);
+        // jobC's own tray leaving is its colour change.
+        status.apply_delta(2, delta_tray(-1), at(2));
+        CHECK(stage_of(status, at(2)) == 4);
+    }
+    SECTION("a failed read forgets the slots, not jobC's tray")
+    {
+        job_c["canvas_info"] = {{"active_tray_id", 2}};
+        status.apply_delta(1, job_c, at(0));
+        status.apply_canvas(nullptr, run_a, at(1));
+        CHECK(status.canvas_result().is_null());
+        status.apply_delta(2, delta_tray(-1), at(2));
+        CHECK(stage_of(status, at(2)) == 4);
+    }
 }
 
 // Table row C2.
@@ -1270,7 +1348,7 @@ TEST_CASE("A CANVAS read after a gap in the same job shows the change the gap hi
     status.apply_delta(1, delta_sub(2075), at(0));
     REQUIRE(status.apply_delta(3, delta_sub(2075), at(1)) == Delta::Gap);
     status.apply_full(result_of(PRINT_1002), at(2));
-    status.apply_canvas(canvas_info(-1), at(2.5));
+    status.apply_canvas(canvas_info(-1), status.run_serial(), at(2.5));
     CHECK(stage_of(status, at(2.5)) == 4);
 }
 
@@ -1338,7 +1416,7 @@ TEST_CASE("The first frame of a new job from the external spool shows no colour 
         full["print_status"]["uuid"]     = "job2";
         full["print_status"]["filename"] = "job2.gcode";
         status.apply_full(full, at(2));
-        status.apply_canvas(canvas_info(-1), at(2.5));
+        status.apply_canvas(canvas_info(-1), status.run_serial(), at(2.5));
         CHECK(stage_of(status, at(2.5)) == 0);
     }
 }
@@ -1349,7 +1427,7 @@ TEST_CASE("A tray number beyond the CANVAS plays no part in a filament change", 
     {
         ElegooCC2Status status;
         status.apply_full(result_of(PRINT_1002), at(-10));
-        status.apply_canvas(canvas_info(-1), at(-10));
+        status.apply_canvas(canvas_info(-1), status.run_serial(), at(-10));
         status.apply_delta(1, {{"canvas_info", {{"active_tray_id", 4}}}}, at(0));
         status.apply_delta(2, delta_tray(-1), at(1));
         CHECK(stage_of(status, at(1)) == 0);
@@ -1393,7 +1471,7 @@ TEST_CASE("A print from the external spool never shows Changing filament", "[Ele
 {
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002), at(0));
-    status.apply_canvas(canvas_info(-1), at(0));
+    status.apply_canvas(canvas_info(-1), status.run_serial(), at(0));
     status.apply_delta(1, delta_tray(-1), at(1));
     CHECK(stage_of(status, at(1)) == 0);
     status.apply_delta(2, delta_sub(1045), at(2));
@@ -1518,7 +1596,7 @@ TEST_CASE("A filament load and an unload from the recording show the printer bus
 {
     ElegooCC2Status status;
     status.apply_full(idle_before_load());
-    status.apply_canvas(canvas_info(-1));
+    status.apply_canvas(canvas_info(-1), status.run_serial());
     int next_id = 1;
 
     replay(status, next_id, recorded_load());
@@ -1530,7 +1608,7 @@ TEST_CASE("After the recorded unload the CANVAS view shows no filament loaded", 
 {
     ElegooCC2Status status;
     status.apply_full(idle_before_load());
-    status.apply_canvas(canvas_info(-1));
+    status.apply_canvas(canvas_info(-1), status.run_serial());
     int next_id = 1;
     replay(status, next_id, recorded_load());
     const json loaded = status.canvas_result();

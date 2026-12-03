@@ -298,7 +298,9 @@ stage and window; any other uuid is a new job whose end was not seen and clears 
 a printing run's tray leaves, so a print from the external spool, a new job's first frames and a preparation never
 open it. A run that prints without knowing its tray reads the CANVAS once (unless a read went out during the run),
 so its first colour change shows even when the printer reported no tray; the answer counts only while that run
-still needs it.
+still needs it. Every CANVAS answer belongs to the run its read went out in: one that comes after another run began
+still refreshes the slots but gives that run no tray and opens or closes no window, and the end of a manual filament
+change reads the CANVAS only within the run that reported it.
 
 **Commands.** Pause, resume and stop become 1021, 1023 and 1022 for the job the user sees: the agent
 records the job of a status only in a GUI call queued after the one in which the GUI applies that status,
