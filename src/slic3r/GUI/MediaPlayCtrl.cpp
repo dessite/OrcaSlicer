@@ -135,11 +135,8 @@ MediaPlayCtrl::MediaPlayCtrl(wxWindow *parent, wxMediaCtrl3 *media_ctrl, const w
     });
 
     m_button_play->Bind(wxEVT_COMMAND_BUTTON_CLICKED, [this](auto &e) { TogglePlay(); });
-    m_media_ctrl->Bind(wxEVT_LEFT_UP, [this](wxMouseEvent &e) {
-        e.Skip();
-        if (IsEnabled() && click_toggles_play(printer_agent().get()))
-            TogglePlay();
-    });
+    for (auto type : {wxEVT_LEFT_DOWN, wxEVT_LEFT_DCLICK, wxEVT_LEFT_UP, wxEVT_LEAVE_WINDOW})
+        m_media_ctrl->Bind(type, &MediaPlayCtrl::on_video_mouse, this);
     m_button_play->Bind(wxEVT_RIGHT_UP, [this](auto & e) {
         if (m_active_media_controller)
             m_active_media_controller->Play();
@@ -188,6 +185,9 @@ MediaPlayCtrl::MediaPlayCtrl(wxWindow *parent, wxMediaCtrl3 *media_ctrl, const w
 
 MediaPlayCtrl::~MediaPlayCtrl()
 {
+    // The Yield() below can dispatch a click on the video, which must no longer reach this control.
+    for (auto type : {wxEVT_LEFT_DOWN, wxEVT_LEFT_DCLICK, wxEVT_LEFT_UP, wxEVT_LEAVE_WINDOW})
+        m_media_ctrl->Unbind(type, &MediaPlayCtrl::on_video_mouse, this);
     if (m_webrtc_ctrl)
         m_webrtc_ctrl->Stop();
     m_media_ctrl->EndExternalStream();
@@ -246,7 +246,27 @@ bool MediaPlayCtrl::autoplay_due(const IPrinterAgent* agent, bool user_stopped, 
     return agent && agent->camera_autoplay() && !user_stopped && failed_attempts < 3;
 }
 
-bool MediaPlayCtrl::click_toggles_play(const IPrinterAgent* agent) { return agent && agent->camera_autoplay(); }
+bool MediaPlayCtrl::click_toggles_play(const IPrinterAgent* agent, bool pressed_on_video)
+{
+    return pressed_on_video && agent && agent->camera_autoplay();
+}
+
+void MediaPlayCtrl::reset_autoplay(const IPrinterAgent* agent, wxDateTime& next_retry, int& failed_attempts)
+{
+    if (!agent || !agent->camera_autoplay())
+        return;
+    next_retry      = wxDateTime();
+    failed_attempts = 0;
+}
+
+void MediaPlayCtrl::on_video_mouse(wxMouseEvent& e)
+{
+    e.Skip();
+    const bool pressed = m_video_pressed && m_media_ctrl->GetClientRect().Contains(e.GetPosition());
+    m_video_pressed    = e.LeftDown() || e.LeftDClick();
+    if (e.LeftUp() && IsEnabled() && click_toggles_play(printer_agent().get(), pressed))
+        TogglePlay();
+}
 
 CameraStreamMode MediaPlayCtrl::current_mode() const
 {
@@ -273,6 +293,7 @@ void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
             Stop(" ");
         }
         m_last_mode = mode;
+        reset_autoplay(); // the camera came (back): an agent that opts in plays at once
     }
     set_active_media_controller(mode);
 
@@ -1003,8 +1024,11 @@ void MediaPlayCtrl::on_show_hide(wxShowEvent &evt)
     if (m_isBeingDeleted) return;
     m_failed_retry = 0;
     if (!IsShownOnScreen()) {
-        m_web_user_stopped = false; // a manual stop lasts until the view is left
         Stop();
+        auto agent = printer_agent();
+        if (agent && agent->camera_autoplay())
+            m_web_user_stopped = false; // a manual stop lasts until the view is left
+        reset_autoplay(agent.get(), m_next_retry, m_failed_retry);
     }
     else
         update_idle_image(); // before the first refresh, which waits for the printer to connect

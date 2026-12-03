@@ -71,8 +71,14 @@ public:
     // user stops it, and for at most three attempts in a row (Stop() spaces out the ones after a refused connection).
     static bool autoplay_due(const IPrinterAgent* agent, bool user_stopped, int failed_attempts);
 
-    // Whether a click on the video area plays or stops the preview: only for an agent that opts in to camera autoplay.
-    static bool click_toggles_play(const IPrinterAgent* agent);
+    // Whether a click on the video area plays or stops the preview: only for an agent that opts in to camera autoplay,
+    // and only when the button went down on the video too, not when a drag from elsewhere ends there.
+    static bool click_toggles_play(const IPrinterAgent* agent, bool pressed_on_video);
+
+    // The view shows again or the printer is back online: an agent that opts in to camera autoplay plays at the next
+    // refresh, past the back-off and the failed attempts of the earlier preview. Others keep their retry timing.
+    static void reset_autoplay(const IPrinterAgent* agent, wxDateTime& next_retry, int& failed_attempts);
+    void reset_autoplay() { reset_autoplay(printer_agent().get(), m_next_retry, m_failed_retry); }
 
 protected:
     void onStateChanged(wxMediaEvent & event);
@@ -90,6 +96,9 @@ private:
     void load();
 
     void on_show_hide(wxShowEvent & evt);
+
+    // Bound on m_media_ctrl, a sibling that can outlive this control, and unbound in the destructor.
+    void on_video_mouse(wxMouseEvent& e);
 
     // The picture shown before the camera plays: Bambu's for a Bambu printer preset, Orca's otherwise.
     void update_idle_image();
@@ -121,6 +130,7 @@ private:
     std::uint64_t m_webrtc_epoch = 0;
     std::string m_agent_camera_url;
     bool m_web_user_stopped = false;
+    bool m_video_pressed = false; // the left button went down on the video and has not left it
     wxMediaState m_last_state = MEDIASTATE_IDLE;
     std::string m_machine;
     int m_lan_proto = 0;

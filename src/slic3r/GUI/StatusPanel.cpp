@@ -5378,6 +5378,7 @@ void StatusPanel::show_status(int status)
         m_parts_btn->Disable();
         m_panel_monitoring_title->Disable();
     } else if ((status & (int) MonitorStatus::MONITOR_NORMAL) != 0) {
+        m_media_play_ctrl->reset_autoplay(); // back online: an agent that opts in to camera autoplay plays at once
         show_printing_status(true, true);
         m_calibration_btn->Disable();
         m_options_btn->Enable();

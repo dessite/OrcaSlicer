@@ -47,6 +47,7 @@
 #include <slic3r/Utils/OrcaPrinterAgent.hpp>
 
 #include <nlohmann/json.hpp>
+#include <wx/datetime.h>
 #include <wx/image.h>
 #include <wx/string.h>
 
@@ -1068,11 +1069,42 @@ TEST_CASE("A click on the video area toggles play only with the opt-in", "[Devic
 {
     TestPrinterAgent agent("integration-agent");
     const BBLPrinterAgent bbl;
-    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(&agent));
-    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(&bbl));
-    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(nullptr));
+    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(&agent, true));
+    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(&bbl, true));
+    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(nullptr, true));
     agent.autoplays_camera = true;
-    CHECK(GUI::MediaPlayCtrl::click_toggles_play(&agent));
+    CHECK(GUI::MediaPlayCtrl::click_toggles_play(&agent, true));
+    // A button released on the video after a drag that began elsewhere is no click.
+    CHECK_FALSE(GUI::MediaPlayCtrl::click_toggles_play(&agent, false));
+}
+
+TEST_CASE("Showing the view again or a printer back online lets an opt-in agent play at once", "[DeviceManager]")
+{
+    TestPrinterAgent agent("integration-agent");
+    agent.autoplays_camera = true;
+    // Three refused attempts, the last with liveview/auto_retry off, which waits a day.
+    wxDateTime next_retry = wxDateTime::Now() + wxTimeSpan::Days(1);
+    int failed_attempts   = 3;
+    REQUIRE_FALSE(GUI::MediaPlayCtrl::autoplay_due(&agent, false, failed_attempts));
+    GUI::MediaPlayCtrl::reset_autoplay(&agent, next_retry, failed_attempts);
+    CHECK_FALSE(next_retry.IsValid());
+    CHECK(failed_attempts == 0);
+    CHECK(GUI::MediaPlayCtrl::autoplay_due(&agent, false, failed_attempts));
+}
+
+TEST_CASE("Agents without the opt-in keep their retry timing when the view shows again", "[DeviceManager]")
+{
+    TestPrinterAgent orca("integration-agent");
+    const BBLPrinterAgent bbl;
+    const wxDateTime later = wxDateTime::Now() + wxTimeSpan::Seconds(10);
+    for (const IPrinterAgent* agent : {static_cast<const IPrinterAgent*>(&orca), static_cast<const IPrinterAgent*>(&bbl),
+                                       static_cast<const IPrinterAgent*>(nullptr)}) {
+        wxDateTime next_retry = later;
+        int failed_attempts   = 2;
+        GUI::MediaPlayCtrl::reset_autoplay(agent, next_retry, failed_attempts);
+        CHECK(next_retry == later);
+        CHECK(failed_attempts == 2);
+    }
 }
 
 TEST_CASE("A printer whose agent supplies no picture keeps its model thumbnail", "[DeviceManager]")
