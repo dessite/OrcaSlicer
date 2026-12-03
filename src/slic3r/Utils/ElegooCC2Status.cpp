@@ -198,14 +198,16 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     // status without a sub status keeps the last one a frame reported.
     const json full                   = result_1002.is_object() ? result_1002 : json::object();
     json canvas                       = m_status.contains("canvas_info") ? m_status.at("canvas_info") : json();
-    const std::optional<int> last_sub = int_at(m_status, {"machine_status", "sub_status"});
-    m_status                          = full;
+    const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
+    const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
+    m_status                             = full;
     if (canvas.is_object() && !m_status.contains("canvas_info"))
         m_status["canvas_info"] = std::move(canvas);
     if (const auto machine = m_status.find("machine_status");
         last_sub && machine != m_status.end() && machine->is_object() && !int_at(*machine, {"sub_status"}))
         (*machine)["sub_status"] = *last_sub;
     // Only what the full status itself says: the kept values belong to what came before it.
+    track_inherited_sub_status(full, true, last_status, last_sub);
     track_job(full);
     track_filament_change(full, now);
 }
@@ -220,7 +222,10 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
         return delta;
     if (!result_6000.is_object())
         return delta;
+    const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
+    const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
     merge(m_status, result_6000);
+    track_inherited_sub_status(result_6000, false, last_status, last_sub);
     track_job(result_6000);
     track_filament_change(result_6000, now);
     return delta;
@@ -264,13 +269,6 @@ void ElegooCC2Status::track_job(const json& frame)
     if (!activity(m_status) && (frame_sub == 2077 || string_at(frame, {"print_status", "state"}) == "complete"))
         m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
-    // The sub status an activity's first frame, which carries the status alone, leaves from before it: until a frame
-    // reports another one (a full status repeats it), it says nothing of the activity.
-    if (!activity(m_status) || (frame_sub && frame_sub != m_inherited_sub_status))
-        m_inherited_sub_status.reset();
-    else if (!frame_sub && int_at(frame, {"machine_status", "status"}))
-        m_inherited_sub_status = sub_status;
-
     // An activity outside a print has stages of its own (push_status), which never become the job's.
     if (printing_run()) {
         // Once the job prints, a nozzle wait (1045) is a pulse of under a second around a temperature change, as 1066
@@ -285,6 +283,24 @@ void ElegooCC2Status::track_job(const json& frame)
         m_last_tray.reset();
         m_job_ended = true;
     }
+}
+
+void ElegooCC2Status::track_inherited_sub_status(const json& frame, bool full, std::optional<int> last_status,
+                                                 std::optional<int> last_sub)
+{
+    // The frame that begins an activity carries the status alone, over the sub status of what came before, which
+    // says nothing of the activity. A delta that reports a sub status, the same one included, reports the activity's
+    // own; a full status reports nothing new, so it keeps what was inherited and what was reported, and begins an
+    // activity over an unchanged sub status as that frame would.
+    const std::optional<int> status = int_at(m_status, {"machine_status", "status"});
+    const std::optional<int> sub    = int_at(m_status, {"machine_status", "sub_status"});
+    const bool reported             = int_at(frame, {"machine_status", "sub_status"}).has_value();
+    if (!activity(m_status))
+        m_inherited_sub_status.reset();
+    else if (status != last_status && sub == last_sub && (full || !reported))
+        m_inherited_sub_status = sub;
+    else if (full ? sub != m_inherited_sub_status : reported)
+        m_inherited_sub_status.reset();
 }
 
 void ElegooCC2Status::set_total_layers(const std::string& uuid, int layers)

@@ -265,8 +265,9 @@ stage where one fits (Filament loading or unloading, Heating nozzle, Auto bed le
 Homing toolhead) and none otherwise. They show no job: the status says `orca_outside_print` (below) and leaves out
 progress, time and layer, which the printer still reports for the last print, and an empty file name replaces the one
 `MachineObject` keeps. The first frame of an activity carries the status alone, over the sub status of what came
-before, so that sub status is ignored until a frame reports another one; a failure or a pause reported during the
-activity shows as such. Such a status releases the FINISH latch, and a full status read during it does not set the
+before, so that sub status is ignored until a delta reports a sub status, the same one included; a full status
+reports nothing new. A failure or a pause reported during the activity shows as such, and a later delta repeating the
+activity's status does not hide it. Such a status releases the FINISH latch, and a full status read during it does not set the
 latch again from the last print's "complete", so the return to status 1 shows idle. A filament change window of a
 print neither opens nor stays open during an activity. `start_allowed()` refuses them all.
 

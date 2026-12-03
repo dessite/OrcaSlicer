@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace Slic3r;
@@ -1485,39 +1486,79 @@ TEST_CASE("A self-check step without a stage clears the stage of the step before
 
 TEST_CASE("An error or a pause reported during an activity is not hidden by the activity", "[ElegooCC2Status]")
 {
-    const auto [sub_status, shown] = GENERATE(table<int, GcodeState>({{2503, GcodeState::Failed}, {2501, GcodeState::Pause}}));
+    // -1: no stage for a failure; 16: Paused by the user (no exception code).
+    const auto row = GENERATE(table<int, GcodeState, int>({{2503, GcodeState::Failed, -1}, {2501, GcodeState::Pause, 16}}));
+    const int sub_status    = std::get<0>(row);
+    const GcodeState shown  = std::get<1>(row);
+    const int stage         = std::get<2>(row);
     CAPTURE(sub_status);
 
     ElegooCC2Status status;
     status.apply_full(result_of(IDLE_1002));
-
-    SECTION("the activity first, then the sub status")
-    {
-        status.apply_delta(1, {{"machine_status", {{"status", 3}}}});
-        REQUIRE(status.gcode_state() == GcodeState::Running);
-        status.apply_delta(2, delta_sub(1150));
-        status.apply_delta(3, delta_sub(sub_status));
+    json full_during_load = result_of(IDLE_1002);
+    full_during_load["machine_status"]["status"]     = 3;
+    full_during_load["machine_status"]["sub_status"] = sub_status;
+    const auto check_shown = [&] {
         CHECK(status.gcode_state() == shown);
+        CHECK(stage_of(status, at(0)) == stage);
         CHECK_FALSE(status.start_allowed());
-    }
-    SECTION("the sub status first: the activity's first frame inherits it, a later frame reports it again")
-    {
-        status.apply_delta(1, machine_status(1, sub_status));
-        REQUIRE(status.gcode_state() == shown);
-        status.apply_delta(2, {{"machine_status", {{"status", 3}}}});
+    };
+    const auto check_loading = [&] {
         CHECK(status.gcode_state() == GcodeState::Running);
         CHECK(stage_of(status, at(0)) == 24); // Filament loading
-        // A full status read in between repeats the inherited sub status: still the activity.
-        json full = result_of(IDLE_1002);
-        full["machine_status"]["status"]     = 3;
-        full["machine_status"]["sub_status"] = sub_status;
-        status.apply_full(full);
-        CHECK(status.gcode_state() == GcodeState::Running);
-        status.apply_delta(3, delta_sub(1150));
-        CHECK(status.gcode_state() == GcodeState::Running);
-        status.apply_delta(4, delta_sub(sub_status));
-        CHECK(status.gcode_state() == shown);
+    };
+
+    SECTION("its own delta during the activity, then a delta repeating the activity's status and a full status")
+    {
+        status.apply_delta(1, {{"machine_status", {{"status", 3}}}});
+        check_loading();
+        status.apply_delta(2, delta_sub(sub_status));
+        check_shown();
+        status.apply_delta(3, {{"machine_status", {{"status", 3}}}});
+        check_shown();
+        status.apply_full(full_during_load);
+        check_shown();
     }
+    SECTION("a delta repeating the activity's status with it")
+    {
+        status.apply_delta(1, machine_status(1, sub_status));
+        status.apply_delta(2, {{"machine_status", {{"status", 3}}}});
+        check_loading(); // the first frame of the load inherits the sub status
+        status.apply_delta(3, machine_status(3, sub_status));
+        check_shown();
+    }
+    SECTION("its own delta, the same sub status the activity began over")
+    {
+        status.apply_delta(1, machine_status(1, sub_status));
+        status.apply_delta(2, {{"machine_status", {{"status", 3}}}});
+        check_loading();
+        status.apply_delta(3, delta_sub(sub_status));
+        check_shown();
+    }
+    SECTION("its own delta after a full status that repeats the inherited sub status")
+    {
+        status.apply_delta(1, machine_status(1, sub_status));
+        status.apply_delta(2, {{"machine_status", {{"status", 3}}}});
+        status.apply_full(full_during_load);
+        check_loading(); // a full status reports nothing new
+        status.apply_delta(3, delta_sub(sub_status));
+        check_shown();
+    }
+    SECTION("a full status that begins the activity over the sub status before it")
+    {
+        status.apply_delta(1, machine_status(1, sub_status));
+        status.apply_full(full_during_load); // the frame with the status alone fell in a gap
+        check_loading();
+    }
+}
+
+TEST_CASE("A job reported during an activity does not confirm a start", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", 3}}}, {"print_status", {{"uuid", "job-b"}, {"filename", "cube.gcode"}}}});
+    REQUIRE(status.gcode_state() == GcodeState::Running);
+    CHECK_FALSE(status.started_after("", "cube.gcode"));
 }
 
 TEST_CASE("A full status during an activity after a print does not bring the finished print back", "[ElegooCC2Status]")

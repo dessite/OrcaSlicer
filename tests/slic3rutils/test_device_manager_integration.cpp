@@ -1043,8 +1043,13 @@ TEST_CASE("A status without the outside-print key shows the job as before", "[De
 {
     ConnectedPrinter p("IDLE");
     p.printer.outside_print = true; // as a CC2 left it before another agent's status
-    p.printer.parse_outside_print({{"command", "push_status"}, {"gcode_state", "RUNNING"}, {"mc_percent", 42}});
+    const json push = {{"command", "push_status"}, {"gcode_state", "RUNNING"}, {"mc_percent", 42}};
+    // The two reads parse_json makes of a status push's progress and flag.
+    p.printer.update_print_progress(push.at("mc_percent"));
+    p.printer.parse_outside_print(push);
     CHECK_FALSE(p.printer.outside_print);
+    REQUIRE(p.printer.get_subtask() != nullptr);
+    CHECK(p.printer.get_subtask()->task_progress == 42);
     // A value that is not a boolean counts as missing.
     p.printer.parse_outside_print({{"orca_outside_print", 1}});
     CHECK_FALSE(p.printer.outside_print);
