@@ -200,11 +200,13 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     json canvas                       = m_status.contains("canvas_info") ? m_status.at("canvas_info") : json();
     const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
     const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
+    const bool same_job                  = job_uuid() == string_at(full, {"print_status", "uuid"});
     m_status                             = full;
     if (canvas.is_object() && !m_status.contains("canvas_info"))
         m_status["canvas_info"] = std::move(canvas);
+    // Only within one job: another job's pause or failure is not this one's.
     if (const auto machine = m_status.find("machine_status");
-        last_sub && machine != m_status.end() && machine->is_object() && !int_at(*machine, {"sub_status"}))
+        same_job && last_sub && machine != m_status.end() && machine->is_object() && !int_at(*machine, {"sub_status"}))
         (*machine)["sub_status"] = *last_sub;
     // Only what the full status itself says: the kept values belong to what came before it.
     track_inherited_sub_status(full, true, last_status, last_sub);
@@ -234,19 +236,24 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
 void ElegooCC2Status::track_job(const json& frame)
 {
     // A new job: the frame names a uuid other than the current one.
-    if (const std::string frame_uuid = string_at(frame, {"print_status", "uuid"}); !frame_uuid.empty() && frame_uuid != m_job_uuid) {
+    const std::string frame_uuid = string_at(frame, {"print_status", "uuid"});
+    if (!frame_uuid.empty() && frame_uuid != m_job_uuid) {
         m_job_uuid = frame_uuid;
         m_job_name.clear();
         m_job_layers = 0;
         m_finished_job.reset();
-        m_running_stage.reset();
-        m_filament_change.reset();
-        // What the frames since the job before ended said is the new job's; without such an end it is the job before's.
-        if (!m_job_ended) {
-            m_job_printing = false;
+    }
+    // A uuid during a run names it when it had none, and is a new job, whose end was not seen, when it had another.
+    const bool in_run = m_job_state == JobState::Started || m_job_state == JobState::Printing || m_job_state == JobState::Paused;
+    if (in_run && !frame_uuid.empty() && frame_uuid != m_run_uuid) {
+        if (m_run_uuid.empty()) {
+            m_run_uuid = frame_uuid;
+        } else {
+            m_job_state = JobState::None;
             m_last_tray.reset();
+            m_running_stage.reset();
+            m_filament_change.reset();
         }
-        m_job_ended = false;
     }
     // A name belongs to the current job only when a frame carries it while that job is current, never
     // because the previous job's name is still in the merged status.
@@ -269,20 +276,31 @@ void ElegooCC2Status::track_job(const json& frame)
     if (!activity(m_status) && (frame_sub == 2077 || string_at(frame, {"print_status", "state"}) == "complete"))
         m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
-    // An activity outside a print has stages of its own (push_status), which never become the job's.
-    if (printing_run()) {
-        // Once the job prints, a nozzle wait (1045) is a pulse of under a second around a temperature change, as 1066
-        // ends one: it keeps the stage. Only a frame carrying 2075 says so: a 2075 left in the merged status may be
-        // the job before's.
-        m_job_printing = m_job_printing || int_at(frame, {"machine_status", "sub_status"}) == 2075;
-        if (const std::optional<int> stage = running_stage(sub_status); stage && !(sub_status == 1045 && m_job_printing))
-            m_running_stage = stage;
-    } else if (gcode_state() != GcodeState::Pause) {
-        // The job ended: the next one prepares again and has no tray yet, whichever of its frames comes first.
-        m_job_printing = false;
+    // The run, from the merged state. An activity outside a print, with its own stages (push_status), a pause or a
+    // failure reported during one included, ends it like Idle, FINISH and FAILED.
+    const bool no_run = m_job_state == JobState::None || m_job_state == JobState::Ended;
+    const bool paused = gcode_state() == GcodeState::Pause && !activity(m_status);
+    if (printing_run() || paused) {
+        if (no_run) {
+            m_run_uuid = job_uuid();
+            ++m_run_serial;
+        }
+        if (paused)
+            m_job_state = JobState::Paused;
+        else if (frame_sub == 2075) // only a frame carrying it: a 2075 left in the merged status may be the job before's
+            m_job_state = JobState::Printing;
+        else if (m_job_state != JobState::Printing)
+            m_job_state = JobState::Started; // preparing, or resumed until the next 2075
+    } else if (!no_run) {
+        m_job_state = JobState::Ended;
         m_last_tray.reset();
-        m_job_ended = true;
+        m_running_stage.reset();
     }
+    // Once the run prints, a nozzle wait (1045) is a pulse of under a second around a temperature change, as 1066 ends
+    // one: it keeps the stage.
+    if (printing_run())
+        if (const std::optional<int> stage = running_stage(sub_status); stage && !(sub_status == 1045 && m_job_state == JobState::Printing))
+            m_running_stage = stage;
 }
 
 void ElegooCC2Status::track_inherited_sub_status(const json& frame, bool full, std::optional<int> last_status,
@@ -315,10 +333,11 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
     // A colour change moves the tray out (-1), loads the new one about 5 s later, then the nozzle waits twice: at
     // once at the flushing temperature, and 14-22 s for the new filament's (print-observe-2, 11 changes in two prints).
     // A 1066 that ends a wait of 5 s or more tells the second from the first, which also ends 5-12 s after the tray.
-    // Only a job that prints changes colour: the tray a job's preparation loads or unloads, or the tray the job before
-    // left in the toolhead, opens no window.
-    if (const std::optional<int> tray = tray_at(frame)) {
-        if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && printing_run() && m_job_printing)
+    // Only a run that prints changes colour, and only from a tray reported during the run: the tray a preparation
+    // loads or unloads opens no window, and one reported between runs is not the next run's.
+    const bool in_run = m_job_state == JobState::Started || m_job_state == JobState::Printing || m_job_state == JobState::Paused;
+    if (const std::optional<int> tray = tray_at(frame); tray && in_run) {
+        if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && m_job_state == JobState::Printing)
             m_filament_change = FilamentChange{now};
         else if (*tray >= 0 && m_filament_change)
             m_filament_change->loaded = true;
@@ -345,7 +364,7 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
     // A pause, a failure, the end of the print or an activity outside it wins, and so does a manual load or unload
     // (1150-1166) in the merged status, whichever frame said it, which shows its own stage; a change the printer never
     // finishes shows for a limited time (push_status ends it on time).
-    if (m_filament_change && (!printing_run() || manual_filament_step(sub_status_of(m_status)) ||
+    if (m_filament_change && (m_job_state != JobState::Printing || manual_filament_step(sub_status_of(m_status)) ||
                               now - m_filament_change->opened >= FILAMENT_CHANGE_LIMIT))
         m_filament_change.reset();
 }
@@ -360,6 +379,14 @@ void ElegooCC2Status::apply_canvas(const json& canvas_info, Clock::time_point no
     }
     m_status["canvas_info"] = canvas_info;
     track_filament_change({{"canvas_info", canvas_info}}, now);
+}
+
+bool ElegooCC2Status::apply_job_canvas(const json& canvas_info, std::uint64_t run, Clock::time_point now)
+{
+    if (!canvas_info.is_object() || run != m_run_serial || !needs_job_tray())
+        return false;
+    apply_canvas(canvas_info, now);
+    return true;
 }
 
 json ElegooCC2Status::canvas_result() const

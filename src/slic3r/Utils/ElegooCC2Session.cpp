@@ -46,7 +46,7 @@ struct Events
 // and shutdown. Only the worker drives the transport and delivers callbacks, always outside that mutex.
 struct Connection
 {
-    enum class Purpose { Caller, FullStatus, InitialCanvas, InitialStorage, Canvas, Layers };
+    enum class Purpose { Caller, FullStatus, InitialCanvas, InitialStorage, Canvas, JobCanvas, Layers };
     struct Call
     {
         int method;
@@ -54,6 +54,7 @@ struct Connection
         Purpose purpose;
         std::optional<std::promise<json>> promise;
         std::string uuid;
+        std::uint64_t run = 0; // the status's run when the call was sent
     };
 
     Connection(Agent::SystemInfo system_info, const std::string& client_id, ElegooCC2Timings t)
@@ -79,6 +80,7 @@ struct Connection
     bool received_pong     = false;
     int initial_reads      = 0;
     bool changing_filament = false;
+    std::optional<std::uint64_t> canvas_run; // the status's run when the latest CANVAS read was sent
     std::string layer_uuid;
     std::string terminal_reason;
     Clock::time_point registration_deadline, last_pong, next_ping, next_heartbeat;
@@ -111,7 +113,9 @@ struct Connection
             return;
         }
         const auto id = ++next_id;
-        auto it       = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid)}).first;
+        auto it = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid), status.run_serial()}).first;
+        if (method == 2005)
+            canvas_run = status.run_serial();
         json message  = {{"id", id}, {"method", method}};
         if (!params.empty())
             message["params"] = params;
@@ -137,6 +141,14 @@ struct Connection
             awaiting_full = true;
             request(1002, {}, due(), Purpose::FullStatus);
         }
+    }
+
+    // A run that prints without a known tray reads the CANVAS once, unless a read was sent during the run: without it
+    // the run's first colour change, from a tray left from the run before, would go unseen.
+    void read_job_canvas()
+    {
+        if (!closed && status.needs_job_tray() && canvas_run != status.run_serial())
+            request(2005, {}, due(), Purpose::JobCanvas);
     }
 
     void status_frame(const json& frame, std::optional<int> delta_id, Events& events)
@@ -216,13 +228,19 @@ struct Connection
                 if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas)
                     canvas = *result;
             }
-            // A failed initial read leaves what the deltas brought since the connection began, which is newer.
-            if (!canvas.is_null() || call.purpose != Purpose::InitialCanvas)
-                status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"));
-            // Only the reads the session makes on its own; a caller's read answers through its future. The initial
-            // read shows once the connection is announced.
-            if (call.purpose == Purpose::Canvas)
-                events.canvas = std::move(canvas);
+            if (call.purpose == Purpose::JobCanvas) {
+                // Only while the run it was sent for still needs its tray; otherwise it changes nothing.
+                if (!canvas.is_null() && status.apply_job_canvas(canvas.at("canvas_info"), call.run))
+                    events.canvas = std::move(canvas);
+            } else {
+                // A failed initial read leaves what the deltas brought since the connection began, which is newer.
+                if (!canvas.is_null() || call.purpose != Purpose::InitialCanvas)
+                    status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"));
+                // Only the reads the session makes on its own; a caller's read answers through its future. The initial
+                // read shows once the connection is announced.
+                if (call.purpose == Purpose::Canvas)
+                    events.canvas = std::move(canvas);
+            }
             if (ready())
                 events.status = status.push_status();
         } else if (call.purpose == Purpose::Layers && !error) {
@@ -305,6 +323,9 @@ struct Connection
                     status_frame(*result, id, events);
             }
         }
+        // After the whole frame or answer: a CANVAS read it sent itself (connect, resync, end of a manual change) is
+        // the run's read.
+        read_job_canvas();
     }
 
     void tick(Events& events)

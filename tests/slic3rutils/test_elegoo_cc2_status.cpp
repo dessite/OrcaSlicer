@@ -983,7 +983,11 @@ TEST_CASE("The changing-filament window closes on pause and after 120 s", "[Eleg
         status.apply_delta(1, delta_tray(-1), at(0));
         status.apply_delta(2, machine_status(14, 0), at(3));
         CHECK(status.gcode_state() == GcodeState::Failed);
-        CHECK(status.push_status().at("print").at("stg").empty());
+        CHECK(stage_of(status, at(3)) == -1);
+        // The same job prints again within 120 s: the window did not outlive the failure.
+        status.apply_delta(3, machine_status(2, 2075), at(10));
+        REQUIRE(status.gcode_state() == GcodeState::Running);
+        CHECK(stage_of(status, at(10)) == 0);
     }
     SECTION("a window that never sees the nozzle wait ends after 120 s")
     {
@@ -1124,16 +1128,193 @@ TEST_CASE("A new job that prints before its uuid arrives keeps printing", "[Eleg
 {
     ElegooCC2Status status = printing_on_tray_2();
     status.apply_delta(1, delta_sub(2077), at(0));
-    status.apply_delta(2, machine_status(1, 0), at(0.1));
+    status.apply_delta(2, {{"print_status", {{"uuid", ""}}}}, at(0.07)); // the printer clears the job (END_OF_PRINT)
+    status.apply_delta(3, machine_status(1, 0), at(0.1));
     // The next job: printing, then its uuid; its first nozzle pulse is not its preparation.
-    status.apply_delta(3, machine_status(2, 2075), at(10));
-    status.apply_delta(4, {{"print_status", {{"uuid", "job2"}}}}, at(10.1));
-    status.apply_delta(5, delta_sub(1045), at(20));
+    status.apply_delta(4, machine_status(2, 2075), at(10));
+    status.apply_delta(5, {{"print_status", {{"uuid", "job2"}}}}, at(10.1));
+    status.apply_delta(6, delta_sub(1045), at(20));
     CHECK(stage_of(status, at(20)) == 0);
     // Its own colour change shows.
-    status.apply_delta(6, delta_tray(1), at(30));
-    status.apply_delta(7, delta_tray(-1), at(60));
+    status.apply_delta(7, delta_tray(1), at(30));
+    status.apply_delta(8, delta_tray(-1), at(60));
     CHECK(stage_of(status, at(60)) == 4);
+}
+
+// Table rows B12, B13.
+TEST_CASE("A print that is named late keeps its stage and its filament change", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status = printing_on_tray_2();
+    status.apply_delta(1, delta_sub(2077), at(0));
+    status.apply_delta(2, {{"print_status", {{"uuid", ""}}}}, at(0.07));
+    status.apply_delta(3, machine_status(1, 0), at(0.1));
+    status.apply_delta(4, machine_status(2, 2075), at(10));
+    SECTION("its stage")
+    {
+        status.apply_delta(5, delta_sub(1045), at(20));
+        CHECK(stage_of(status, at(20)) == 0);
+        status.apply_delta(6, {{"print_status", {{"uuid", "job2"}}}}, at(21));
+        CHECK(stage_of(status, at(21)) == 0);
+    }
+    SECTION("its filament change")
+    {
+        status.apply_delta(5, delta_tray(2), at(20));
+        status.apply_delta(6, delta_tray(-1), at(30));
+        CHECK(stage_of(status, at(30)) == 4);
+        status.apply_delta(7, {{"print_status", {{"uuid", "job2"}}}}, at(31));
+        CHECK(stage_of(status, at(31)) == 4);
+    }
+}
+
+// Table rows A3, B1, B2, B18.
+TEST_CASE("A tray reported between jobs is not the next job's", "[ElegooCC2Status]")
+{
+    const int source = GENERATE(0, 1, 2);
+    CAPTURE(source); // 0 a CANVAS read at connect, 1 a delta while idle, 2 a delta during a filament unload
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002), at(0));
+    int id = 1;
+    if (source == 0) {
+        status.apply_canvas(canvas_info(2), at(0));
+    } else {
+        if (source == 2)
+            status.apply_delta(id++, {{"machine_status", {{"status", 4}}}}, at(1));
+        status.apply_delta(id++, delta_tray(2), at(2));
+        if (source == 2)
+            status.apply_delta(id++, machine_status(1, 0), at(3));
+    }
+    // A print from the external spool starts with one frame.
+    status.apply_delta(id++,
+                       {{"machine_status", {{"status", 2}, {"sub_status", 2075}}},
+                        {"print_status", {{"uuid", "job1"}}},
+                        {"canvas_info", {{"active_tray_id", -1}}}},
+                       at(10));
+    CHECK(stage_of(status, at(10)) == 0);
+}
+
+// Table row B3.
+TEST_CASE("A print from the external spool started after a CANVAS read at connect shows no colour change", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002), at(0));
+    status.apply_canvas(canvas_info(2), at(0));
+    status.apply_delta(1, job_status(2, 1045, "job1"), at(10));
+    CHECK(stage_of(status, at(10)) == 7);
+    status.apply_delta(2, delta_sub(2075), at(20));
+    CHECK(stage_of(status, at(20)) == 0);
+    status.apply_delta(3, delta_tray(-1), at(21));
+    CHECK(stage_of(status, at(21)) == 0);
+}
+
+// Table rows B7, B8, B9.
+TEST_CASE("A uuid announced while idle names the job that starts after it", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002), at(0));
+    status.apply_delta(1, {{"print_status", {{"uuid", "job1"}}}}, at(1));
+    status.apply_delta(2, {{"heater_bed", {{"temperature", 40}}}}, at(2));
+    status.apply_delta(3, machine_status(2, 1045), at(10));
+    CHECK(stage_of(status, at(10)) == 7);
+    status.apply_delta(4, delta_sub(2075), at(20));
+    status.apply_delta(5, delta_tray(2), at(21));
+    CHECK(stage_of(status, at(21)) == 0);
+    SECTION("the next job's first frame from the external spool")
+    {
+        status.apply_delta(6,
+                           {{"machine_status", {{"status", 2}, {"sub_status", 2075}}},
+                            {"print_status", {{"uuid", "job2"}}},
+                            {"canvas_info", {{"active_tray_id", -1}}}},
+                           at(30));
+        CHECK(stage_of(status, at(30)) == 0);
+    }
+    SECTION("the next job's uuid, then its preparation")
+    {
+        status.apply_delta(6, {{"print_status", {{"uuid", "job2"}}}}, at(30));
+        status.apply_delta(7, delta_sub(1045), at(31));
+        CHECK(stage_of(status, at(31)) == 7);
+    }
+}
+
+// Table row B15.
+TEST_CASE("A job that leaves printing for a moment does not hand its tray to the next job", "[ElegooCC2Status]")
+{
+    const int pause = GENERATE(0, 1, 2);
+    CAPTURE(pause); // 0 file transfer (11), 1 a filament load (3), 2 the end of the print (2077)
+    ElegooCC2Status status = printing_on_tray_2();
+    status.apply_delta(1, pause == 2 ? delta_sub(2077) : machine_status(pause == 0 ? 11 : 3, 0), at(0));
+    status.apply_delta(2, machine_status(2, 2075), at(5));
+    status.apply_delta(3, delta_tray(2), at(6));
+    status.apply_delta(4,
+                       {{"machine_status", {{"status", 2}, {"sub_status", 2075}}},
+                        {"print_status", {{"uuid", "job2"}}},
+                        {"canvas_info", {{"active_tray_id", -1}}}},
+                       at(10));
+    CHECK(stage_of(status, at(10)) == 0);
+}
+
+// Table row B16.
+TEST_CASE("A new job after a paused one shows its preparation", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status = printing_on_tray_2();
+    status.apply_delta(1, machine_status(2, 2501), at(0));
+    REQUIRE(stage_of(status, at(0)) == 16);
+    status.apply_delta(2, job_status(2, 1045, "job2"), at(10));
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(stage_of(status, at(10)) == 7);
+}
+
+// Table row C2.
+TEST_CASE("A CANVAS read after a gap in the same job shows the change the gap hid", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status = printing_on_tray_2();
+    status.apply_delta(1, delta_sub(2075), at(0));
+    REQUIRE(status.apply_delta(3, delta_sub(2075), at(1)) == Delta::Gap);
+    status.apply_full(result_of(PRINT_1002), at(2));
+    status.apply_canvas(canvas_info(-1), at(2.5));
+    CHECK(stage_of(status, at(2.5)) == 4);
+}
+
+// Table rows C6, C7.
+TEST_CASE("A full status without a sub status keeps a pause or a failure only for the same job", "[ElegooCC2Status]")
+{
+    const int sub_status = GENERATE(2501, 2503);
+    CAPTURE(sub_status);
+    ElegooCC2Status status = printing_on_tray_2();
+    status.apply_delta(1, machine_status(2, sub_status), at(0));
+    REQUIRE(status.apply_delta(3, delta_sub(sub_status), at(1)) == Delta::Gap);
+    json full = result_of(PRINT_1002);
+    full["machine_status"].erase("sub_status");
+    SECTION("the same job")
+    {
+        status.apply_full(full, at(2));
+        CHECK(status.gcode_state() == (sub_status == 2501 ? GcodeState::Pause : GcodeState::Failed));
+        if (sub_status == 2501)
+            CHECK(stage_of(status, at(2)) == 16);
+    }
+    SECTION("another job")
+    {
+        full["print_status"]["uuid"] = "job2";
+        status.apply_full(full, at(2));
+        CHECK(status.gcode_state() == GcodeState::Running);
+        CHECK(stage_of(status, at(2)) == -1);
+    }
+}
+
+// Table row D13.
+TEST_CASE("Trays a job's preparation moves open no filament change", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002), at(0));
+    status.apply_delta(1, job_status(2, 1045, "job1"), at(1));
+    status.apply_delta(2, delta_tray(2), at(2));
+    status.apply_delta(3, delta_tray(-1), at(3));
+    CHECK(stage_of(status, at(3)) == 7);
+    status.apply_delta(4, delta_tray(0), at(8));
+    CHECK(stage_of(status, at(8)) == 7);
+    // The tray it loaded is the one a colour change leaves.
+    status.apply_delta(5, delta_sub(2075), at(20));
+    status.apply_delta(6, delta_tray(-1), at(30));
+    CHECK(stage_of(status, at(30)) == 4);
 }
 
 TEST_CASE("The first frame of a new job from the external spool shows no colour change", "[ElegooCC2Status]")

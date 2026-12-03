@@ -276,8 +276,9 @@ deltas, which carry `canvas_info.active_tray_id` and, with a change of trays, th
 status has no `canvas_info`, so it keeps the last one, and a resync after a gap reads 2005 once more. A delta
 with the list refreshes the slots through the same path as a 2005 answer, without another read; one that
 arrives during the connect reads is in the first list the slots show, and a failed connect read does not
-erase it. The slots show only CANVAS info with a list. A full status without a sub status keeps the last one,
-so a manual filament change still ends with a CANVAS read. `tray_now`
+erase it. The slots show only CANVAS info with a list. A full status without a sub status keeps the last one
+of the same job, so a manual filament change still ends with a CANVAS read, while another job's pause or
+failure does not carry over. `tray_now`
 comes from `active_tray_id` (-1 sends 255) and `hw_switch_state` from the toolhead filament sensor, which
 together let the Device tab draw the path from the active slot. An unload ends in one delta that carries
 both the tray leaving (-1) and the sensor going off, so the agent opts in to clearing the path without a tray
@@ -287,12 +288,17 @@ nozzle then waits twice, once at once and once 14-22 s for the new filament's te
 1045/1066 pair of sub-second pulses. The status shows Bambu stage 4 "Changing filament" from the tray
 leaving until the 2075 after a 1066 that ends a wait of 5 s or more, for 120 s at most, which the ten-second
 status repeat also honours when no delta comes; a pause, a failure, the end of the print or a manual load or
-unload (1150-1166 in the merged status, which shows its own stage) closes it. The window needs the tray the job
-had before and a frame with 2075 during the job; both last from the job's start to its end. A frame in no
-running or paused state ends the job and clears them, and what frames say after that end belongs to the next
-job, whose uuid keeps it; a new uuid without such an end clears them. So a print that never had a tray in the
-toolhead (external spool), a new job's first frames and its preparation never open it. Once a job prints, 1045
-is such a pulse and no longer shows "Heating nozzle".
+unload (1150-1166 in the merged status, which shows its own stage) closes it. The status follows one run of a
+job: it begins with the first frame that shows it printing or paused and ends with a frame that shows neither
+(idle, finished, failed or an activity outside a print). A run is preparing until a frame carries 2075, and
+after a resume again until the next 2075, so 1045 shows "Heating nozzle" before it and is a pulse after it. The
+tray a run remembers is one reported during the run; a tray reported between runs is not the next run's. A run
+begun without a uuid (the printer clears it at the end of a print) takes the first uuid that comes, keeping its
+stage and window; any other uuid is a new job whose end was not seen and clears them. The window opens only when
+a printing run's tray leaves, so a print from the external spool, a new job's first frames and a preparation never
+open it. A run that prints without knowing its tray reads the CANVAS once (unless a read went out during the run),
+so its first colour change shows even when the printer reported no tray; the answer counts only while that run
+still needs it.
 
 **Commands.** Pause, resume and stop become 1021, 1023 and 1022 for the job the user sees: the agent
 records the job of a status only in a GUI call queued after the one in which the GUI applies that status,

@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -29,6 +30,13 @@ public:
     void apply_canvas(const nlohmann::json& canvas_info, Clock::time_point now = Clock::now());
     // The merged CANVAS info in the shape of a 2005 answer, for the slots; null before a CANVAS list arrived.
     nlohmann::json canvas_result() const;
+    // The current run of a job (see JobState); a job's CANVAS read is applied only while its run lasts.
+    std::uint64_t run_serial() const { return m_run_serial; }
+    // The run prints and does not know its tray: one CANVAS read tells it.
+    bool needs_job_tray() const { return m_job_state == JobState::Printing && !m_last_tray; }
+    // The canvas_info of a CANVAS read made for run_serial run: applied only while that run still needs its tray, so a
+    // tray a delta reported first, another job or a failed read leaves everything as it is. Returns whether it applied.
+    bool apply_job_canvas(const nlohmann::json& canvas_info, std::uint64_t run, Clock::time_point now = Clock::now());
     // The layer count from the file details (1046) of the job with this uuid; ignored for any other job and
     // for a count that is not positive.
     void set_total_layers(const std::string& uuid, int layers);
@@ -83,10 +91,15 @@ private:
     };
     std::optional<FinishedJob> m_finished_job;
     std::optional<int> m_running_stage; // of m_job_uuid
-    // The job's printing latch and tray (m_last_tray) last from its start to its end: a frame in no running or paused
-    // state ends the job and clears them, and what frames say after that end belongs to the next job.
-    bool m_job_printing = false; // a frame carrying 2075 since the job began: its preparation is over
-    bool m_job_ended    = false; // the job ended and no new uuid came yet
+    // A run of a job: from the first frame that shows it printing or paused until a frame shows neither (the end).
+    // None before any run and Ended after one read alike: no run. Started: preparing, or resumed, until a frame
+    // carries 2075 (Printing). The tray (m_last_tray) and the stage belong to the run.
+    enum class JobState { None, Started, Printing, Paused, Ended };
+    JobState m_job_state = JobState::None;
+    // The uuid the run belongs to, from the merged status when it began; "" until a uuid comes (the printer clears
+    // the uuid at the end of a print), and the first one names the run. Any other uuid is a new job.
+    std::string m_run_uuid;
+    std::uint64_t m_run_serial = 0; // counts the runs
     // The sub status an activity outside a print began over, until a frame reports another one.
     std::optional<int> m_inherited_sub_status;
 
@@ -100,7 +113,7 @@ private:
         bool waited = false;                          // a nozzle wait of a few seconds ended (1066)
     };
     std::optional<FilamentChange> m_filament_change;
-    std::optional<int> m_last_tray; // the latest active_tray_id a frame carried during the job
+    std::optional<int> m_last_tray; // the latest active_tray_id a frame carried during the run
 };
 
 } // namespace Slic3r
