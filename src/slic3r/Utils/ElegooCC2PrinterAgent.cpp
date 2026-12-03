@@ -629,8 +629,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     Target target;
     bool token_refreshed = false;
     bool full_notified   = false; // a refusal for too many clients was shown since the last connect or selection
-    // The session confirmed target with /system/info and a registration. The camera shows only then, and keeps showing
-    // through reconnects to the same target, until a check fails for good.
+    // The session confirmed target with /system/info and a registration. The camera shows only then: through the
+    // session's own reconnects and a connect that replaces it for the same target, never after the session ended.
     bool confirmed = false;
     // Raised by every start and stop, so callbacks of an earlier session are dropped even while generations read zero.
     std::uint64_t attempt = 0;
@@ -702,19 +702,21 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         std::vector<std::future<void>> finished;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            finished = std::move(commands);
+            finished  = std::move(commands);
+            confirmed = false;
         }
     }
 
-    // GUI thread, with no session running.
-    void start(const Target& target)
+    // GUI thread, with no session running. keep_confirmed: the session this one replaces had confirmed its printer,
+    // which stays confirmed when the target is the same.
+    void start(const Target& target, bool keep_confirmed = false)
     {
         std::uint64_t id;
         {
             std::lock_guard<std::mutex> lock(mutex);
             id        = ++attempt;
-            confirmed = confirmed && std::tie(this->target.dev_id, this->target.host, this->target.http_port, this->target.token) ==
-                                         std::tie(target.dev_id, target.host, target.http_port, target.token);
+            confirmed = keep_confirmed && std::tie(this->target.dev_id, this->target.host, this->target.http_port, this->target.token) ==
+                                              std::tie(target.dev_id, target.host, target.http_port, target.token);
             this->target = target;
         }
         const std::weak_ptr<Shared> weak = weak_from_this();
@@ -806,10 +808,6 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         }
         // The session has given up for good.
         leave();
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            confirmed = false;
-        }
         // Neutral reasons only: the GUI clears the access code on "5" and shows a network hint on "-1".
         if (callback)
             callback(ConnectStatusFailed, device, reason);
@@ -1511,6 +1509,11 @@ int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params
 {
     const bool use_session = m_shared->read_flag();
     m_shared->set_session_mode(use_session);
+    bool live_confirmed = false;
+    {
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        live_confirmed = m_shared->session && m_shared->confirmed;
+    }
     m_shared->leave();
     if (!use_session)
         return BAMBU_NETWORK_SUCCESS;
@@ -1529,7 +1532,7 @@ int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params
         m_shared->pushing         = true;
         m_shared->shown_job.clear();
     }
-    m_shared->start(*target);
+    m_shared->start(*target, live_confirmed);
     m_shared->start_timer();
     return BAMBU_NETWORK_SUCCESS;
 }

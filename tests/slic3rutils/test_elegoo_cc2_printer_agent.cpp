@@ -1818,6 +1818,34 @@ TEST_CASE("A CC2 that fails its check after a reconnect shows no camera until it
     rig.finish();
 }
 
+TEST_CASE("A CC2 connected again after its session ended shows no camera until it is confirmed again", "[ElegooCC2PrinterAgent]")
+{
+    const bool by_flag = GENERATE(false, true);
+    CAPTURE(by_flag);
+    AgentRig rig(std::make_shared<FakePrinter>(), 2);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    REQUIRE_FALSE(rig.agent->get_camera_url().empty());
+
+    if (by_flag) {
+        *rig.flag = false;
+        REQUIRE(rig.connect()); // with the flag off the session ends
+        *rig.flag = true;
+    } else {
+        REQUIRE(rig.agent->disconnect_printer() == BAMBU_NETWORK_SUCCESS);
+    }
+    rig.printer->hold_info = true;
+    REQUIRE(rig.connect());
+    REQUIRE(until([&] { return rig.printer->info_held.load(); }));
+    rig.settle(50ms);
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK(rig.agent->get_camera_url().empty());
+
+    rig.printer->hold_info = false;
+    REQUIRE(rig.pump([&] { return !rig.agent->get_camera_url().empty(); }));
+    rig.finish();
+}
+
 TEST_CASE("A printer the preset no longer points at shows no camera", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
