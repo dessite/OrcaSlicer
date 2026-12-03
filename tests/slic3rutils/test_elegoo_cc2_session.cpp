@@ -67,6 +67,8 @@ struct Options
     bool delta_after_resync       = false;
     bool wait_for_storage_release = false;
     bool refuse_later_canvas      = false; // every CANVAS read after the first answers with an error code
+    bool canvas_delta_during_storage_read = false; // a delta with tray 0 and its list just before the storage reply
+    int resync_sub_status                 = -1;    // when set, every full status after the first prints with it
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
     int later_canvas_tray = -1;
@@ -207,6 +209,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     if (options.malformed_later_full && seen->full_reads > 1)
                         break;
                     result["machine_status"] = {{"status", 1}, {"sub_status", 0}};
+                    if (options.resync_sub_status >= 0 && seen->full_reads > 1)
+                        result["machine_status"] = {{"status", 2}, {"sub_status", options.resync_sub_status}};
                     if (options.delta_after_resync && seen->full_reads > 1)
                         result["heater_bed"]["temperature"] = seen->full_reads == 2 ? 35 : 42;
                     break;
@@ -216,6 +220,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         delta(101, {{"heater_bed", {{"temperature", 34}}}});
                         delta(103, {{"heater_bed", {{"temperature", 35}}}});
                     }
+                    if (options.canvas_delta_during_storage_read)
+                        delta(++delta_id, {{"canvas_info", {{"active_tray_id", 0}, {"canvas_list", connected_canvas(0)}}}});
                     if (!options.answer_optional)
                         continue;
                     if (options.wait_for_storage_release && !until([&] { return seen->release_storage == seen->storage_reads; }))
@@ -262,8 +268,13 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 case 9009: // A colour change loads tray 0: the delta carries the tray and the whole list.
                     delta(++delta_id, {{"canvas_info", {{"active_tray_id", 0}, {"canvas_list", connected_canvas(0)}}}});
                     break;
-                case 9010: // A delta that carries the tray alone.
+                case 9011: // A delta that carries the tray alone.
                     delta(++delta_id, {{"canvas_info", {{"active_tray_id", 1}}}});
+                    break;
+                case 9012: // A manual filament load starts, then a gap.
+                    delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 1150}}}});
+                    delta_id += 2;
+                    delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
                     break;
                 case 9008: // The printer files an upload, without a job.
                     delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
@@ -815,7 +826,7 @@ TEST_CASE("A CANVAS list in a delta refreshes the slots without a CANVAS request
     o.canvas_tray = 2;
     Printer p(o);
     REQUIRE(p.connected());
-    REQUIRE(p.seen->canvases == 1);
+    REQUIRE(until([&] { return p.seen->canvases == 1; }));
 
     (void) p.call(9009).get();
     REQUIRE(until([&] { return p.seen->canvases == 2; }));
@@ -830,10 +841,46 @@ TEST_CASE("A CANVAS list in a delta refreshes the slots without a CANVAS request
     CHECK(until([&] { return tray_now(p.seen->pushes().back()) == "0"; }));
 
     // A delta with the tray alone moves the active slot and leaves the slots as they are.
-    (void) p.call(9010).get();
+    (void) p.call(9011).get();
     CHECK(until([&] { return tray_now(p.seen->pushes().back()) == "1"; }));
     CHECK(p.seen->canvases == 2);
     CHECK(p.seen->canvas_reads == 1);
+    p.finish();
+}
+
+TEST_CASE("A CANVAS list in a delta during the initial reads is the one the slots first show", "[ElegooCC2Session]")
+{
+    Options o;
+    o.canvas_tray                      = 2;
+    o.canvas_delta_during_storage_read = true;
+    o.wait_for_storage_release         = true;
+    Printer p(o);
+    REQUIRE(until([&] { return p.seen->storage_reads == 1; }));
+    p.seen->release_storage = 1;
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvases >= 1; }));
+    {
+        std::lock_guard<std::mutex> lock(p.seen->mutex);
+        const json& first = p.seen->canvas_results.front();
+        CHECK(first.at("canvas_info").at("active_tray_id") == 0);
+        CHECK(first.at("canvas_info").at("canvas_list") == connected_canvas(0));
+    }
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "0");
+    p.finish();
+}
+
+TEST_CASE("A resync that ends a manual filament change reads the CANVAS once", "[ElegooCC2Session]")
+{
+    Options o;
+    o.resync_sub_status = 2075;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvas_reads == 1; }));
+    (void) p.call(9012).get(); // 1150, then a gap; the resync's full status prints again
+    REQUIRE(until([&] { return p.seen->full_reads == 2; }));
+    REQUIRE(until([&] { return p.seen->canvas_reads >= 2; }));
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > 2; }, 5 * timings().heartbeat));
+    CHECK(p.seen->canvas_reads == 2);
     p.finish();
 }
 

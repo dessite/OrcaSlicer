@@ -77,6 +77,16 @@ std::optional<double> finite_at(const json& j, std::initializer_list<const char*
     return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
 }
 
+// The longest a filament change shows when the printer never reports its end.
+constexpr std::chrono::seconds FILAMENT_CHANGE_LIMIT{120};
+
+// A CANVAS tray in the toolhead (0-3) or none (-1); any other number is not read.
+std::optional<int> tray_at(const json& j)
+{
+    const std::optional<int> tray = int_at(j, {"canvas_info", "active_tray_id"});
+    return tray && *tray >= -1 && *tray <= 3 ? tray : std::nullopt;
+}
+
 int sub_status_of(const json& status) { return int_at(status, {"machine_status", "sub_status"}).value_or(-1); }
 
 std::string string_at(const json& j, std::initializer_list<const char*> path)
@@ -230,12 +240,16 @@ void ElegooCC2Status::track_job(const json& frame)
         m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
     // An activity outside a print has stages of its own (push_status), which never become the job's.
-    if (gcode_state() == GcodeState::Running && !activity(raw_status())) {
+    const GcodeState state = gcode_state();
+    if (state == GcodeState::Running && !activity(raw_status())) {
         // Once the job prints, a nozzle wait (1045) is a pulse of under a second around a temperature change, as 1066
-        // ends one: it keeps the stage.
-        m_job_printing = m_job_printing || sub_status == 2075;
+        // ends one: it keeps the stage. Only a frame carrying 2075 says so: a 2075 left in the merged status may be
+        // the job before's.
+        m_job_printing = m_job_printing || int_at(frame, {"machine_status", "sub_status"}) == 2075;
         if (const std::optional<int> stage = running_stage(sub_status); stage && !(sub_status == 1045 && m_job_printing))
             m_running_stage = stage;
+    } else if (state != GcodeState::Pause) {
+        m_job_printing = false; // the job ended: the next one prepares again, whichever frame comes first
     }
 }
 
@@ -251,25 +265,37 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
     // A colour change moves the tray out (-1), loads the new one about 5 s later, then the nozzle waits twice: at
     // once at the flushing temperature, and 14-22 s for the new filament's (print-observe-2, 11 changes in two prints).
     // A 1066 that ends a wait of 5 s or more tells the second from the first, which also ends 5-12 s after the tray.
-    if (const std::optional<int> tray = int_at(frame, {"canvas_info", "active_tray_id"})) {
-        if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && gcode_state() == GcodeState::Running)
+    // Only a job that prints changes colour: the tray a job's preparation loads or unloads, or the tray the job before
+    // left in the toolhead, opens no window.
+    if (const std::optional<int> tray = tray_at(frame)) {
+        if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && gcode_state() == GcodeState::Running && m_job_printing)
             m_filament_change = FilamentChange{now};
         else if (*tray >= 0 && m_filament_change)
             m_filament_change->loaded = true;
         m_last_tray = tray;
     }
+    const int sub_status = int_at(frame, {"machine_status", "sub_status"}).value_or(-1);
     if (m_filament_change && m_filament_change->loaded) {
-        switch (int_at(frame, {"machine_status", "sub_status"}).value_or(-1)) {
-        case 1045: m_filament_change->wait_began = now; break;
-        case 1066: m_filament_change->waited |= m_filament_change->wait_began && now - *m_filament_change->wait_began >= 5s; break;
+        auto& wait_began = m_filament_change->wait_began;
+        switch (sub_status) {
+        case 1045: // a full status read during the wait repeats it
+            if (!wait_began)
+                wait_began = now;
+            break;
+        case 1066:
+            m_filament_change->waited |= wait_began && now - *wait_began >= 5s;
+            wait_began.reset();
+            break;
         case 2075:
             if (m_filament_change->waited)
                 m_filament_change.reset();
             break;
         }
     }
-    // A pause, a failure or the end of the print wins; a change the printer never finishes shows for 120 s at most.
-    if (m_filament_change && (gcode_state() != GcodeState::Running || now - m_filament_change->opened >= 120s))
+    // A pause, a failure or the end of the print wins, and so does a manual load or unload (1150-1166), which shows
+    // its own stage; a change the printer never finishes shows for a limited time (push_status ends it on time).
+    if (m_filament_change && (gcode_state() != GcodeState::Running || (sub_status >= 1150 && sub_status <= 1166) ||
+                              now - m_filament_change->opened >= FILAMENT_CHANGE_LIMIT))
         m_filament_change.reset();
 }
 
@@ -278,6 +304,7 @@ void ElegooCC2Status::apply_canvas(const json& canvas_info, Clock::time_point no
     if (!canvas_info.is_object()) {
         m_status.erase("canvas_info");
         m_last_tray.reset();
+        m_filament_change.reset();
         return;
     }
     m_status["canvas_info"] = canvas_info;
@@ -342,7 +369,7 @@ bool ElegooCC2Status::started_after(const std::string& previous_uuid, const std:
 
 int ElegooCC2Status::raw_status() const { return int_at(m_status, {"machine_status", "status"}).value_or(-1); }
 
-json ElegooCC2Status::push_status() const
+json ElegooCC2Status::push_status(Clock::time_point now) const
 {
     static const char* const STATE_NAMES[] = {"IDLE", "RUNNING", "PAUSE", "FINISH", "FAILED"};
     const GcodeState state                 = gcode_state();
@@ -401,7 +428,9 @@ json ElegooCC2Status::push_status() const
     if (outside_print) {
         stage = activity_stage(raw_status(), sub_status_of(m_status));
     } else if (state == GcodeState::Running) {
-        stage = m_filament_change ? std::optional<int>(4) : m_running_stage; // 4: Changing filament
+        // 4: Changing filament, until the window closes or its time runs out without another frame (a heartbeat).
+        const bool changing = m_filament_change && now - m_filament_change->opened < FILAMENT_CHANGE_LIMIT;
+        stage               = changing ? std::optional<int>(4) : m_running_stage;
     } else if (state == GcodeState::Pause) {
         const json* codes = find(m_status, {"machine_status", "exception_status"});
         const bool any    = codes && codes->is_array() && !codes->empty();
@@ -467,7 +496,7 @@ json ElegooCC2Status::push_status() const
         p["spd_lvl"] = *mode + 1;
     // The CANVAS tray in the toolhead, 255 for none; with the filament sensor in the toolhead as the extruder
     // switch, the Device tab draws the path from that tray.
-    if (const std::optional<int> tray = int_at(m_status, {"canvas_info", "active_tray_id"}); tray && *tray >= -1 && *tray <= 3)
+    if (const std::optional<int> tray = tray_at(m_status))
         p["ams"]["tray_now"] = *tray >= 0 ? std::to_string(*tray) : std::string("255");
     if (const std::optional<int> detected = int_at(m_status, {"extruder", "filament_detected"}); detected == 0 || detected == 1)
         p["hw_switch_state"] = *detected;

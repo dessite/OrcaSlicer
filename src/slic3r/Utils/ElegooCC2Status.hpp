@@ -44,8 +44,8 @@ public:
     // machine_status.status, -1 when unknown.
     int raw_status() const;
 
-    // {"print":{"command":"push_status",...}}; data the printer did not report is left out.
-    nlohmann::json push_status() const;
+    // {"print":{"command":"push_status",...}} at a time; data the printer did not report is left out.
+    nlohmann::json push_status(Clock::time_point now = Clock::now()) const;
 
     // Forgets everything, for a disconnect or a new session generation.
     void clear();

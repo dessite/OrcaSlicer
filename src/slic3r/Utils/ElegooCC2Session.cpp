@@ -79,7 +79,6 @@ struct Connection
     bool received_pong     = false;
     int initial_reads      = 0;
     bool changing_filament = false;
-    std::optional<json> initial_canvas;
     std::string layer_uuid;
     std::string terminal_reason;
     Clock::time_point registration_deadline, last_pong, next_ping, next_heartbeat;
@@ -187,13 +186,17 @@ struct Connection
             if (call.purpose == Purpose::FullStatus)
                 awaiting_full = false;
             if (!error && result->contains("machine_status") && Agent::integer<int>(result->at("machine_status"), "status")) {
-                const bool first = !full_received;
+                const bool first  = !full_received;
+                const bool resync = !first && call.purpose == Purpose::FullStatus;
+                // The CANVAS read of a resync also covers a filament change the full status shows over.
+                if (resync)
+                    changing_filament = false;
                 status_frame(*result, {}, events);
                 if (first) {
                     initial_reads = 2;
                     request(2005, {}, due(), Purpose::InitialCanvas);
                     request(1048, {{"storage_media", "local"}}, due(), Purpose::InitialStorage);
-                } else if (call.purpose == Purpose::FullStatus) {
+                } else if (resync) {
                     // A resync after a gap: a CANVAS change may have been in the deltas it lost, and a full status has
                     // no CANVAS info.
                     request(2005, {}, due(), Purpose::Canvas);
@@ -213,10 +216,9 @@ struct Connection
                     canvas = *result;
             }
             status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"));
-            // Only the reads the session makes on its own; a caller's read answers through its future.
-            if (call.purpose == Purpose::InitialCanvas)
-                initial_canvas = canvas;
-            else if (call.purpose == Purpose::Canvas)
+            // Only the reads the session makes on its own; a caller's read answers through its future. The initial
+            // read shows once the connection is announced.
+            if (call.purpose == Purpose::Canvas)
                 events.canvas = std::move(canvas);
             if (ready())
                 events.status = status.push_status();
@@ -229,7 +231,8 @@ struct Connection
         if ((call.purpose == Purpose::InitialCanvas || call.purpose == Purpose::InitialStorage) && --initial_reads == 0) {
             announced        = true;
             events.connected = true;
-            events.canvas    = std::move(initial_canvas);
+            // The merged CANVAS info: a delta's list that came after the initial read is newer than that read.
+            events.canvas    = status.canvas_result();
             events.status    = status.push_status();
             next_heartbeat   = Clock::now() + timings.heartbeat;
         }
