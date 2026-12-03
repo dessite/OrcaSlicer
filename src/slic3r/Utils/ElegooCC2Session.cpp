@@ -114,8 +114,6 @@ struct Connection
         }
         const auto id = ++next_id;
         auto it = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid), status.run_serial()}).first;
-        if (method == 2005)
-            canvas_run = status.run_serial();
         json message  = {{"id", id}, {"method", method}};
         if (!params.empty())
             message["params"] = params;
@@ -132,6 +130,8 @@ struct Connection
             calls.erase(it);
             if (purpose != Purpose::Caller)
                 close();
+        } else if (method == 2005) {
+            canvas_run = status.run_serial(); // only a read that went out is the run's read
         }
     }
 

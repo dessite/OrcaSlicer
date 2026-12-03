@@ -328,6 +328,9 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     delta_id += 2;
                     delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
                     break;
+                case 9018: // A new job prepares without reporting a tray.
+                    delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 1045}}}, {"print_status", {{"uuid", "jobB"}}}});
+                    break;
                 case 9008: // The printer files an upload, without a job.
                     delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
                     break;
@@ -1000,6 +1003,23 @@ TEST_CASE("A job that prints without a known tray reads the CANVAS once", "[Eleg
     REQUIRE(until([&] { return p.seen->canvas_reads == 1; }));
     (void) p.call(job).get();
     REQUIRE(until([&] { return p.seen->canvas_reads == 2; }));
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > 2; }, 5 * timings().heartbeat));
+    p.finish();
+}
+
+// Table row F8.
+TEST_CASE("A CANVAS read that was never sent does not stand in for the job's read", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvas_reads == 1; }));
+    (void) p.call(9018).get(); // jobB prepares
+    // A caller's read whose time is up before it is sent never reaches the printer.
+    auto unsent = p.session->rpc(2005, json::object(), 0ms);
+    REQUIRE(unsent.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(unsent.get(), Session::Expired);
+    (void) p.call(9013).get(); // jobB prints without a known tray: it reads the CANVAS once
+    CHECK(until([&] { return p.seen->canvas_reads == 2; }));
     CHECK_FALSE(until([&] { return p.seen->canvas_reads > 2; }, 5 * timings().heartbeat));
     p.finish();
 }

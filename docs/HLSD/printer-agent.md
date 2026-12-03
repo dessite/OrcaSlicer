@@ -286,7 +286,7 @@ both the tray leaving (-1) and the sensor going off, so the agent opts in to cle
 filament-change sub status: the tray leaves the toolhead (-1), the new one arrives about 5 s later, and the
 nozzle then waits twice, once at once and once 14-22 s for the new filament's temperature, each wait a
 1045/1066 pair of sub-second pulses. The status shows Bambu stage 4 "Changing filament" from the tray
-leaving until the 2075 after a 1066 that ends a wait of 5 s or more, for 120 s at most, which the ten-second
+leaving until the 2075 after a 1066 ending a wait of 5 s or more from its 1045, for 120 s at most, which the ten-second
 status repeat also honours when no delta comes; a pause, a failure, the end of the print or a manual load or
 unload (1150-1166 in the merged status, which shows its own stage) closes it. The status follows one run of a
 job: it begins with the first frame that shows it printing or paused and ends with a frame that shows neither

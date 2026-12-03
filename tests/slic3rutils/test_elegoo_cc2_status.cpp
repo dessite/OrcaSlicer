@@ -1325,6 +1325,9 @@ TEST_CASE("A CANVAS read sent before the next job began gives that job no tray",
         job_c["canvas_info"] = {{"active_tray_id", 2}};
         status.apply_delta(1, job_c, at(0));
         status.apply_canvas(canvas_info(-1), run_a, at(1));
+        // The slots are the answer's.
+        CHECK(status.canvas_result().at("canvas_info") == canvas_info(-1));
+        CHECK(status.push_status(at(1)).at("print").at("ams").at("tray_now") == "255");
         CHECK(stage_of(status, at(1)) == 0);
         // jobC's own tray leaving is its colour change.
         status.apply_delta(2, delta_tray(-1), at(2));
