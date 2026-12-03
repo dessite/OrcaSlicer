@@ -266,7 +266,7 @@ Homing toolhead) and none otherwise. They show no job: the status says `orca_out
 progress, time and layer, which the printer still reports for the last print, and an empty file name replaces the one
 `MachineObject` keeps. The first frame of an activity carries the status alone, over the sub status of what came
 before, so that sub status is ignored until a delta reports a sub status, the same one included; a full status
-reports nothing new. A failure or a pause reported during the activity shows as such, and a later delta repeating the
+repeating it does not end that. A failure or a pause reported during the activity shows as such, and a later delta repeating the
 activity's status does not hide it. Such a status releases the FINISH latch, and a full status read during it does not set the
 latch again from the last print's "complete", so the return to status 1 shows idle. A filament change window of a
 print neither opens nor stays open during an activity. `start_allowed()` refuses them all.
@@ -353,9 +353,17 @@ in its status messages.
   its fan's name and speed without the toggle, speed buttons or slider, and a click sends no command
   and opens no dialog, not even an "unsupported" notice: the popup runs modally, and the non-modal
   `SecondaryCheckDialog` the Device tab shows such notices in could not be used from it. Which cards
-  the popup has is a separate matter: the part fan always, the auxiliary and chamber fans according
-  to the status flags `support_aux_fan` and `support_chamber_fan`. The CC2 agent sends both as
-  `true`, since the printer has both fans, so its three cards are there before any fan has a reading.
+  the popup has is a separate matter, decided by the printer's status flags as for any printer. The
+  CC2 agent sends `support_aux_fan` and `support_chamber_fan` both as `true`, since the printer has
+  both fans, which gives the popup the part, auxiliary and chamber fan cards before any fan has a
+  reading.
+- `camera_autoplay()`, default `false`. `true` has the Device tab start the camera preview by itself
+  when it shows and the agent has a camera URL, and a click on the picture stops and restarts it; a
+  stop by click lasts until the view is left. Leaving the view, the printer coming back online and the
+  camera coming back each let the preview start at once instead of after an earlier failure's wait.
+  Failed starts are retried with a growing wait only for the `http`, `https` and `http_snapshot`
+  stream modes, the ones `MediaPlayCtrl::Stop()` handles locally; an agent that opts in with `rtsp`
+  needs that mode added there.
 - `clears_filament_path_without_tray()`, default `false`. The AMS view clears a filament path only for the
   AMS a status names, so a printer that reports no tray (`tray_now` 255) and no filament in the same
   status would leave the path of the unloaded slot drawn. `true` clears the path drawn last in that case.
@@ -364,8 +372,9 @@ in its status messages.
   `support_chamber_temp_display`, whose meaning must stay unchanged for Bambu printers.
 - `orca_fan_speeds_read` status key, default absent. The speed (0–255) of each fan in `fan_gear` byte
   order (part, auxiliary and chamber fan), or `null` for a fan with no reading yet; a read-only card
-  shows that speed, or a dash instead of 0% for `null`. Absent, or without an entry for a fan, the
-  card shows the speed `DevFan` parsed from `fan_gear`, as for every Bambu printer. `fan_gear` packs
+  shows that speed, or a dash instead of 0% for `null` or for anything but a whole number from 0 to
+  255. Absent, or without an entry for a fan, the card shows the speed `DevFan` holds, as for every
+  other printer. `fan_gear` packs
   three speeds into one number and has no way to say a byte is missing, so the CC2 agent sends it
   only once all three fans have a reading and carries the speeds read so far in this key, which lets
   each card show its own speed as soon as it arrives. The key is Orca's own so `DevFan` parses
