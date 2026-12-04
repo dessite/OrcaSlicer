@@ -107,7 +107,7 @@ private:
     // the uuid at the end of a print), and the first one names the run. Any other uuid is a new job.
     std::string m_run_uuid;
     std::uint64_t m_run_serial = 0; // counts the runs
-    // The sub status an activity outside a print began over, until a frame reports another one.
+    // The sub status an activity outside a print began over, or the one it ended over, until a frame reports one.
     std::optional<int> m_inherited_sub_status;
 
     // A CANVAS filament change during a print: from the tray leaving the toolhead (active_tray_id -1) until the

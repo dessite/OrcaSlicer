@@ -2100,6 +2100,32 @@ TEST_CASE("Job commands for a print an activity ended write nothing", "[ElegooCC
     rig.finish();
 }
 
+TEST_CASE("Job commands for a print whose activity is ending write nothing", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    REQUIRE(rig.messages.back().at("print").at("job_id") == "job-A");
+    // A load after job-A, which the printer still names, ends: status 1 alone comes over the load's last step (1157)
+    // before the sub status 0. The GUI has applied none of it, so its buttons still name job-A.
+    rig.hidden_delta({{"machine_status", {{"status", 3}}}});
+    rig.hidden_delta({{"machine_status", {{"sub_status", 1157}}}});
+    rig.hidden_delta({{"machine_status", {{"status", 1}}}});
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return rig.notes.size() == 3; }));
+    rig.settle();
+
+    CHECK(rig.printer->count(1021) == 0);
+    CHECK(rig.printer->count(1022) == 0);
+    CHECK(rig.printer->count(1023) == 0);
+    CHECK(rig.notes.size() == 3);
+    rig.finish();
+}
+
 TEST_CASE("A pause targets the job of the last status the GUI received", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;

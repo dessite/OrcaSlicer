@@ -1833,6 +1833,31 @@ TEST_CASE("An error or a pause reported during an activity is not hidden by the 
     }
 }
 
+TEST_CASE("The end of an activity after a print begins no run of that print", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    REQUIRE(status.job_running());
+    // A load after the print, which the printer still names: the frame that ends it carries status 1 alone, over the
+    // load's last step, and the next one its own sub status.
+    status.apply_delta(1, {{"machine_status", {{"status", 3}}}});
+    status.apply_delta(2, delta_sub(1157));
+    REQUIRE_FALSE(status.job_running());
+    status.apply_delta(3, {{"machine_status", {{"status", 1}}}});
+    CHECK(status.gcode_state() == GcodeState::Idle);
+    CHECK_FALSE(status.job_running());
+    CHECK(stage_of(status, at(0)) == -1);
+    status.apply_delta(4, delta_sub(0));
+    CHECK(status.gcode_state() == GcodeState::Idle);
+    CHECK_FALSE(status.job_running());
+
+    // A new print's preparation, which reports its own sub status, still begins a run.
+    status.apply_delta(5, job_status(1, 1045, "job-b"));
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(status.job_running());
+    CHECK(stage_of(status, at(0)) == 7); // Heating nozzle
+}
+
 TEST_CASE("A job reported during an activity does not confirm a start", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

@@ -151,11 +151,10 @@ std::optional<int> pause_stage(int code)
 // 13 extruder loading or unloading) or one this code does not know, negative ones included. 0 initialization, 11 file
 // transfer, 12 video composing and a status that is missing or not a number read as idle; start_allowed() still
 // refuses them.
-bool activity(const json& status)
-{
-    const std::optional<int> code = int_at(status, {"machine_status", "status"});
-    return code && (*code < 0 || (*code >= 3 && *code != 11 && *code != 12 && *code != 14 && *code != 15));
-}
+bool activity_code(std::optional<int> code)
+{ return code && (*code < 0 || (*code >= 3 && *code != 11 && *code != 12 && *code != 14 && *code != 15)); }
+
+bool activity(const json& status) { return activity_code(int_at(status, {"machine_status", "status"})); }
 
 bool failed_sub_status(int sub_status) { return sub_status == 2503 || sub_status == 2504; }
 bool paused_sub_status(int sub_status) { return sub_status == 2501 || sub_status == 2502 || sub_status == 2505; }
@@ -312,17 +311,16 @@ void ElegooCC2Status::track_inherited_sub_status(const json& frame, bool full, s
                                                  std::optional<int> last_sub)
 {
     // The frame that begins an activity carries the status alone, over the sub status of what came before, which
-    // says nothing of the activity. A delta that reports a sub status, the same one included, reports the activity's
-    // own; a full status reports nothing new, so it keeps what was inherited and what was reported, and begins an
-    // activity over an unchanged sub status as that frame would.
+    // says nothing of the activity, and so does the frame that ends one, over the activity's last step. A delta that
+    // reports a sub status, the same one included, reports the status's own; a full status reports nothing new, so it
+    // keeps what was inherited and what was reported, and changes the status over an unchanged sub status as that
+    // frame would.
     const std::optional<int> status = int_at(m_status, {"machine_status", "status"});
     const std::optional<int> sub    = int_at(m_status, {"machine_status", "sub_status"});
     const bool reported             = int_at(frame, {"machine_status", "sub_status"}).has_value();
-    if (!activity(m_status))
-        m_inherited_sub_status.reset();
-    else if (status != last_status && sub == last_sub && (full || !reported))
+    if (status != last_status && sub == last_sub && (full || !reported) && (activity_code(status) || activity_code(last_status)))
         m_inherited_sub_status = sub;
-    else if (full ? sub != m_inherited_sub_status : reported)
+    else if (status != last_status || (full ? sub != m_inherited_sub_status : reported))
         m_inherited_sub_status.reset();
 }
 
@@ -423,7 +421,8 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
         return GcodeState::Pause;
     if (m_finished_job && (uuid.empty() || uuid == m_finished_job->uuid))
         return GcodeState::Finish;
-    if (status == 2 || (!uuid.empty() && active_phase(sub_status)))
+    // A phase the end of an activity left over is the activity's step, not a job's.
+    if (status == 2 || (!uuid.empty() && active_phase(sub_status) && sub_status != m_inherited_sub_status))
         return GcodeState::Running;
     // Idle (1), and also initialization (0), FileSending (11), video composing (12) and a missing status:
     // start_allowed() tells them apart.
