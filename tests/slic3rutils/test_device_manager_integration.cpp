@@ -835,7 +835,6 @@ TEST_CASE("A status without the chamber display flag does not show chamber tempe
 TEST_CASE("An explicit chamber display flag shows chamber temperature", "[DeviceManager]")
 {
     ConnectedPrinter p("RUNNING");
-    p.printer.printer_type        = "Elegoo-CC2";
     p.printer.chamber_temp        = 28.0f;
     p.printer.chamber_temp_target = 0.0f;
 
@@ -852,7 +851,6 @@ TEST_CASE("An explicit chamber display flag shows chamber temperature", "[Device
 TEST_CASE("The explicit chamber display flag ends when the printer object is reset for a new connection", "[DeviceManager]")
 {
     ConnectedPrinter p("RUNNING");
-    p.printer.printer_type = "Elegoo-CC2";
     p.printer.chamber_temp = 28.0f;
     p.printer.GetConfig()->ParseConfig(json{{"orca_chamber_temp_display", true}});
     REQUIRE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
@@ -869,7 +867,6 @@ TEST_CASE("The explicit chamber display flag ends when the printer object is res
 TEST_CASE("A CC2 reconnect whose first full status has no chamber shows no chamber reading", "[DeviceManager]")
 {
     ConnectedPrinter p("RUNNING");
-    p.printer.printer_type = "Elegoo-CC2";
     p.printer.chamber_temp = 28.0f;
     const json idle        = {{"machine_status", {{"status", 1}, {"sub_status", 0}}}};
     auto with_chamber      = idle;

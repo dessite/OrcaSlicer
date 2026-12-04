@@ -3790,7 +3790,7 @@ TEST_CASE("The CC2 printer type resolves to its own picture", "[ElegooCC2Printer
 
     Slic3r::NetworkAgent network(nullptr, agent);
     Slic3r::MachineObject printer(nullptr, &network, "CC2", "test-device", "192.0.2.10");
-    printer.printer_type = "Elegoo-CC2";
+    printer.printer_type = cc2_model_id;
     const auto source = Slic3r::GUI::MachineInfoPanel::printer_picture_source(printer);
     REQUIRE(source.custom_file.has_value());
     CHECK(*source.custom_file == *picture);
