@@ -80,6 +80,14 @@ public:
     static void reset_autoplay(const IPrinterAgent* agent, wxDateTime& next_retry, int& failed_attempts);
     void reset_autoplay() { reset_autoplay(printer_agent().get(), m_next_retry, m_failed_retry); }
 
+    // The local camera played for an agent that opts in to camera autoplay ends: the stream mode left it, or another
+    // printer was selected. Returns whether there was one; its URL and a stop by click are then forgotten, so the same
+    // camera coming back, or the next printer's, is a new camera that plays by itself. Others keep both.
+    static bool end_autoplay_camera(bool& autoplay_camera, std::string& camera_url, bool& user_stopped);
+    // Another printer is selected: a camera that end_autoplay_camera() ends stops at once, before the new printer is
+    // online, since no refresh reaches SetMachineObject() while it connects or is offline.
+    void select_printer(const std::string& dev_id);
+
 protected:
     void onStateChanged(wxMediaEvent & event);
 
@@ -129,6 +137,7 @@ private:
     CameraStreamMode m_last_mode = CameraStreamMode::none;
     std::uint64_t m_webrtc_epoch = 0;
     std::string m_agent_camera_url;
+    bool m_autoplay_camera = false; // m_agent_camera_url is the camera of an agent that opts in to camera autoplay
     bool m_web_user_stopped = false;
     bool m_video_pressed = false; // the left button went down on the video and has not left it
     wxMediaState m_last_state = MEDIASTATE_IDLE;

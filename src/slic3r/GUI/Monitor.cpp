@@ -11,6 +11,7 @@
 #include <cstddef>
 #include "slic3r/GUI/SelectMachinePop.hpp"
 #include "slic3r/GUI/HMSPanel.hpp"
+#include "slic3r/GUI/MediaPlayCtrl.h"
 #include "slic3r/GUI/Tabbook.hpp"
 #include "slic3r/GUI/StatusPanel.hpp"
 #include "slic3r/GUI/UpgradePanel.hpp"
@@ -326,6 +327,8 @@ void MonitorPanel::on_select_printer(wxCommandEvent& event)
     if (!selected)
         return;
 
+    if (MediaPlayCtrl* media = m_status_info_panel->m_media_play_ctrl) // built in a deferred step
+        media->select_printer(requested_dev_id);
     set_default();
     update_all();
 

@@ -259,6 +259,24 @@ void MediaPlayCtrl::reset_autoplay(const IPrinterAgent* agent, wxDateTime& next_
     failed_attempts = 0;
 }
 
+bool MediaPlayCtrl::end_autoplay_camera(bool& autoplay_camera, std::string& camera_url, bool& user_stopped)
+{
+    if (!autoplay_camera)
+        return false;
+    autoplay_camera = false;
+    camera_url.clear();
+    user_stopped = false;
+    return true;
+}
+
+void MediaPlayCtrl::select_printer(const std::string& dev_id)
+{
+    if (dev_id == m_machine || !end_autoplay_camera(m_autoplay_camera, m_agent_camera_url, m_web_user_stopped))
+        return;
+    m_failed_code = 0; // a printer switch is not a stream failure - don't arm back-off
+    Stop(" ");
+}
+
 void MediaPlayCtrl::on_video_mouse(wxMouseEvent& e)
 {
     e.Skip();
@@ -287,18 +305,20 @@ void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
     update_idle_image();
 
     const CameraStreamMode mode = current_mode();
+    const bool uses_local_camera_url = mode == CameraStreamMode::http || mode == CameraStreamMode::https ||
+                                       mode == CameraStreamMode::http_snapshot || mode == CameraStreamMode::rtsp;
     if (mode != m_last_mode) {
         if (m_last_state != MEDIASTATE_IDLE) {
             m_failed_code = 0; // a mode switch is not a stream failure - don't arm back-off
             Stop(" ");
         }
         m_last_mode = mode;
+        if (!uses_local_camera_url)
+            end_autoplay_camera(m_autoplay_camera, m_agent_camera_url, m_web_user_stopped);
         reset_autoplay(); // the camera came (back): an agent that opts in plays at once
     }
     set_active_media_controller(mode);
 
-    const bool uses_local_camera_url = mode == CameraStreamMode::http || mode == CameraStreamMode::https ||
-                                       mode == CameraStreamMode::http_snapshot || mode == CameraStreamMode::rtsp;
     const bool uses_webrtc = mode == CameraStreamMode::webrtc;
     const std::string machine = obj ? obj->get_dev_id() : "";
     bool changed = false;
@@ -310,6 +330,8 @@ void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
         Enable(obj && m_camera_exists);
         changed = machine != m_machine || url != m_agent_camera_url;
         m_agent_camera_url = url;
+        const auto printer = printer_agent();
+        m_autoplay_camera  = !url.empty() && printer && printer->camera_autoplay();
         m_url = from_u8(url);
     } else if (uses_webrtc) {
         m_camera_exists = obj != nullptr;
@@ -1026,7 +1048,8 @@ void MediaPlayCtrl::on_show_hide(wxShowEvent &evt)
     if (!IsShownOnScreen()) {
         Stop();
         auto agent = printer_agent();
-        if (agent && agent->camera_autoplay())
+        // Also when the agent has no camera URL any more, which turns its opt-in off, and the mode has not changed yet.
+        if (m_autoplay_camera || (agent && agent->camera_autoplay()))
             m_web_user_stopped = false; // a manual stop lasts until the view is left
         reset_autoplay(agent.get(), m_next_retry, m_failed_retry);
     }

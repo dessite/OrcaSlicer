@@ -1092,6 +1092,32 @@ TEST_CASE("Showing the view again or a printer back online lets an opt-in agent 
     CHECK(GUI::MediaPlayCtrl::autoplay_due(&agent, false, failed_attempts));
 }
 
+TEST_CASE("The end of an opt-in agent's camera forgets its URL and a stop by click", "[DeviceManager]")
+{
+    // The CC2's camera played, and the user stopped it by a click; then its stream mode left http (the session ended or
+    // the flag went off), or another printer was selected.
+    bool autoplay_camera   = true;
+    std::string camera_url = "http://192.0.2.10:8080/?action=stream";
+    bool user_stopped      = true;
+    CHECK(GUI::MediaPlayCtrl::end_autoplay_camera(autoplay_camera, camera_url, user_stopped));
+    // The same URL coming back is a new camera, which plays by itself.
+    CHECK(camera_url.empty());
+    CHECK_FALSE(user_stopped);
+    CHECK_FALSE(autoplay_camera);
+    // Ended once: nothing is left to stop.
+    CHECK_FALSE(GUI::MediaPlayCtrl::end_autoplay_camera(autoplay_camera, camera_url, user_stopped));
+}
+
+TEST_CASE("The camera of an agent without the opt-in is not ended with the mode or the selection", "[DeviceManager]")
+{
+    bool autoplay_camera   = false;
+    std::string camera_url = "http://192.0.2.10:8080/stream";
+    bool user_stopped      = true;
+    CHECK_FALSE(GUI::MediaPlayCtrl::end_autoplay_camera(autoplay_camera, camera_url, user_stopped));
+    CHECK(camera_url == "http://192.0.2.10:8080/stream");
+    CHECK(user_stopped);
+}
+
 TEST_CASE("Agents without the opt-in keep their retry timing when the view shows again", "[DeviceManager]")
 {
     TestPrinterAgent orca("integration-agent");
