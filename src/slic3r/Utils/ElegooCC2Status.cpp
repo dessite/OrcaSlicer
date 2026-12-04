@@ -514,7 +514,9 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
 
     std::optional<int> stage;
     if (state == GcodeState::Running && outside_print) {
-        stage = activity_stage(raw_status(), sub_status_of(m_status));
+        // A sub status the activity began over says nothing of it until a delta reports it.
+        const int sub_status = sub_status_of(m_status);
+        stage = activity_stage(raw_status(), sub_status == m_inherited_sub_status ? -1 : sub_status);
     } else if (state == GcodeState::Running) {
         // 4: Changing filament, until the window closes or its time runs out without another frame (a heartbeat).
         const bool changing = m_filament_change && now - m_filament_change->opened < FILAMENT_CHANGE_LIMIT;

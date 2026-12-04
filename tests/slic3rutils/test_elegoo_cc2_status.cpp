@@ -1746,6 +1746,25 @@ TEST_CASE("A self-check step without a stage clears the stage of the step before
     CHECK(stage_of(status, at(0)) == -1); // its PID step: no Bambu stage fits
 }
 
+TEST_CASE("An activity shows no stage from the sub status it began over until a delta reports it", "[ElegooCC2Status]")
+{
+    // The status before, the activity's status, the stage before a delta reports the sub status, and after.
+    const auto [before, activity_status, inherited_stage, reported_stage] = GENERATE(table<json, int, int, int>({
+        {machine_status(2, 2901), 8, -1, 1}, // leveling in a print, then a self-check: its leveling step only when reported
+        {machine_status(2, 1045), 4, 22, 7}, // a nozzle wait in a print, then an unload: Heating nozzle only when reported
+    }));
+    CAPTURE(before.dump(), activity_status);
+
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, before);
+    status.apply_delta(2, {{"machine_status", {{"status", activity_status}}}});
+    REQUIRE(status.gcode_state() == GcodeState::Running);
+    CHECK(stage_of(status, at(0)) == inherited_stage);
+    status.apply_delta(3, delta_sub(before.at("machine_status").at("sub_status").get<int>()));
+    CHECK(stage_of(status, at(0)) == reported_stage);
+}
+
 TEST_CASE("An error or a pause reported during an activity is not hidden by the activity", "[ElegooCC2Status]")
 {
     // -1: no stage for a failure; 16: Paused by the user (no exception code).
