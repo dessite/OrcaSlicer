@@ -6,12 +6,12 @@
 
 #include "slic3r/GUI/Monitor.hpp"
 #include "slic3r/GUI/Widgets/StateColor.hpp"
+#include <string>
 #include <utility>
 #include "slic3r/GUI/Field.hpp"
 #include <cstddef>
 #include "slic3r/GUI/SelectMachinePop.hpp"
 #include "slic3r/GUI/HMSPanel.hpp"
-#include "slic3r/GUI/MediaPlayCtrl.h"
 #include "slic3r/GUI/Tabbook.hpp"
 #include "slic3r/GUI/StatusPanel.hpp"
 #include "slic3r/GUI/UpgradePanel.hpp"
@@ -327,8 +327,6 @@ void MonitorPanel::on_select_printer(wxCommandEvent& event)
     if (!selected)
         return;
 
-    if (MediaPlayCtrl* media = m_status_info_panel->m_media_play_ctrl) // built in a deferred step
-        media->select_printer(requested_dev_id);
     set_default();
     update_all();
 
@@ -389,6 +387,9 @@ void MonitorPanel::update_all()
     Slic3r::DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
     if (!dev) return;
     obj = dev->get_selected_machine();
+    // Before the returns for a printer that connects or is offline: a selection made anywhere stops the camera of the
+    // printer before.
+    m_status_info_panel->m_media_play_ctrl->follow_selected_printer(obj ? obj->get_dev_id() : std::string());
 
     if (!obj) {
         show_status((int)MONITOR_NO_PRINTER);

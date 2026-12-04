@@ -1108,6 +1108,37 @@ TEST_CASE("The end of an opt-in agent's camera forgets its URL and a stop by cli
     CHECK_FALSE(GUI::MediaPlayCtrl::end_autoplay_camera(autoplay_camera, camera_url, user_stopped));
 }
 
+TEST_CASE("Selecting another printer, or none, ends an opt-in agent's camera", "[DeviceManager]")
+{
+    const std::string a = "192.0.2.10", b = "192.0.2.20";
+    const std::string url = "http://192.0.2.10:8080/?action=stream";
+    bool autoplay_camera   = true;
+    std::string camera_url = url;
+    bool user_stopped      = true;
+    // A refresh with the same printer leaves its camera as it is.
+    CHECK_FALSE(GUI::MediaPlayCtrl::selection_ends_camera(a, a, autoplay_camera, camera_url, user_stopped));
+    CHECK(autoplay_camera);
+    CHECK(camera_url == url);
+    CHECK(user_stopped);
+    for (const std::string& selected : {b, std::string()}) {
+        CAPTURE(selected);
+        autoplay_camera = true;
+        camera_url      = url;
+        user_stopped    = true;
+        CHECK(GUI::MediaPlayCtrl::selection_ends_camera(a, selected, autoplay_camera, camera_url, user_stopped));
+        CHECK_FALSE(autoplay_camera);
+        CHECK(camera_url.empty());
+        CHECK_FALSE(user_stopped);
+        // Later refreshes, with the new printer still offline, have nothing left to stop.
+        CHECK_FALSE(GUI::MediaPlayCtrl::selection_ends_camera(a, selected, autoplay_camera, camera_url, user_stopped));
+    }
+    // Without the opt-in the camera stays, as before.
+    autoplay_camera = false;
+    camera_url      = url;
+    CHECK_FALSE(GUI::MediaPlayCtrl::selection_ends_camera(a, b, autoplay_camera, camera_url, user_stopped));
+    CHECK(camera_url == url);
+}
+
 TEST_CASE("The camera of an agent without the opt-in is not ended with the mode or the selection", "[DeviceManager]")
 {
     bool autoplay_camera   = false;

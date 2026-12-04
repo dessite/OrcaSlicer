@@ -84,9 +84,17 @@ public:
     // printer was selected. Returns whether there was one; its URL and a stop by click are then forgotten, so the same
     // camera coming back, or the next printer's, is a new camera that plays by itself. Others keep both.
     static bool end_autoplay_camera(bool& autoplay_camera, std::string& camera_url, bool& user_stopped);
-    // Another printer is selected: a camera that end_autoplay_camera() ends stops at once, before the new printer is
-    // online, since no refresh reaches SetMachineObject() while it connects or is offline.
-    void select_printer(const std::string& dev_id);
+    // The camera played for camera_machine and the printer selected now is selected, "" for none: whether its camera
+    // ends (end_autoplay_camera()) because another printer, or none, is selected.
+    static bool selection_ends_camera(const std::string& camera_machine,
+                                      const std::string& selected,
+                                      bool& autoplay_camera,
+                                      std::string& camera_url,
+                                      bool& user_stopped);
+    // Every refresh of the Device tab, before it returns for a printer that connects or is offline, which reaches
+    // SetMachineObject() only once it is online: a camera that selection_ends_camera() ends stops at once, whichever
+    // path selected the other printer.
+    void follow_selected_printer(const std::string& selected);
 
 protected:
     void onStateChanged(wxMediaEvent & event);

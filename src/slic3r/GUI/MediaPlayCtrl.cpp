@@ -269,9 +269,18 @@ bool MediaPlayCtrl::end_autoplay_camera(bool& autoplay_camera, std::string& came
     return true;
 }
 
-void MediaPlayCtrl::select_printer(const std::string& dev_id)
+bool MediaPlayCtrl::selection_ends_camera(const std::string& camera_machine,
+                                          const std::string& selected,
+                                          bool& autoplay_camera,
+                                          std::string& camera_url,
+                                          bool& user_stopped)
 {
-    if (dev_id == m_machine || !end_autoplay_camera(m_autoplay_camera, m_agent_camera_url, m_web_user_stopped))
+    return selected != camera_machine && end_autoplay_camera(autoplay_camera, camera_url, user_stopped);
+}
+
+void MediaPlayCtrl::follow_selected_printer(const std::string& selected)
+{
+    if (!selection_ends_camera(m_machine, selected, m_autoplay_camera, m_agent_camera_url, m_web_user_stopped))
         return;
     m_failed_code = 0; // a printer switch is not a stream failure - don't arm back-off
     Stop(" ");
