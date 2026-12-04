@@ -273,10 +273,16 @@ Homing toolhead) and none otherwise. They show no job: the status says `orca_out
 progress, time and layer, which the printer still reports for the last print, and an empty file name replaces the one
 `MachineObject` keeps. The first frame of an activity carries the status alone, over the sub status of what came
 before, so that sub status is ignored until a delta reports a sub status, the same one included; a full status
-repeating it does not end that. A failure or a pause reported during the activity shows as such, and a later delta repeating the
+repeating it does not end that. The frame that ends an activity likewise carries status 1 alone, over the
+activity's last step, which a print's preparation also reports (1150-1166 of a load, 1045): until a delta reports a
+sub status, that step does not make the job the printer still names a running one, so no run begins and no job
+command is sent for it. A failure or a pause reported during the activity shows as such, and a later delta repeating the
 activity's status does not hide it. Such a status releases the FINISH latch, and until the next run or job the
-last print's "complete", which the printer keeps reporting, does not set the latch again: a full status read
-during the activity or after it, the one that first shows the return to status 1 included, shows idle. A filament change window of a
+last print's "complete", which the printer keeps reporting, does not set the latch again. A full status read
+during the activity shows the activity (RUNNING with its stage); one that shows the return to status 1, the first
+one included, shows IDLE, not the finished print. A new connection starts a new model, so its first full status
+shows what the printer reports: idle with "complete" after an activity reads as FINISH of that print, as for other
+printers. A filament change window of a
 print neither opens nor stays open during an activity. `start_allowed()` refuses them all.
 
 **CANVAS during a print.** The CANVAS info lives in the merged status: the 2005 read at connect, then the
@@ -388,8 +394,9 @@ in its status messages.
   stream modes, the ones `MediaPlayCtrl::Stop()` handles locally; an agent that opts in with `rtsp`
   needs that mode added there. The opt-in is remembered for the camera that played, since an agent may
   turn it off together with its URL: when the stream mode leaves the local URL, that URL and a stop by
-  click are forgotten, so the camera coming back plays by itself, and selecting another printer stops
-  it at once, while the new printer still connects or is offline and no refresh reaches the preview.
+  click are forgotten, so the camera coming back plays by itself. Every refresh of the Device tab, before
+  it stops at a printer that connects or is offline, compares the camera's printer with the selected one,
+  so selecting another printer, from the Device tab or anywhere else, stops the camera at once.
 - `clears_filament_path_without_tray()`, default `false`. The AMS view clears a filament path only for the
   AMS a status names, so a printer that reports no tray (`tray_now` 255) and no filament in the same
   status would leave the path of the unloaded slot drawn. `true` clears the path drawn last in that case.
