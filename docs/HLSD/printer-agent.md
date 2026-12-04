@@ -237,14 +237,21 @@ budget; Print and Send go through ElegooLink, and the agent's print entry points
 `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
 
 **Flag on: one persistent session.** `connect_printer()` starts `ElegooCC2Session`, one connection per
-printer under one client id for the agent's lifetime: the printer drops a client whose id connects
-again, so the CANVAS read for the print dialog goes through this session instead of a short one. A
-connection is announced only after the full status (1002), the CANVAS (2005) and the storage (1048)
+printer under one client id, `client_id_for(slicer_uuid)`: `orca` and the first six hex digits of the
+installation id, the same across runs (random only when the id has fewer), and the same for the short
+session with the flag off. The printer drops a client whose id connects again, so the CANVAS read for
+the print dialog goes through this session instead of a short one. A connection is announced only after the full status (1002), the CANVAS (2005) and the storage (1048)
 reads settle. Each connection has a generation; queued GUI callbacks and guarded commands check it when
 they run, so work from an earlier connection or a different printer at the same address is dropped. MQTT
 keepalive pings and an application `PING` every ten seconds keep the registration alive; no `PONG` for
 65 s reconnects. The flag is read only on the GUI thread, and a ten-second check closes the session once it is
-off. An idle CC2 sends no status deltas while `MachineObject::is_connected()` expires after 30 s, so the
+off. The printer holds a few registrations, each until about a minute after its client's last request. A
+registration refused with `too many clients` is not reported to the GUI as a failure, which would deselect the
+printer and so end the session: the printer stays selected and offline, the session registers again after
+30 s or more, and the existing connection-failure notice shows once per series of refusals, the first after a
+connection or a selection, and not for a refusal the GUI learns of only after a retry got in. Deselecting the
+printer, turning the flag off or closing the application ends the retries. The short session with the flag off
+does not retry. An idle CC2 sends no status deltas while `MachineObject::is_connected()` expires after 30 s, so the
 session repeats the last status every ten seconds while it is alive.
 
 **Status.** `ElegooCC2Status` merges the full status and the 6000 deltas (objects recursively, arrays
@@ -267,8 +274,9 @@ progress, time and layer, which the printer still reports for the last print, an
 `MachineObject` keeps. The first frame of an activity carries the status alone, over the sub status of what came
 before, so that sub status is ignored until a delta reports a sub status, the same one included; a full status
 repeating it does not end that. A failure or a pause reported during the activity shows as such, and a later delta repeating the
-activity's status does not hide it. Such a status releases the FINISH latch, and a full status read during it does not set the
-latch again from the last print's "complete", so the return to status 1 shows idle. A filament change window of a
+activity's status does not hide it. Such a status releases the FINISH latch, and until the next run or job the
+last print's "complete", which the printer keeps reporting, does not set the latch again: a full status read
+during the activity or after it, the one that first shows the return to status 1 included, shows idle. A filament change window of a
 print neither opens nor stays open during an activity. `start_allowed()` refuses them all.
 
 **CANVAS during a print.** The CANVAS info lives in the merged status: the 2005 read at connect, then the
@@ -298,19 +306,34 @@ stage and window; any other uuid is a new job whose end was not seen and clears 
 a printing run's tray leaves, so a print from the external spool, a new job's first frames and a preparation never
 open it. A run that prints without knowing its tray reads the CANVAS once (unless a read went out during the run),
 so its first colour change shows even when the printer reported no tray; the answer counts only while that run
-still needs it. Every CANVAS answer belongs to the run its read went out in: one that comes after another run began
-still refreshes the slots but gives that run no tray and opens or closes no window, and the end of a manual filament
-change reads the CANVAS only within the run that reported it.
+still needs it. Every CANVAS answer belongs to the run its read went out in. The connect read, a resync's, the
+one at the end of a manual filament change and a caller's read that are answered after another run began still
+refresh the slots, but give that run no tray and open or close no window. The run's own read is dropped entirely,
+slots included, when it is answered after another run began, after a delta reported the tray, or with a failure,
+and it is not repeated. The end of a manual filament change reads the CANVAS only within the run that reported it;
+its nozzle heating (1045, 1066) is one of its steps, so a load or unload, from the printer's panel outside a print
+too, reads the CANVAS once, at its end.
 
 **Commands.** Pause, resume and stop become 1021, 1023 and 1022 for the job the user sees: the agent
 records the job of a status only in a GUI call queued after the one in which the GUI applies that status,
 so a command issued before the GUI shows a new job still names the old one. The session sends a command
-only while its generation and that job are still the printer's, checked under the state mutex where the
-request is queued, and the same command for the same job is not sent again while it waits for an answer.
+only while its generation and that job are still the printer's and the job's run lasts (preparing,
+printing or paused), checked under the state mutex where the request is queued: the printer still names
+a job after its run ended, finished, failed or followed by an activity outside a print, and a command for
+it is refused like one for another job, and the same command for the same job is not sent again while it waits for an answer.
 The command is not awaited on the GUI thread; a refusal, a malformed answer or no answer becomes a
 notification the agent raises itself through `GUI_App::push_notification`, since the Bambu command path
 has no channel back for a command that was accepted and then failed. Every other command envelope
 returns `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
+
+**Camera.** With the flag on the agent reports `CameraStreamMode::http` and the URL
+`http://<preset host>:8080/?action=stream`, the CC2's fixed MJPEG endpoint, which needs no access code. The
+host is the preset's, never one the printer reports, and method 1042, which returns the same URL on the current
+firmware, is not sent. The URL exists only once the session has confirmed the printer with `GET /system/info` and
+a registration; it stays through the session's own reconnects and a new connection to the same target, and ends
+with the session, so a printer that refuses the registration, or another device at the address, shows no camera.
+With the flag off the mode is `none`. The agent opts in to `camera_autoplay()` while it has a URL (see Shared
+opt-ins). The camera serves a few viewers at a time; the preview holds one connection only while it shows.
 
 **Print and Send.** The job holds the session and the agent's shared state itself, so releasing the agent
 ends the job with an error instead of freeing what it uses. One job runs per printer serial number. Before
@@ -363,7 +386,10 @@ in its status messages.
   camera coming back each let the preview start at once instead of after an earlier failure's wait.
   Failed starts are retried with a growing wait only for the `http`, `https` and `http_snapshot`
   stream modes, the ones `MediaPlayCtrl::Stop()` handles locally; an agent that opts in with `rtsp`
-  needs that mode added there.
+  needs that mode added there. The opt-in is remembered for the camera that played, since an agent may
+  turn it off together with its URL: when the stream mode leaves the local URL, that URL and a stop by
+  click are forgotten, so the camera coming back plays by itself, and selecting another printer stops
+  it at once, while the new printer still connects or is offline and no refresh reaches the preview.
 - `clears_filament_path_without_tray()`, default `false`. The AMS view clears a filament path only for the
   AMS a status names, so a printer that reports no tray (`tray_now` 255) and no filament in the same
   status would leave the path of the unloaded slot drawn. `true` clears the path drawn last in that case.
