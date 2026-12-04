@@ -1118,8 +1118,10 @@ TEST_CASE("The camera of an agent without the opt-in is not ended with the mode 
     CHECK(user_stopped);
 }
 
-TEST_CASE("Agents without the opt-in keep their retry timing when the view shows again", "[DeviceManager]")
+TEST_CASE("Resetting autoplay leaves the retry wait and the failed attempts of agents without the opt-in", "[DeviceManager]")
 {
+    // reset_autoplay() runs when the view shows again, the printer is back online or the camera comes back. The view
+    // showing again (on_show_hide) also zeroes the failed attempts for every agent itself; only the wait stays.
     TestPrinterAgent orca("integration-agent");
     const BBLPrinterAgent bbl;
     const wxDateTime later = wxDateTime::Now() + wxTimeSpan::Seconds(10);
