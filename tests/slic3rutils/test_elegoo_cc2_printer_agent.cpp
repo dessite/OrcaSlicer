@@ -2328,6 +2328,7 @@ TEST_CASE("A full client list keeps the printer selected, notifies once and conn
 
 TEST_CASE("A full client list the GUI learns of only after the retry got in shows no notice", "[ElegooCC2PrinterAgent]")
 {
+    LogCapture log;
     auto printer      = std::make_shared<FakePrinter>();
     printer->full_for = 1;
     AgentRig rig(printer, 2, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 100ms; });
@@ -2339,6 +2340,27 @@ TEST_CASE("A full client list the GUI learns of only after the retry got in show
     REQUIRE(rig.pump([&] { return !rig.connects.empty(); }));
     CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusOk);
     CHECK(rig.notes.empty());
+    CHECK(log.count("too many clients") == 0); // nor a warning of a retry that already happened
+    rig.finish();
+}
+
+TEST_CASE("A full client list after a reconnect notifies again", "[ElegooCC2PrinterAgent]")
+{
+    auto printer      = std::make_shared<FakePrinter>();
+    printer->full_for = 1;
+    AgentRig rig(printer, 4, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 150ms; });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    REQUIRE(printer->registrations == 2);
+    REQUIRE(rig.notes.size() == 1);
+
+    // The connection drops, and the printer's client list is full again for the reconnect: a new series of refusals.
+    printer->full_for = 3;
+    printer->drop     = true;
+    REQUIRE(rig.pump([&] { return printer->registrations == 4 && rig.agent->display_serial(agent_dev_id).has_value(); }));
+    rig.settle();
+    REQUIRE(rig.notes.size() == 2);
+    CHECK(rig.notes[1].second == rig.notes[0].second);
     rig.finish();
 }
 

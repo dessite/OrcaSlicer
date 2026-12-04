@@ -779,12 +779,12 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         // The session retries a full client list by itself. A failure would make the GUI deselect the printer, which
         // ends the session, so the printer stays selected and offline and the reason is shown once per series.
         if (full) {
-            BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2: the printer has too many clients, retrying in "
-                                       << std::chrono::duration_cast<std::chrono::seconds>(timings.too_many_clients_retry).count()
-                                       << " s";
             // Generation 0: the session still waits for a slot. Once a retry got in, the refusal is old news.
             if (!current(id, 0))
                 return;
+            BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2: the printer has too many clients, retrying in "
+                                       << std::chrono::duration_cast<std::chrono::seconds>(timings.too_many_clients_retry).count()
+                                       << " s";
             bool first_full;
             {
                 std::lock_guard<std::mutex> lock(mutex);
