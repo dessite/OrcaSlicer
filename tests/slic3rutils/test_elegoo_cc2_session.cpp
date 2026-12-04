@@ -336,6 +336,17 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 case 9018: // A new job prepares without reporting a tray.
                     delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 1045}}}, {"print_status", {{"uuid", "jobB"}}}});
                     break;
+                case 9019: // A filament load, then an unload, from the printer's panel (sniff of 2026-11-30): their
+                           // sub statuses, the nozzle heating (1045/1066) included, then Idle.
+                    for (const auto& [status, subs] : std::vector<std::pair<int, std::vector<int>>>{
+                             {3, {1150, 1151, 1045, 1066, 1045, 1066, 1152, 1153, 1154, 1155, 1156, 1157}},
+                             {4, {1160, 1161, 1045, 1066, 1162, 1163, 1164, 1165}}}) {
+                        delta(++delta_id, {{"machine_status", {{"status", status}}}});
+                        for (const int sub_status : subs)
+                            delta(++delta_id, {{"machine_status", {{"sub_status", sub_status}}}});
+                        delta(++delta_id, {{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
+                    }
+                    break;
                 case 9008: // The printer files an upload, without a job.
                     delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
                     break;
@@ -1154,6 +1165,20 @@ TEST_CASE("A job whose preparation reported its tray needs no CANVAS read", "[El
     REQUIRE(until([&] { return p.seen->canvas_reads == 1; }));
     (void) p.call(9015).get();
     CHECK_FALSE(until([&] { return p.seen->canvas_reads > 1; }, 5 * timings().heartbeat));
+    p.finish();
+}
+
+TEST_CASE("A filament load or unload from the printer's panel reads the CANVAS once at its end", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvas_reads == 1; }));
+    // The answer comes after the deltas, so the session has sent its reads for them before the next request, which
+    // the printer answers after it received them.
+    (void) p.call(9019).get();
+    (void) p.call(9099).get();
+    // The nozzle heating within each is part of it: one read after the load and one after the unload.
+    CHECK(p.seen->canvas_reads == 3);
     p.finish();
 }
 

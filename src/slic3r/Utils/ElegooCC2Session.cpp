@@ -172,7 +172,8 @@ struct Connection
         }
         const auto machine = frame.find("machine_status");
         if (machine != frame.end()) {
-            if (const auto sub = Agent::integer<int>(*machine, "sub_status")) {
+            // The nozzle heating (1045, 1066) within a manual load or unload is one of its steps, not its end.
+            if (const auto sub = Agent::integer<int>(*machine, "sub_status"); sub && *sub != 1045 && *sub != 1066) {
                 const bool changing = *sub >= 1150 && *sub <= 1166;
                 // Its end refreshes the slots within its own run: a later job's frame ends nothing of it.
                 if (!changing && changing_filament == status.run_serial())
