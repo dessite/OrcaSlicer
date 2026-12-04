@@ -208,7 +208,9 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
         same_job && last_sub && machine != m_status.end() && machine->is_object() && !int_at(*machine, {"sub_status"}))
         (*machine)["sub_status"] = *last_sub;
     // Only what the full status itself says: the kept values belong to what came before it.
-    track_inherited_sub_status(full, same_job, last_status, last_sub);
+    // A new job only for a uuid it names: a cleared or missing one may still be the activity's frame.
+    const std::string full_uuid = string_at(full, {"print_status", "uuid"});
+    track_inherited_sub_status(full, full_uuid.empty() || same_job, last_status, last_sub);
     track_job(full);
     track_filament_change(full, now);
 }

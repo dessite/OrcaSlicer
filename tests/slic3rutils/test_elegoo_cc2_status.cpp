@@ -1885,6 +1885,35 @@ TEST_CASE("A full status that names a new job preparing after an activity begins
     CHECK(status.job_running());
 }
 
+TEST_CASE("A full status without a job during an activity keeps the inherited pause or failure ignored", "[ElegooCC2Status]")
+{
+    const auto [sub_status, shown] = GENERATE(table<int, GcodeState>({{2501, GcodeState::Pause}, {2503, GcodeState::Failed}}));
+    const bool omitted             = GENERATE(false, true); // the uuid cleared, or no print_status at all
+    CAPTURE(sub_status, omitted);
+
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, delta_sub(sub_status));
+    REQUIRE(status.gcode_state() == shown);
+    status.apply_delta(2, {{"machine_status", {{"status", 3}}}}); // a load begins over it
+    REQUIRE(status.gcode_state() == GcodeState::Running);
+
+    json full                            = result_of(PRINT_1002);
+    full["machine_status"]["status"]     = 3;
+    full["machine_status"]["sub_status"] = sub_status;
+    if (omitted)
+        full.erase("print_status");
+    else
+        full["print_status"]["uuid"] = "";
+    status.apply_full(full);
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(stage_of(status, at(0)) == 24); // Filament loading
+
+    // One the load reports itself still shows.
+    status.apply_delta(3, delta_sub(sub_status));
+    CHECK(status.gcode_state() == shown);
+}
+
 TEST_CASE("A job reported during an activity does not confirm a start", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;
