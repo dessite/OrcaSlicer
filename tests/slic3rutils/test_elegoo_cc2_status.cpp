@@ -1858,6 +1858,33 @@ TEST_CASE("The end of an activity after a print begins no run of that print", "[
     CHECK(stage_of(status, at(0)) == 7); // Heating nozzle
 }
 
+TEST_CASE("A full status that names a new job preparing after an activity begins its run", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", 3}}}});
+    status.apply_delta(2, delta_sub(1157));
+    // Whether the frame that ends the load, status 1 alone over its last step, came before the gap.
+    const bool ended = GENERATE(false, true);
+    CAPTURE(ended);
+    if (ended)
+        status.apply_delta(3, {{"machine_status", {{"status", 1}}}});
+    REQUIRE_FALSE(status.job_running());
+    // A gap; the full status that repairs it reports a new job preparing with the same step, which is that job's own.
+    json full = result_of(IDLE_1002);
+    full["machine_status"]["sub_status"] = 1157;
+    full["print_status"]["uuid"]         = "job-b";
+    status.apply_full(full);
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(status.job_running());
+    CHECK(status.job_uuid() == "job-b");
+    CHECK(stage_of(status, at(0)) == 24); // Filament loading
+    // Another read of the same changes nothing.
+    status.apply_full(full);
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(status.job_running());
+}
+
 TEST_CASE("A job reported during an activity does not confirm a start", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

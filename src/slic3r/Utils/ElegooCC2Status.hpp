@@ -72,10 +72,10 @@ private:
     void track_job(const nlohmann::json& frame);
     // Opens, advances and closes the filament change window from the fields the incoming frame carries.
     void track_filament_change(const nlohmann::json& frame, Clock::time_point now);
-    // Keeps m_inherited_sub_status from a frame (a delta, or a full status when full) and the status and sub status
-    // before it.
-    void track_inherited_sub_status(const nlohmann::json& frame, bool full, std::optional<int> last_status,
-                                    std::optional<int> last_sub);
+    // Keeps m_inherited_sub_status from a frame and the status and sub status before it: a delta (full_same_job
+    // nullopt), or a full status, of the job before it (true) or of another one (false).
+    void track_inherited_sub_status(const nlohmann::json& frame, std::optional<bool> full_same_job,
+                                    std::optional<int> last_status, std::optional<int> last_sub);
     // Running a job: Running, and not because of an activity outside a print.
     bool printing_run() const;
 

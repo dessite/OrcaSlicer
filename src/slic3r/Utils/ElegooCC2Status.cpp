@@ -208,7 +208,7 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
         same_job && last_sub && machine != m_status.end() && machine->is_object() && !int_at(*machine, {"sub_status"}))
         (*machine)["sub_status"] = *last_sub;
     // Only what the full status itself says: the kept values belong to what came before it.
-    track_inherited_sub_status(full, true, last_status, last_sub);
+    track_inherited_sub_status(full, same_job, last_status, last_sub);
     track_job(full);
     track_filament_change(full, now);
 }
@@ -226,7 +226,7 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
     const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
     const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
     merge(m_status, result_6000);
-    track_inherited_sub_status(result_6000, false, last_status, last_sub);
+    track_inherited_sub_status(result_6000, std::nullopt, last_status, last_sub);
     track_job(result_6000);
     track_filament_change(result_6000, now);
     return delta;
@@ -307,20 +307,22 @@ void ElegooCC2Status::track_job(const json& frame)
             m_running_stage = stage;
 }
 
-void ElegooCC2Status::track_inherited_sub_status(const json& frame, bool full, std::optional<int> last_status,
-                                                 std::optional<int> last_sub)
+void ElegooCC2Status::track_inherited_sub_status(const json& frame, std::optional<bool> full_same_job,
+                                                 std::optional<int> last_status, std::optional<int> last_sub)
 {
     // The frame that begins an activity carries the status alone, over the sub status of what came before, which
     // says nothing of the activity, and so does the frame that ends one, over the activity's last step. A delta that
-    // reports a sub status, the same one included, reports the status's own; a full status reports nothing new, so it
-    // keeps what was inherited and what was reported, and changes the status over an unchanged sub status as that
-    // frame would.
+    // reports a sub status, the same one included, reports the status's own; a full status of the same job reports
+    // nothing new, so it keeps what was inherited and what was reported, and changes the status over an unchanged sub
+    // status as that frame would. A full status of another job reports that job's own.
+    const bool full                 = full_same_job.has_value();
     const std::optional<int> status = int_at(m_status, {"machine_status", "status"});
     const std::optional<int> sub    = int_at(m_status, {"machine_status", "sub_status"});
     const bool reported             = int_at(frame, {"machine_status", "sub_status"}).has_value();
-    if (status != last_status && sub == last_sub && (full || !reported) && (activity_code(status) || activity_code(last_status)))
+    const bool fresh                = reported && (!full || !*full_same_job);
+    if (status != last_status && sub == last_sub && !fresh && (activity_code(status) || activity_code(last_status)))
         m_inherited_sub_status = sub;
-    else if (status != last_status || (full ? sub != m_inherited_sub_status : reported))
+    else if (status != last_status || fresh || (full && sub != m_inherited_sub_status))
         m_inherited_sub_status.reset();
 }
 

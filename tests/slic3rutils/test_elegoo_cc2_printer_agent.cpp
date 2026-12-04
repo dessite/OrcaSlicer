@@ -2123,6 +2123,48 @@ TEST_CASE("Job commands for a print whose activity is ending write nothing", "[E
     CHECK(rig.printer->count(1022) == 0);
     CHECK(rig.printer->count(1023) == 0);
     CHECK(rig.notes.size() == 3);
+
+    // The load ends with its own sub status: job-A still runs nothing.
+    rig.hidden_delta({{"machine_status", {{"sub_status", 0}}}});
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return rig.notes.size() == 6; }));
+    rig.settle();
+    CHECK(rig.printer->count(1021) == 0);
+    CHECK(rig.printer->count(1022) == 0);
+    CHECK(rig.printer->count(1023) == 0);
+    CHECK(rig.notes.size() == 6);
+    rig.finish();
+}
+
+TEST_CASE("A full status that names a new job preparing after an activity runs that job", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    // A load after job-A, then a gap; the full status that repairs it reports job-B preparing with a load step.
+    rig.hidden_delta({{"machine_status", {{"status", 3}}}});
+    rig.hidden_delta({{"machine_status", {{"sub_status", 1157}}}});
+    rig.printer->locked([](FakePrinter& p) {
+        return p.full = {{"machine_status", {{"status", 1}, {"sub_status", 1157}}}, {"print_status", {{"uuid", "job-B"}, {"filename", "b.gcode"}}}};
+    });
+    rig.printer->gap_next_delta = true;
+    rig.printer->push_delta({{"heater_bed", {{"temperature", 41}}}});
+    REQUIRE(until([&] { return rig.printer->full_held.load(); }));
+    const auto queued         = rig.gui->size();
+    rig.printer->hold_full    = false;
+    REQUIRE(until([&] { return rig.gui->size() > queued; }));
+
+    // A stop for job-A is refused; job-B runs, so a stop for it is sent.
+    CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return rig.notes.size() == 1; }));
+    CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-B"}}}}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(until([&] { return rig.printer->count(1022) == 1; }));
+    rig.settle();
+    CHECK(rig.printer->count(1022) == 1);
+    CHECK(rig.notes.size() == 1);
     rig.finish();
 }
 
