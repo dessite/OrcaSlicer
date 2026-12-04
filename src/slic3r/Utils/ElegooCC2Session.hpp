@@ -68,8 +68,8 @@ public:
     {
         Stale() : std::runtime_error("The printer changed before the request was sent") {}
     };
-    // What must still hold when a request is queued: the generation, the printer's current, non-empty job and the
-    // command's deadline, which then also ends the call.
+    // What must still hold when a request is queued: the generation, the printer's current, non-empty job, still running
+    // (preparing, printing or paused), and the command's deadline, which then also ends the call.
     struct Guard
     {
         std::uint64_t generation = 0;

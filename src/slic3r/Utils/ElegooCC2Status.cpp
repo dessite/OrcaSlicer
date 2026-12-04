@@ -245,7 +245,7 @@ void ElegooCC2Status::track_job(const json& frame)
         m_complete_superseded = false;
     }
     // A uuid during a run names it when it had none, and is a new job, whose end was not seen, when it had another.
-    const bool in_run = m_job_state == JobState::Started || m_job_state == JobState::Printing || m_job_state == JobState::Paused;
+    const bool in_run = job_running();
     if (in_run && !frame_uuid.empty() && frame_uuid != m_run_uuid) {
         if (m_run_uuid.empty()) {
             m_run_uuid = frame_uuid;
@@ -340,7 +340,7 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
     // A 1066 that ends a wait of 5 s or more tells the second from the first, which also ends 5-12 s after the tray.
     // Only a run that prints changes colour, and only from a tray reported during the run: the tray a preparation
     // loads or unloads opens no window, and one reported between runs is not the next run's.
-    const bool in_run = m_job_state == JobState::Started || m_job_state == JobState::Printing || m_job_state == JobState::Paused;
+    const bool in_run = job_running();
     if (const std::optional<int> tray = tray_at(frame); tray && in_run) {
         if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && m_job_state == JobState::Printing)
             m_filament_change = FilamentChange{now};

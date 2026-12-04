@@ -34,6 +34,9 @@ public:
     nlohmann::json canvas_result() const;
     // The current run of a job (see JobState); a job's CANVAS read is applied only while its run lasts.
     std::uint64_t run_serial() const { return m_run_serial; }
+    // A run of a job lasts: preparing, printing or paused. A job the printer still names after its run ended (a finish,
+    // a failure, an activity outside a print) has none.
+    bool job_running() const { return m_job_state == JobState::Started || m_job_state == JobState::Printing || m_job_state == JobState::Paused; }
     // The run prints and does not know its tray: one CANVAS read tells it.
     bool needs_job_tray() const { return m_job_state == JobState::Printing && !m_last_tray; }
     // The canvas_info of a CANVAS read made for run_serial run: applied only while that run still needs its tray, so a

@@ -941,7 +941,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 static_cast<void>(live->rpc(method, nlohmann::json::object(), timings_rpc, guard).get());
             } catch (const ElegooCC2Session::Stale&) {
                 // Also a new generation; the GUI drops the notice then.
-                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " not sent: the printer's job is not the one shown";
+                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " not sent: the printer is not running the job shown";
                 notice = Notice::Refused;
             } catch (const ElegooCC2Session::PrinterError& e) {
                 BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused, error code " << e.error_code;

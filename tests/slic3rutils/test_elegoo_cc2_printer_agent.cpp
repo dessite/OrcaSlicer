@@ -2076,6 +2076,30 @@ TEST_CASE("A stop for a named job writes nothing while the printer runs another"
     rig.finish();
 }
 
+TEST_CASE("Job commands for a print an activity ended write nothing", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    REQUIRE(rig.messages.back().at("print").at("job_id") == "job-A");
+    // A filament load begins: the delta carries the status alone, and the printer still reports job-A's uuid. The GUI
+    // has not applied it yet, so its buttons still name job-A.
+    rig.hidden_delta({{"machine_status", {{"status", 3}}}});
+
+    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return rig.notes.size() == 3; }));
+    rig.settle();
+
+    CHECK(rig.printer->count(1021) == 0);
+    CHECK(rig.printer->count(1022) == 0);
+    CHECK(rig.printer->count(1023) == 0);
+    CHECK(rig.notes.size() == 3);
+    rig.finish();
+}
+
 TEST_CASE("A pause targets the job of the last status the GUI received", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
