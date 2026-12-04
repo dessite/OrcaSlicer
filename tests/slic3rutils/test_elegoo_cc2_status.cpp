@@ -1891,6 +1891,7 @@ TEST_CASE("A full status after an activity does not bring the finished print bac
     SECTION("a full status that is the first to show the end of the activity")
     {
         status.apply_full(idle_complete);
+        REQUIRE(status.raw_status() == 1);
     }
     CHECK(status.gcode_state() == GcodeState::Idle);
     CHECK(status.push_status().at("print").at("subtask_name") == "");
