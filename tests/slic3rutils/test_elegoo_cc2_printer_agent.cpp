@@ -2369,21 +2369,26 @@ TEST_CASE("Deselecting the printer, turning the flag off or closing the app ends
 {
     const int way = GENERATE(0, 1, 2);
     CAPTURE(way);
+    LogCapture log;
     auto printer      = std::make_shared<FakePrinter>();
     printer->full_for = 100;
-    // A retry interval far above the 20 ms flag timer, so a slow test machine still notices the flag before a retry.
-    AgentRig rig(printer, 2, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 400ms; });
+    AgentRig rig(printer, 4, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 100ms; });
     REQUIRE(rig.connect());
     REQUIRE(rig.pump([&] { return !rig.notes.empty(); }));
+    // Each way shuts the session down before it returns; the flag is noticed by its timer on the GUI thread. A retry
+    // may come in before that on a slow machine, so only the attempts after it count.
     if (way == 0)
         rig.agent->disconnect_printer();
-    else if (way == 1)
+    else if (way == 1) {
         *rig.flag = false;
-    else
+        REQUIRE(rig.pump([&] { return log.count("use_printer_agents is off") == 1; }));
+    } else
         rig.agent.reset();
-    rig.settle(1000ms); // more than two retry intervals
-    CHECK(printer->registrations == 1);
-    CHECK(rig.http.requests().size() == 1);
+    const unsigned registrations = printer->registrations;
+    const std::size_t requests   = rig.http.requests().size();
+    rig.settle(300ms); // three retry intervals
+    CHECK(printer->registrations == registrations);
+    CHECK(rig.http.requests().size() == requests);
     CHECK(rig.connects.empty());
     CHECK(rig.notes.size() == 1);
     rig.finish();

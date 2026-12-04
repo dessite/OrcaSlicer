@@ -560,8 +560,8 @@ TEST_CASE("Too many clients retries after at least 30 seconds instead of giving 
     t.too_many_clients_retry = 400ms;
     // The fake printer serves one connection at a time: the retry connects only after the refused one is closed.
     Printer p(options, 2, t);
+    // The refusal stays in the record however late the test thread looks, and the retry may have connected already.
     REQUIRE(until([&] { return p.seen->failure() == "too_many_clients"; }));
-    CHECK_FALSE(p.session->ready());
     REQUIRE(until([&] { return p.seen->connects == 1; }, 2s));
     CHECK(p.session->ready());
     CHECK(p.seen->registrations == 2);
@@ -597,26 +597,26 @@ TEST_CASE("The session keeps its registration alive with a request at least ever
     CHECK(Slic3r::ElegooCC2Timings{}.app_ping <= 30s);
 
     auto t     = timings();
-    t.app_ping = 50ms;
+    t.app_ping = 100ms;
     Printer p({}, 1, t);
     REQUIRE(p.connected());
-    // From the start to the end of an idle window, no gap is longer than one period plus room for a busy test machine.
-    const auto idle = Clock::now();
-    std::this_thread::sleep_for(20 * t.app_ping);
-    const auto end = Clock::now();
-    std::vector<Clock::time_point> marks{idle};
-    {
+    // Ten requests after the session went idle, as the fake printer timed them: the test thread only waits for them.
+    const auto idle      = Clock::now();
+    const auto requested = [&] {
+        std::vector<Clock::time_point> marks{idle};
         std::lock_guard<std::mutex> lock(p.seen->mutex);
         for (const auto at : p.seen->requests)
-            if (at >= idle && at <= end)
+            if (at >= idle)
                 marks.push_back(at);
-    }
-    REQUIRE(marks.size() >= 11);
-    marks.push_back(end);
+        return marks;
+    };
+    REQUIRE(until([&] { return requested().size() > 10; }, 5s));
+    const std::vector<Clock::time_point> marks = requested();
+    // As every 30 s for the printer's 10-second period: no gap reaches three periods.
     Clock::duration longest{};
     for (std::size_t i = 1; i < marks.size(); ++i)
         longest = std::max(longest, marks[i] - marks[i - 1]);
-    CHECK(longest < t.app_ping + 150ms);
+    CHECK(longest < 3 * t.app_ping);
     CHECK(p.seen->registrations == 1);
     p.finish();
 }
