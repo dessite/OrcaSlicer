@@ -3906,8 +3906,10 @@ void StatusPanel::update_subtask(MachineObject *obj)
     if (obj->is_system_printing() || obj->is_in_calibration()) {
         reset_printing_values();
     } else if (obj->outside_print) {
-        // Orca: a printer agent's printer busy outside a print shows what it does, and no job.
+        // Orca: a printer agent's printer busy outside a print shows what it does, and no job: no remaining time and
+        // no end time, which reset_printing_values() leaves as the last print set it.
         reset_printing_values();
+        m_project_task_panel->update_end_time(NA_STR);
         m_project_task_panel->update_stage_value_with_machine(obj->get_curr_stage(), 0, obj);
     } else if (obj->is_in_printing() || obj->print_status == "FINISH") {
         update_partskip_subtask(obj);
