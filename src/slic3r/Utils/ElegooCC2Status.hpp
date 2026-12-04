@@ -92,6 +92,8 @@ private:
         int layers = 0;
     };
     std::optional<FinishedJob> m_finished_job;
+    // An activity outside a print came after the last run: the printer's "complete" is of a print it superseded.
+    bool m_complete_superseded = false;
     std::optional<int> m_running_stage; // of the run
     // A run of a job: from the first frame that shows it printing or paused until a frame shows neither (the end).
     // None before any run and Ended after one read alike: no run. Started: preparing, or resumed, until a frame

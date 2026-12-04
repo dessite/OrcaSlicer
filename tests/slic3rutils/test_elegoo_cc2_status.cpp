@@ -1866,6 +1866,45 @@ TEST_CASE("A full status during an activity after a print does not bring the fin
     CHECK(status.start_allowed());
 }
 
+TEST_CASE("A full status after an activity does not bring the finished print back", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    for (const Frame& frame : END_OF_PRINT)
+        apply_frame(status, frame.text);
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+    status.apply_delta(63175, {{"machine_status", {{"status", 3}}}});
+    REQUIRE(status.gcode_state() == GcodeState::Running);
+
+    // Idle after the load, as a resync or a reconnect reads it: the printer still says "complete" of the print before.
+    json idle_complete = result_of(IDLE_1002);
+    idle_complete["machine_status"]["progress"]   = 100;
+    idle_complete["print_status"]["state"]         = "complete";
+    idle_complete["print_status"]["current_layer"] = 45;
+    int next_id = 63176;
+    SECTION("the delta that ends the activity, then a full status")
+    {
+        status.apply_delta(next_id++, machine_status(1, 0));
+        REQUIRE(status.gcode_state() == GcodeState::Idle);
+        status.apply_full(idle_complete);
+    }
+    SECTION("a full status that is the first to show the end of the activity")
+    {
+        status.apply_full(idle_complete);
+    }
+    CHECK(status.gcode_state() == GcodeState::Idle);
+    CHECK(status.push_status().at("print").at("subtask_name") == "");
+    CHECK(status.start_allowed());
+
+    // The next print ends, and a full status read after a gap shows its end: that one finishes.
+    status.apply_delta(next_id++, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}},
+                                   {"print_status", {{"state", "printing"}, {"uuid", "next-job"}, {"filename", "next.gcode"}}}});
+    REQUIRE(status.gcode_state() == GcodeState::Running);
+    status.apply_full(idle_complete);
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    CHECK(status.push_status().at("print").at("subtask_name") == "next.gcode");
+}
+
 TEST_CASE("A filament change window neither opens nor stays open during an activity outside a print", "[ElegooCC2Status]")
 {
     ElegooCC2Status status = printing_on_tray_2();

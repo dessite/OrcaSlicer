@@ -242,6 +242,7 @@ void ElegooCC2Status::track_job(const json& frame)
         m_job_name.clear();
         m_job_layers = 0;
         m_finished_job.reset();
+        m_complete_superseded = false;
     }
     // A uuid during a run names it when it had none, and is a new job, whose end was not seen, when it had another.
     const bool in_run = m_job_state == JobState::Started || m_job_state == JobState::Printing || m_job_state == JobState::Paused;
@@ -271,9 +272,12 @@ void ElegooCC2Status::track_job(const json& frame)
     if (status_change && ((raw_status() == 2 && sub_status != 2077) || activity(m_status)))
         m_finished_job.reset();
     // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
-    // do not change what the finished print shows. During an activity a full status still says "complete" of the
-    // print before, which is over.
-    if (!activity(m_status) && (frame_sub == 2077 || string_at(frame, {"print_status", "state"}) == "complete"))
+    // do not change what the finished print shows. During an activity, and after it until the next run or job, a full
+    // status still says "complete" of the print before, which the activity superseded.
+    if (activity(m_status))
+        m_complete_superseded = true;
+    if (!activity(m_status) &&
+        (frame_sub == 2077 || (!m_complete_superseded && string_at(frame, {"print_status", "state"}) == "complete")))
         m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
     // The run, from the merged state. An activity outside a print, with its own stages (push_status), a pause or a
@@ -284,6 +288,7 @@ void ElegooCC2Status::track_job(const json& frame)
         if (no_run) {
             m_run_uuid = job_uuid();
             ++m_run_serial;
+            m_complete_superseded = false;
         }
         if (paused)
             m_job_state = JobState::Paused;
