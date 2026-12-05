@@ -100,6 +100,10 @@ public:
         std::string host;
         std::string http_port;
         std::string token;
+        bool operator==(const Target& other) const
+        {
+            return dev_id == other.dev_id && host == other.host && http_port == other.http_port && token == other.token;
+        }
     };
 
     // GET /system/info at the target, within about a second; cancelled, when given, may end it early.

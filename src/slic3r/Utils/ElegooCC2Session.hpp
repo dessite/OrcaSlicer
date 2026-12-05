@@ -85,13 +85,16 @@ public:
     };
 
     static std::shared_ptr<ElegooCC2Session> start(
-        ElegooCC2PrinterAgent::Target target, std::string mqtt_port, std::string client_id, Callbacks cb, ElegooCC2Timings t = {});
+        ElegooCC2PrinterAgent::Target target, std::string mqtt_port, std::string client_id, Callbacks cb, ElegooCC2Timings t = {},
+        std::string confirmed_sn = {});
     ~ElegooCC2Session();
     // Invalidate the generation and fail pending calls before joining the worker. Call from outside its callbacks.
     void shutdown();
     // Zero until full status arrives and the initial CANVAS and storage reads settle, and after the connection expires.
     std::uint64_t generation() const;
     std::string sn() const;
+    // The last registered printer, retained during reconnect until /system/info identifies a different printer.
+    std::string confirmed_sn() const;
     bool ready() const;
     std::optional<ElegooCC2PrinterAgent::SystemInfo> system_info() const;
     // Returns the matching reply's result. A device refusal fails the future with PrinterError, a malformed reply with

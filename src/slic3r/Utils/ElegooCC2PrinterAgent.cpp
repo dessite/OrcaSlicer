@@ -31,6 +31,7 @@
 #include <nlohmann/json.hpp>
 #include <wx/app.h>
 #include <wx/string.h>
+#include <wx/thread.h>
 
 #include <algorithm>
 #include <array>
@@ -450,11 +451,26 @@ void notify_in_app(const MachineObject* obj, const std::string& msg)
 std::optional<ElegooCC2PrinterAgent::Target> resolve_from_preset(const std::string& dev_id)
 {
     GUI::GUI_App* app = running_app();
-    if (!app || !app->preset_bundle)
+    if (!app || app->is_closing() || !app->preset_bundle)
         return std::nullopt;
     Preset& printer     = app->preset_bundle->printers.get_edited_preset();
     const auto model_id = ElegooCC2PrinterAgent::printer_model_id(printer, app->preset_bundle);
     return model_id ? ElegooCC2PrinterAgent::resolve_target(printer.config, *model_id, dev_id) : std::nullopt;
+}
+
+// A Print or Send checks the edited preset from its worker thread. Only the GUI thread reads the preset bundle.
+std::optional<ElegooCC2PrinterAgent::Target> resolve_selected_target(const std::string& dev_id)
+{
+    if (wxIsMainThread())
+        return resolve_from_preset(dev_id);
+    if (!wxTheApp)
+        return std::nullopt;
+    auto read = std::make_shared<std::packaged_task<std::optional<ElegooCC2PrinterAgent::Target>()>>(
+        [dev_id] { return resolve_from_preset(dev_id); });
+    auto result = read->get_future();
+    wxTheApp->CallAfter([read] { (*read)(); });
+    // Shutdown may stop the event loop before the callback runs.
+    return result.wait_for(std::chrono::seconds(3)) == std::future_status::ready ? result.get() : std::nullopt;
 }
 
 MachineObject* find_machine(GUI::GUI_App* app, const std::string& dev_id)
@@ -607,7 +623,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     using CommandKey = std::tuple<std::string, std::string, std::uint64_t>;
 
     const std::string client_id;
-    // These three run on the GUI thread only: AppConfig, the preset and the notification are not thread-safe.
+    // The flag and notification run on the GUI thread. The resolver marshals preset access there for a job.
     const std::function<bool()> read_flag;
     const std::function<void(const MachineObject*, const std::string&)> notify;
     const std::function<std::optional<Target>(const std::string&)> resolve;
@@ -629,9 +645,6 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     Target target;
     bool token_refreshed = false;
     bool full_notified   = false; // a refusal for too many clients was shown since the last connect or selection
-    // The session confirmed target with /system/info and a registration. The camera shows only then: through the
-    // session's own reconnects and a connect that replaces it for the same target, never after the session ended.
-    bool confirmed = false;
     // Raised by every start and stop, so callbacks of an earlier session are dropped even while generations read zero.
     std::uint64_t attempt = 0;
     std::shared_ptr<ElegooCC2Session> session;
@@ -702,21 +715,19 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         std::vector<std::future<void>> finished;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            finished  = std::move(commands);
-            confirmed = false;
+            finished = std::move(commands);
         }
     }
 
-    // GUI thread, with no session running. keep_confirmed: the session this one replaces had confirmed its printer,
-    // which stays confirmed when the target is the same.
-    void start(const Target& target, bool keep_confirmed = false)
+    // GUI thread, with no session running. A replacement at the same target inherits its last registered serial.
+    void start(const Target& target, std::string confirmed_sn = {})
     {
         std::uint64_t id;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            id        = ++attempt;
-            confirmed = keep_confirmed && std::tie(this->target.dev_id, this->target.host, this->target.http_port, this->target.token) ==
-                                              std::tie(target.dev_id, target.host, target.http_port, target.token);
+            id = ++attempt;
+            if (!(this->target == target))
+                confirmed_sn.clear();
             this->target = target;
         }
         const std::weak_ptr<Shared> weak = weak_from_this();
@@ -738,7 +749,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         callbacks.on_canvas = [to_gui, id](std::uint64_t gen, nlohmann::json result) {
             to_gui([id, gen, result = std::move(result)](Shared& self) { self.canvas(id, gen, result); });
         };
-        auto started = ElegooCC2Session::start(target, mqtt_port, client_id, std::move(callbacks), timings);
+        auto started = ElegooCC2Session::start(target, mqtt_port, client_id, std::move(callbacks), timings, std::move(confirmed_sn));
         std::lock_guard<std::mutex> lock(mutex);
         session = std::move(started);
     }
@@ -769,7 +780,6 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 return;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                confirmed     = true;
                 full_notified = false;
             }
             if (callback)
@@ -1102,6 +1112,12 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             throw JobFailed{not_connected()};
     }
 
+    static std::string wrong_printer()
+    {
+        // TRN The selected preset no longer points at the printer Orca is connected to.
+        return _u8L("The printer at the preset address is not the connected printer.");
+    }
+
     // The HTTP receiver at the preset's address is the printer the session talks to: the same model and serial number.
     static void check_receiver(const Target& printer, const std::string& sn)
     {
@@ -1112,8 +1128,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (error == Error::Unauthorized)
             throw JobFailed{rejected_access_code()};
         if (error == Error::NotCC2 || (error == Error::None && info.sn != sn))
-            // TRN The address in the printer preset now answers as another printer than the one Orca is connected to.
-            throw JobFailed{_u8L("The printer at the preset address is not the connected printer.")};
+            throw JobFailed{wrong_printer()};
         if (error != Error::None)
             throw JobFailed{not_answered()};
     }
@@ -1186,6 +1201,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         const std::string sn    = live ? live->sn() : std::string();
         if (gen == 0 || sn.empty() || params.dev_id != device)
             throw JobFailed{not_connected()};
+        const auto selected = resolve(device);
+        if (!selected || !(*selected == printer))
+            throw JobFailed{wrong_printer()};
         const PrinterLock lock(sn);
         if (!lock.held())
             throw JobFailed{_u8L("The printer is busy with another operation.")};
@@ -1455,7 +1473,7 @@ ElegooCC2PrinterAgent::ElegooCC2PrinterAgent(std::string log_dir)
     : ElegooCC2PrinterAgent(std::move(log_dir),
                             read_use_printer_agents,
                             notify_in_app,
-                            TestConnection{resolve_from_preset, cc2_mqtt_port, nullptr, std::chrono::seconds(10)})
+                            TestConnection{resolve_selected_target, cc2_mqtt_port, nullptr, std::chrono::seconds(10)})
 {}
 
 ElegooCC2PrinterAgent::ElegooCC2PrinterAgent(std::string /*log_dir*/,
@@ -1525,10 +1543,11 @@ int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params
 {
     const bool use_session = m_shared->read_flag();
     m_shared->set_session_mode(use_session);
-    bool live_confirmed = false;
+    std::string confirmed_sn;
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
-        live_confirmed = m_shared->session && m_shared->confirmed;
+        if (m_shared->session)
+            confirmed_sn = m_shared->session->confirmed_sn();
     }
     m_shared->leave();
     if (!use_session)
@@ -1548,7 +1567,7 @@ int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params
         m_shared->pushing         = true;
         m_shared->shown_job.clear();
     }
-    m_shared->start(*target, live_confirmed);
+    m_shared->start(*target, std::move(confirmed_sn));
     m_shared->start_timer();
     return BAMBU_NETWORK_SUCCESS;
 }
@@ -1638,7 +1657,7 @@ std::string ElegooCC2PrinterAgent::get_camera_url() const
     std::string host;
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
-        if (!m_shared->session_mode || !m_shared->session || !m_shared->confirmed)
+        if (!m_shared->session_mode || !m_shared->session || m_shared->session->confirmed_sn().empty())
             return {};
         host = m_shared->target.host;
     }

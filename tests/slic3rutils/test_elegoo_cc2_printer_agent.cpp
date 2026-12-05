@@ -1172,7 +1172,7 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
         }
         peer.send(suback);
 
-        const std::string root  = "elegoo/TESTSN01/";
+        const std::string root  = std::string("elegoo/") + (printer->other_serial ? "OTHERSN9" : "TESTSN01") + "/";
         const std::string topic = root + client + "/";
         auto publish            = [&](const std::string& to, const nlohmann::json& value) {
             peer.send(Slic3r::Mqtt::encode_publish(to, value.dump()));
@@ -1371,7 +1371,7 @@ struct AgentRig
     std::optional<std::string> target_port;                   // the preset's HTTP port; nullopt: the fake printer's
     // Runs on the job thread once a job has taken the agent's state; set before the job starts.
     std::shared_ptr<std::function<void()>> job_entered = std::make_shared<std::function<void()>>();
-    unsigned resolves                            = 0;
+    std::atomic<unsigned> resolves{0};
     std::vector<std::tuple<int, std::string, std::string>> connects;
     std::vector<nlohmann::json> messages;
     std::vector<std::pair<const Slic3r::MachineObject*, std::string>> notes;
@@ -3205,6 +3205,25 @@ namespace {
 constexpr char not_this_printer[] = "The printer at the preset address is not the connected printer.";
 } // namespace
 
+TEST_CASE("Print and Send refuse a preset that no longer points at the connected printer", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const bool start = GENERATE(true, false);
+    const bool empty = GENERATE(true, false);
+    CAPTURE(start, empty);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    if (empty)
+        rig.tokens.clear();
+    else
+        rig.target_port = "1";
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), start);
+    CHECK(run.errors() == std::vector<std::string>{not_this_printer});
+    CHECK(rig.printer->puts == 0);
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
 TEST_CASE("The upload goes only to the printer the session is connected to", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
     const bool start = GENERATE(true, false);
@@ -3839,5 +3858,26 @@ TEST_CASE("A slot change the session received after the last CANVAS read stops t
     REQUIRE(applied);
     CHECK(starts(*rig.printer).empty());
     CHECK(run.errors() == std::vector<std::string>{remap});
+    rig.finish();
+}
+
+TEST_CASE("Another CC2 at the address that refuses the registration shows no camera",
+          "[ElegooCC2PrinterAgent]")
+{
+    // the confirmed printer A is replaced by B at the same address; B's client list is full.
+    auto printer = std::make_shared<FakePrinter>();
+    AgentRig rig(printer, 4, 20ms, [](Slic3r::ElegooCC2Timings& t) { t.too_many_clients_retry = 100ms; });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    REQUIRE_FALSE(rig.agent->get_camera_url().empty());
+
+    printer->other_serial = true;
+    printer->full_for     = 100;
+    printer->drop         = true;
+    REQUIRE(rig.pump([&] { return !rig.notes.empty(); })); // B refused the registration
+    CHECK(rig.agent->get_camera_url().empty());
+    printer->full_for = 0;
+    REQUIRE(rig.pump([&] { return rig.agent->display_serial(agent_dev_id) == "OTHERSN9"; }));
+    CHECK_FALSE(rig.agent->get_camera_url().empty());
     rig.finish();
 }

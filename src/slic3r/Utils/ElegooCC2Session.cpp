@@ -369,6 +369,7 @@ struct ElegooCC2Session::State
     std::atomic<bool> stopping{false};
     std::shared_ptr<Connection> connection;
     std::uint64_t generation = 0;
+    std::string confirmed_sn;
 
     State(Agent::Target t, std::string port, std::string id, Callbacks cb, ElegooCC2Timings times)
         : target(std::move(t)), mqtt_port(std::move(port)), client_id(std::move(id)), callbacks(std::move(cb)), timings(times)
@@ -406,6 +407,8 @@ struct ElegooCC2Session::State
             std::lock_guard<std::mutex> lock(mutex);
             if (stopping)
                 return {};
+            if (confirmed_sn != link->info.sn)
+                confirmed_sn.clear();
             connection = link;
             generation = gen;
         }
@@ -440,6 +443,8 @@ struct ElegooCC2Session::State
                 // Only a live generation whose initial reads have settled may publish its events.
                 if (stopping || !link->ready())
                     return;
+                if (events.connected)
+                    confirmed_sn = link->info.sn;
             }
             emit(gen, std::move(events));
         };
@@ -496,13 +501,14 @@ struct ElegooCC2Session::State
 };
 
 std::shared_ptr<ElegooCC2Session> ElegooCC2Session::start(
-    Agent::Target target, std::string mqtt_port, std::string client_id, Callbacks cb, ElegooCC2Timings t)
+    Agent::Target target, std::string mqtt_port, std::string client_id, Callbacks cb, ElegooCC2Timings t, std::string confirmed_sn)
 {
     if (t.tick <= 0ms || t.app_ping <= 0ms || t.pong_timeout <= 0ms || t.heartbeat <= 0ms || t.rpc_default <= 0ms || t.rpc_start <= 0ms ||
         t.reconnect_min <= 0ms || t.reconnect_max < t.reconnect_min || t.keepalive <= 0s || t.too_many_clients_retry <= 0ms)
         throw std::invalid_argument("Invalid CC2 session timings");
     auto session      = std::shared_ptr<ElegooCC2Session>(new ElegooCC2Session);
     session->m_state  = std::make_shared<State>(std::move(target), std::move(mqtt_port), std::move(client_id), std::move(cb), t);
+    session->m_state->confirmed_sn = std::move(confirmed_sn);
     session->m_thread = std::thread([state = session->m_state] { state->run(); });
     return session;
 }
@@ -552,6 +558,12 @@ std::string ElegooCC2Session::sn() const
 {
     const auto info = system_info();
     return info ? info->sn : std::string{};
+}
+
+std::string ElegooCC2Session::confirmed_sn() const
+{
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->confirmed_sn;
 }
 
 std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::milliseconds timeout, std::optional<Guard> guard)

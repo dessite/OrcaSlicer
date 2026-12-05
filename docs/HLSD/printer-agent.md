@@ -336,12 +336,14 @@ returns `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
 host is the preset's, never one the printer reports, and method 1042, which returns the same URL on the current
 firmware, is not sent. The URL exists only once the session has confirmed the printer with `GET /system/info` and
 a registration; it stays through the session's own reconnects and a new connection to the same target, and ends
-with the session, so a printer that refuses the registration, or another device at the address, shows no camera.
+with the session. A different serial number in a new identity check withdraws the URL immediately. It returns
+when that printer registers and completes the initial reads.
 With the flag off the mode is `none`. The agent opts in to `camera_autoplay()` while it has a URL (see Shared
 opt-ins). The camera serves a few viewers at a time; the preview holds one connection only while it shows.
 
 **Print and Send.** The job holds the session and the agent's shared state itself, so releasing the agent
 ends the job with an error instead of freeing what it uses. One job runs per printer serial number. Before
+the transfer it checks on the GUI thread that the selected preset still resolves to the connected target. Before
 the first byte it reads the status (a Print needs `start_allowed()`, and neither operation overwrites the
 file being printed) and the free storage (1048). The PUT goes to the preset's address over a connection
 of its own, so right before the first 1 MiB chunk `GET /system/info` must report the same model and
