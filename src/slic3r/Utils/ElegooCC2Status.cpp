@@ -383,7 +383,11 @@ void ElegooCC2Status::apply_canvas(const json& canvas_info, std::uint64_t run, C
     // The slots are the printer's whichever run read them; the tray and the window are only the reading run's.
     const bool reading_run = run == m_run_serial;
     if (!canvas_info.is_object()) {
+        // Withdraw stale slots. Keep the last displayed tray of an active run until its own read answers.
+        const auto tray = tray_at(m_status);
         m_status.erase("canvas_info");
+        if (reading_run && job_running() && tray)
+            m_status["canvas_info"] = {{"active_tray_id", *tray}};
         if (reading_run) {
             m_last_tray.reset();
             m_filament_change.reset();

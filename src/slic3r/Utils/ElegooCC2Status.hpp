@@ -27,7 +27,7 @@ public:
     // Merges a delta: objects recursively, arrays and exception_status replaced whole.
     Delta apply_delta(int id, const nlohmann::json& result_6000, Clock::time_point now = Clock::now());
     // The canvas_info of a CANVAS read (2005) sent during run `run`; anything but an object, for a read that failed,
-    // forgets the CANVAS info. Only a read of the current run tells the tray and the filament change: one sent before
+    // withdraws the slots. An active run keeps its last displayed tray while it refreshes it. A read sent before
     // a new job began says nothing of that job's tray.
     void apply_canvas(const nlohmann::json& canvas_info, std::uint64_t run, Clock::time_point now = Clock::now());
     // The merged CANVAS info in the shape of a 2005 answer, for the slots; null before a CANVAS list arrived.

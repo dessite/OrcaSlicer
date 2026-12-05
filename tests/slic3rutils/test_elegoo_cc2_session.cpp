@@ -1295,3 +1295,27 @@ TEST_CASE("The token and full serial number stay out of log lines", "[ElegooCC2S
     CHECK(log.find(token) == std::string::npos);
     CHECK(log.find(serial) == std::string::npos);
 }
+
+TEST_CASE("A failed caller or resync CANVAS read leaves the current run its own read", "[ElegooCC2Session]")
+{
+    const bool resync = GENERATE(false, true);
+    CAPTURE(resync);
+    Options o;
+    o.print_at_connect    = true;
+    o.resync_sub_status   = 2075;
+    o.resync_uuid         = "jobA";
+    o.canvas_tray         = 2;
+    o.refuse_later_canvas = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(tray_now(p.session->status_snapshot().push_status()) == "2");
+    if (resync)
+        (void) p.call(9017).get(); // a gap triggers a full status and a CANVAS read
+    else
+        CHECK_THROWS_AS(p.call(2005).get(), Session::PrinterError);
+    REQUIRE(until([&] { return p.seen->canvas_reads == 3; }));
+    (void) p.call(9013).get(); // another frame after the run's own read failed
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "2");
+    CHECK(p.seen->canvas_reads == 3);
+    p.finish();
+}

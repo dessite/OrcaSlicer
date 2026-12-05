@@ -389,9 +389,9 @@ TEST_CASE("A full status keeps the CANVAS info it does not carry", "[ElegooCC2St
     CHECK(status.push_status().at("print").at("ams").at("tray_now") == "2");
     CHECK(status.canvas_result().at("canvas_info").at("active_canvas_id") == 0);
 
-    // A failed CANVAS read forgets it.
+    // A failed read withdraws the list; the run keeps showing its last tray until its own read answers.
     status.apply_canvas(nullptr, status.run_serial());
-    CHECK_FALSE(status.push_status().at("print").contains("ams"));
+    CHECK(status.push_status().at("print").at("ams").at("tray_now") == "2");
     CHECK(status.canvas_result().is_null());
 }
 

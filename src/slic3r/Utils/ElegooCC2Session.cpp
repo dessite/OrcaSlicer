@@ -238,6 +238,9 @@ struct Connection
                 // A failed initial read leaves what the deltas brought since the connection began, which is newer.
                 if (!canvas.is_null() || call.purpose != Purpose::InitialCanvas)
                     status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"), call.run);
+                if (canvas.is_null() && (call.purpose == Purpose::Caller || call.purpose == Purpose::Canvas) &&
+                    call.run == status.run_serial())
+                    canvas_run.reset();
                 // Only the reads the session makes on its own; a caller's read answers through its future. The initial
                 // read shows once the connection is announced.
                 if (call.purpose == Purpose::Canvas)
@@ -350,6 +353,7 @@ struct Connection
             if (closed)
                 return;
         }
+        read_job_canvas(); // A caller's CANVAS read may have expired in this tick.
         if (ready() && now >= next_heartbeat) {
             events.status  = status.push_status();
             next_heartbeat = now + timings.heartbeat;
