@@ -1511,12 +1511,6 @@ std::optional<std::vector<ElegooCC2PrinterAgent::CanvasUnit>> ElegooCC2PrinterAg
     return m_shared->dialog_canvas;
 }
 
-std::shared_ptr<ElegooCC2Session> ElegooCC2PrinterAgent::session() const
-{
-    std::lock_guard<std::mutex> lock(m_shared->mutex);
-    return m_shared->session;
-}
-
 std::string ElegooCC2PrinterAgent::client_id_for(const std::string& install_id)
 {
     std::string id = "orca";

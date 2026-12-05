@@ -29,7 +29,7 @@ struct ElegooCC2Timings
     std::chrono::milliseconds file_sending_poll{500}, file_sending_limit{120000}, outcome_poll{500}, outcome_limit{30000};
 };
 
-class ElegooCC2Session : public std::enable_shared_from_this<ElegooCC2Session>
+class ElegooCC2Session
 {
 public:
     struct Callbacks

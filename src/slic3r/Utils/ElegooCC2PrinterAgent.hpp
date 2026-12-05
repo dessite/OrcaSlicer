@@ -21,7 +21,6 @@
 namespace Slic3r {
 
 class DynamicPrintConfig;
-class ElegooCC2Session;
 class ICloudServiceAgent;
 class MachineObject;
 class Preset;
@@ -209,13 +208,12 @@ private:
     // State that queued GUI work and session callbacks reach through a weak_ptr, so it outlives neither side.
     struct Shared;
 
-    std::shared_ptr<ElegooCC2Session> session() const;
     // The flag-true filament read: CANVAS (2005) through the persistent session.
     bool fetch_from_session(const std::string& dev_id);
 
     const std::shared_ptr<Shared> m_shared;
 
-    mutable std::mutex m_mutex;
+    std::mutex m_mutex;
     std::string m_selected_machine;
 };
 
