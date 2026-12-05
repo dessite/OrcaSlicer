@@ -1082,6 +1082,8 @@ struct FakePrinter
     std::optional<nlohmann::json> full_after_upload, full_after_start;
     // Published as a delta right before the answer to the next storage (1048) or CANVAS (2005) read, once.
     std::optional<nlohmann::json> delta_on_storage, delta_on_canvas;
+    // Published once, immediately after the next CANVAS (2005) reply.
+    std::optional<nlohmann::json> delta_after_canvas;
     // Replaces the full status at the next CANVAS read, and the CANVAS at the next start, once.
     std::optional<nlohmann::json> full_after_canvas, canvas_after_start;
     // Published as a delta when the next packet after a start arrives, once.
@@ -1308,6 +1310,10 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     break;
                 }
                 publish(topic + "api_response", {{"id", request.at("id")}, {"method", method}, {"result", result}});
+                if (method == 2005)
+                    if (const auto after = printer->locked([](FakePrinter& p) { return std::exchange(p.delta_after_canvas, std::nullopt); })) {
+                        publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", *after}});
+                    }
             }
         } catch (const boost::system::system_error&) {
             // Shutting the session down closes the WebSocket under the fake printer.
@@ -3807,4 +3813,31 @@ TEST_CASE("The CC2 printer type resolves to its own picture", "[ElegooCC2Printer
     CHECK(image->IsOk());
     CHECK(image->GetWidth() == 160);
     CHECK(image->GetHeight() == 160);
+}
+
+TEST_CASE("A slot change the session received after the last CANVAS read stops the start",
+          "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // the 2005 answer matches the dialog, then a 6000 delta turns the mapped tray 0 white before the 1020.
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    rig.printer->locked([](FakePrinter& p) {
+        auto white = p.canvas.at("canvas_info");
+        white["canvas_list"][0]["tray_list"][0]["filament_color"] = "#FFFFFF";
+        p.delta_after_canvas = nlohmann::json{{"canvas_info", white}, {"heater_bed", {{"temperature", 59}}}};
+        return 0;
+    });
+    // Seeing the temperature from the same delta proves the session applied the slot change.
+    const auto reads = rig.printer->count(2005);
+    bool applied = false;
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true, [&] {
+        if (rig.printer->count(2005) > reads && !applied)
+            applied = rig.pump([&] { return bed_shown(rig, 59); });
+        return false;
+    });
+    REQUIRE(applied);
+    CHECK(starts(*rig.printer).empty());
+    CHECK(run.errors() == std::vector<std::string>{remap});
+    rig.finish();
 }

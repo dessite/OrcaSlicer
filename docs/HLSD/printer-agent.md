@@ -350,8 +350,9 @@ A Print then waits for status 11 to clear and, before every start (1020), reads 
 again and compares the mapped trays with the colours the print dialog mapped from; the trays must hold a
 known type and the first connected module must be CANVAS 0, the one a start names. Where the session
 queues 1020, its guard requires the generation, the job (an idle printer's empty job included) and
-`start_allowed()` under the state mutex. A start that never reached the connection is a refusal. A start
-that did, without an answer, is never written again: the job polls the status for a new job of its file
+`start_allowed()` under the state mutex. A mapped start also checks the used slots against the merged CANVAS
+status there, so a slot change received after the last read asks the user to remap. A start that never reached
+the connection is a refusal. A start that did, without an answer, is never written again: the job polls the status for a new job of its file
 and otherwise reports that the start is unconfirmed. Error 1026 (no bed mesh) allows exactly one more
 start with forced leveling.
 

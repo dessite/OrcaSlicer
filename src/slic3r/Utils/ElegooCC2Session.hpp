@@ -68,6 +68,8 @@ public:
     {
         Stale() : std::runtime_error("The printer changed before the request was sent") {}
     };
+    struct SlotsChanged : Stale {};
+
     // What must still hold when a request is queued: the generation, the printer's current, non-empty job, still running
     // (preparing, printing or paused), and the command's deadline, which then also ends the call.
     struct Guard
@@ -78,6 +80,8 @@ public:
         // A print start: an idle printer reports no job, so the job must equal job_uuid even when both are empty, and the
         // printer must also allow a start.
         bool start = false;
+        // Evaluated synchronously under the session mutex before queuing a mapped start.
+        std::function<bool(const ElegooCC2Status&)> slots_unchanged{};
     };
 
     static std::shared_ptr<ElegooCC2Session> start(

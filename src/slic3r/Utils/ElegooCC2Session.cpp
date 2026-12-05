@@ -570,6 +570,8 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
     else if (guard && (link->awaiting_full || guard->generation != m_state->generation || link->status.job_uuid() != guard->job_uuid ||
                        (guard->start ? !link->status.start_allowed() : guard->job_uuid.empty() || !link->status.job_running())))
         promise.set_exception(std::make_exception_ptr(Stale()));
+    else if (guard && guard->slots_unchanged && !guard->slots_unchanged(link->status))
+        promise.set_exception(std::make_exception_ptr(SlotsChanged()));
     else
         link->request(method, params, guard ? guard->deadline : Clock::now() + timeout, Connection::Purpose::Caller, std::move(promise));
     return future;

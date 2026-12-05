@@ -1325,7 +1325,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         // A missing mesh (1026) allows exactly one more start, which levels the bed first.
         for (const bool force_leveling : {false, true})
             if (send_start(live, gen, sn, uuid, name, params, checked_plan(live, gen, uuid, color_map, params, dialog, cancelled),
-                           force_leveling))
+                           dialog, force_leveling))
                 return;
     }
 
@@ -1393,13 +1393,23 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                     const std::string& name,
                     const PrintParams& params,
                     const ElegooCC2Start::SlotPlan& plan,
+                    const std::optional<std::vector<CanvasUnit>>& dialog,
                     bool force_leveling)
     {
-        const ElegooCC2Session::Guard guard{gen, uuid, Clock::now() + timings.rpc_start, true};
+        ElegooCC2Session::Guard guard{gen, uuid, Clock::now() + timings.rpc_start, true};
+        if (plan.use_canvas)
+            guard.slots_unchanged = [&](const ElegooCC2Status& status) {
+                const auto canvas = status.canvas_result();
+                std::vector<CanvasUnit> slots;
+                return dialog && parse_canvas_info(canvas, slots) == Error::None && ElegooCC2Start::connected_canvas_is_zero(canvas) &&
+                       ElegooCC2Start::slots_unchanged(plan, *dialog, slots);
+            };
         try {
             static_cast<void>(
                 live.rpc(1020, ElegooCC2Start::start_params(name, params, plan, force_leveling), timings.rpc_start, guard).get());
             return true;
+        } catch (const ElegooCC2Session::SlotsChanged&) {
+            throw JobFailed{slots_changed()};
         } catch (const ElegooCC2Session::Stale&) {
             throw JobFailed{live.generation() != gen ? not_connected() : printer_printing()};
         } catch (const ElegooCC2Session::Expired&) {
