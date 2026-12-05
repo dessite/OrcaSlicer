@@ -258,10 +258,10 @@ session repeats the last status every ten seconds while it is alive.
 replaced whole; a gap in the delta ids requests a new full status) and renders the Bambu-shaped
 `push_status` that `MachineObject` parses. The printer clears the job about 70 ms after a print ends,
 so FINISH is latched from the end-of-print frames until the next job, with the finished job's name.
-`start_allowed()` is a whitelist: Idle without a job, Finish, or a stopped print; every other state,
-the printer still filing an upload (status 11) included, refuses a start. A job's file name counts only
-once a frame reported it for that job. While a gap in the deltas is being repaired the model may miss a
-change of job, so no guarded command is sent and no Print or Send decides on the status until the full
+`start_allowed()` is a whitelist: Idle without a job or with a superseded job ID, Finish, or a stopped print. Every other
+state, including a printer still filing an upload (status 11), refuses a start. A job's file name counts only
+once a frame reports it for the current run, even when the previous run kept the same job ID. While a gap in the deltas is
+being repaired the model may miss a change of job, so no guarded command is sent and no Print or Send decides on the status until the full
 status arrives; the Device tab keeps showing the last status meanwhile. A full status answer without a
 valid `machine_status.status` fails the read that asked for it.
 
@@ -275,9 +275,8 @@ progress, time and layer, which the printer still reports for the last print, an
 before, so that sub status is ignored until a delta reports a sub status, the same one included; a full status
 repeating it does not end that. The frame that ends an activity likewise carries status 1 alone, over the
 activity's last step, which a print's preparation also reports (1150-1166 of a load, 1045): until a delta reports a
-sub status, that step does not make the job the printer still names a running one, so no run begins and no job
-command is sent for it. A failure or a pause reported during the activity shows as such, and a later delta repeating the
-activity's status does not hide it. Such a status releases the FINISH latch, and until the next run or job the
+sub status, that step cannot block a start, report a pause or failure, or reopen the preceding run. A failure or a pause
+reported during the activity shows as such, and a later delta repeating the activity's status does not hide it. Such a status releases the FINISH latch, and until the next run or job the
 last print's "complete", which the printer keeps reporting, does not set the latch again. A full status read
 during the activity shows the activity (RUNNING with its stage); one that shows the return to status 1, the first
 one included, shows IDLE, not the finished print. A new connection starts a new model, so its first full status

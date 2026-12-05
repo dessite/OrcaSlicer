@@ -47,10 +47,10 @@ public:
     void set_total_layers(const std::string& uuid, int layers);
 
     GcodeState gcode_state() const;
-    // Whether a new job may be started now: status 1 and Idle without a job, Finish, or Failed after a stop (2504).
+    // Whether a new job may be started now: status 1 and Idle with no current job, Finish, or Failed after a stop (2504).
     bool start_allowed() const;
     std::string job_uuid() const;
-    // The file name reported for the current job; empty without a job or before its name arrived.
+    // The file name reported for this run; empty without a job or before its name arrived.
     std::string job_filename() const;
     // Whether a start of the file name began: the printer runs a job other than previous_uuid, reported with that name.
     bool started_after(const std::string& previous_uuid, const std::string& name) const;

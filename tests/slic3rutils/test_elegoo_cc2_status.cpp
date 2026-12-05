@@ -2007,3 +2007,67 @@ TEST_CASE("A filament change window neither opens nor stays open during an activ
         CHECK(stage_of(status, at(3)) == 0); // Printing
     }
 }
+
+TEST_CASE("A stopped print followed by a panel activity allows a start once idle again",
+          "[ElegooCC2Status]")
+{
+    // The printer keeps the stopped job's uuid (not observed on a device: no stop recording).
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(1, 2504)); // stopped, uuid kept
+    REQUIRE(status.start_allowed());
+    status.apply_delta(2, {{"machine_status", {{"status", 3}}}});
+    status.apply_delta(3, delta_sub(1157));
+    status.apply_delta(4, machine_status(1, 0)); // the load ends as recorded on the device
+    REQUIRE(status.gcode_state() == GcodeState::Idle);
+    CHECK(status.start_allowed());
+}
+
+TEST_CASE("An activity that ends with the status alone allows a start", "[ElegooCC2Status]")
+{
+    // Status 1 alone over the activity's last step (the device sends status 1 and sub status 0 together).
+    const int last_step = GENERATE(1157, 1045, 2801, 2901);
+    CAPTURE(last_step);
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", 3}}}});
+    status.apply_delta(2, delta_sub(last_step));
+    status.apply_delta(3, {{"machine_status", {{"status", 1}}}});
+    REQUIRE(status.gcode_state() == GcodeState::Idle);
+    CHECK(status.start_allowed());
+}
+
+TEST_CASE("A pause inherited at the end of an activity reopens no run of the job before",
+          "[ElegooCC2Status]")
+{
+    // 2/2075 uuid A -> status 3 -> 2501 -> status 1 alone.
+    const int inherited = GENERATE(2501, 2503);
+    CAPTURE(inherited);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", 3}}}});
+    status.apply_delta(2, delta_sub(inherited));
+    REQUIRE_FALSE(status.job_running());
+    const std::uint64_t run = status.run_serial();
+    status.apply_delta(3, {{"machine_status", {{"status", 1}}}});
+    CHECK_FALSE(status.job_running());
+    CHECK(status.run_serial() == run);
+    CHECK(status.gcode_state() == GcodeState::Idle);
+}
+
+TEST_CASE("A new run that reports its state before its uuid names no file of the job before",
+          "[ElegooCC2Status]")
+{
+    // FINISH with the uuid kept, then the next run's preparation before its uuid.
+    ElegooCC2Status status;
+    status.apply_full(job_status(2, 2075, "job-a"));
+    status.apply_delta(1, {{"print_status", {{"filename", "a.gcode"}}}});
+    status.apply_delta(2, machine_status(2, 2077));
+    status.apply_delta(3, machine_status(1, 2077));
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+    status.apply_delta(4, machine_status(2, 1045)); // the next run prepares, uuid still job-a
+    REQUIRE(status.job_running());
+    CHECK(status.job_filename().empty());
+    status.apply_delta(5, {{"print_status", {{"filename", "b.gcode"}}}});
+    CHECK(status.job_filename() == "b.gcode");
+}

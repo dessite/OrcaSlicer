@@ -260,7 +260,8 @@ void ElegooCC2Status::track_job(const json& frame)
     // A name belongs to the current job only when a frame carries it while that job is current, never
     // because the previous job's name is still in the merged status.
     const std::string uuid = job_uuid();
-    if (const std::string name = string_at(frame, {"print_status", "filename"}); !name.empty() && !uuid.empty())
+    const std::string name = uuid.empty() ? std::string{} : string_at(frame, {"print_status", "filename"});
+    if (!name.empty())
         m_job_name = name;
 
     // The latch holds FINISH through the end sequence (2077, the job cleared, Idle, "complete"), which the
@@ -289,6 +290,7 @@ void ElegooCC2Status::track_job(const json& frame)
         if (no_run) {
             m_run_uuid = job_uuid();
             ++m_run_serial;
+            m_job_name = name; // the preceding run may have kept its uuid
             m_complete_superseded = false;
         }
         if (paused)
@@ -419,9 +421,9 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
     if (activity(m_status) &&
         (sub_status == m_inherited_sub_status || !(failed_sub_status(sub_status) || paused_sub_status(sub_status))))
         return GcodeState::Running;
-    if (status == 14 || failed_sub_status(sub_status))
+    if (status == 14 || (sub_status != m_inherited_sub_status && failed_sub_status(sub_status)))
         return GcodeState::Failed;
-    if (status == 15 || paused_sub_status(sub_status))
+    if (status == 15 || (sub_status != m_inherited_sub_status && paused_sub_status(sub_status)))
         return GcodeState::Pause;
     if (m_finished_job && (uuid.empty() || uuid == m_finished_job->uuid))
         return GcodeState::Finish;
@@ -438,10 +440,10 @@ bool ElegooCC2Status::start_allowed() const
     if (raw_status() != 1)
         return false;
     const int sub_status = sub_status_of(m_status);
-    if (active_phase(sub_status) || paused_sub_status(sub_status) || sub_status == 2503)
+    if (sub_status != m_inherited_sub_status && (active_phase(sub_status) || paused_sub_status(sub_status) || sub_status == 2503))
         return false;
     switch (gcode_state()) {
-    case GcodeState::Idle: return job_uuid().empty() && !active_phase(sub_status);
+    case GcodeState::Idle: return job_uuid().empty() || m_complete_superseded;
     case GcodeState::Finish: return true;
     case GcodeState::Failed: return sub_status == 2504; // the print was stopped
     default: return false;
