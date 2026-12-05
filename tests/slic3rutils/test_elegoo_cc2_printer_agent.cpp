@@ -2427,7 +2427,7 @@ TEST_CASE("A full client list the GUI learns of only after the retry got in show
     REQUIRE(rig.pump([&] { return !rig.connects.empty(); }));
     CHECK(std::get<0>(rig.connects[0]) == Slic3r::ConnectStatusOk);
     CHECK(rig.notes.empty());
-    CHECK(log.count("too many clients") == 0); // nor a warning of a retry that already happened
+    CHECK(log.count("too_many_clients, retry in 100 ms") == 1); // only the session logs the retry
     rig.finish();
 }
 

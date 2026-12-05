@@ -82,7 +82,7 @@ struct Connection
     std::optional<std::uint64_t> changing_filament; // the status's run a manual load or unload (1150-1166) was reported in
     std::optional<std::uint64_t> canvas_run;        // the status's run when the latest CANVAS read was sent
     std::string layer_uuid;
-    std::string terminal_reason;
+    std::string failure_code = "transport_closed";
     Clock::time_point registration_deadline, last_pong, next_ping, next_heartbeat;
 
     bool ready() const { return !closed && announced && Clock::now() - last_pong < timings.pong_timeout; }
@@ -96,6 +96,12 @@ struct Connection
                 entry.second.promise->set_exception(failure("Printer disconnected"));
         calls.clear();
         status.clear();
+    }
+
+    void fail(const char* code)
+    {
+        failure_code = code;
+        close();
     }
 
     Clock::time_point due() const { return Clock::now() + timings.rpc_default; }
@@ -129,7 +135,7 @@ struct Connection
                                                                             std::make_exception_ptr(ElegooCC2Session::Expired()));
             calls.erase(it);
             if (purpose != Purpose::Caller)
-                close();
+                fail("request_not_sent");
         } else if (method == 2005) {
             canvas_run = status.run_serial(); // only a read that went out is the run's read
         }
@@ -217,7 +223,7 @@ struct Connection
                     request(2005, {}, due(), Purpose::Canvas);
                 }
             } else if (call.purpose == Purpose::FullStatus) {
-                close();
+                fail("full_status_failed");
             } else if (!error) {
                 // The cached status was not refreshed, so the caller's read failed.
                 error = std::make_exception_ptr(ElegooCC2Session::BadReply());
@@ -296,7 +302,7 @@ struct Connection
     {
         const auto now = Clock::now();
         if (now - last_pong >= timings.pong_timeout)
-            return close();
+            return fail("pong_timeout");
         if (!registered) {
             if (topic != client_topic + "register_response")
                 return;
@@ -305,9 +311,7 @@ struct Connection
                 registered = true;
                 request_full();
             } else {
-                if (answer != data.end() && *answer == "too many clients")
-                    terminal_reason = "too_many_clients";
-                close();
+                fail(answer != data.end() && *answer == "too many clients" ? "too_many_clients" : "registration_refused");
             }
         } else if (topic == client_topic + "api_response") {
             auto type = data.find("type");
@@ -336,11 +340,13 @@ struct Connection
     void tick(Events& events)
     {
         const auto now = Clock::now();
-        if (now - last_pong >= timings.pong_timeout || (!registered && now >= registration_deadline))
-            return close();
+        if (now - last_pong >= timings.pong_timeout)
+            return fail("pong_timeout");
+        if (!registered && now >= registration_deadline)
+            return fail("registration_timeout");
         if (registered && now >= next_ping) {
             if (!transport.post(client_topic + "api_request", R"({"type":"PING"})"))
-                return close();
+                return fail("ping_not_sent");
             next_ping = now + timings.app_ping;
         }
         for (auto it = calls.begin(); it != calls.end();) {
@@ -395,16 +401,12 @@ struct ElegooCC2Session::State
         const auto result = Agent::read_system_info(target, info, [this] { return stopping.load(); });
         if (result == Agent::Error::Unauthorized)
             return "unauthorized";
-        if (result == Agent::Error::NotCC2) {
-            BOOST_LOG_TRIVIAL(warning) << "CC2 session rejected machine_model";
+        if (result == Agent::Error::NotCC2)
             return "not_cc2";
-        }
         if (result != Agent::Error::None || stopping)
-            return {};
-        if (info.ota_version.empty()) {
-            BOOST_LOG_TRIVIAL(warning) << "CC2 session missing ota_version";
-            return "not_cc2";
-        }
+            return "system_info_failed";
+        if (info.ota_version.empty())
+            return "missing_ota_version";
 
         auto link = std::make_shared<Connection>(std::move(info), client_id, timings);
         {
@@ -419,14 +421,14 @@ struct ElegooCC2Session::State
         std::uint8_t connack = 0;
         auto& transport      = link->transport;
         if (transport.connect(target.host, mqtt_port, client_id, "elegoo", target.token, connack) != Client::Status::Ok || stopping)
-            return {};
+            return "mqtt_connect_failed";
         if (transport.subscribe({link->root + "api_status", link->client_topic + "register_response",
                                  link->client_topic + "api_response"}) != Client::Status::Ok ||
             stopping)
-            return {};
+            return "mqtt_subscribe_failed";
         if (transport.publish(link->root + "api_register", json{{"client_id", client_id}, {"request_id", client_id}}.dump()) !=
             Client::Status::Ok)
-            return {};
+            return "registration_publish_failed";
         // Give the printer its first PONG interval from registration. Later only PONG extends it.
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -460,7 +462,7 @@ struct ElegooCC2Session::State
             },
             [&] { dispatch([&](Events& events) { link->tick(events); }); }, timings.tick, std::min(timings.keepalive, 30s));
         healthy = link->announced && link->received_pong;
-        return link->terminal_reason;
+        return link->failure_code;
     }
 
     void run()
@@ -470,12 +472,12 @@ struct ElegooCC2Session::State
         auto backoff = timings.reconnect_min;
         while (!stopping) {
             const auto gen = ++next_generation;
-            std::string terminal_reason;
+            std::string code;
             bool healthy = false;
             try {
-                terminal_reason = attempt(gen, healthy);
+                code = attempt(gen, healthy);
             } catch (...) {
-                BOOST_LOG_TRIVIAL(warning) << "CC2 session interrupted";
+                code = "exception";
             }
             std::shared_ptr<Connection> old;
             {
@@ -486,18 +488,23 @@ struct ElegooCC2Session::State
                     old->close();
             }
             old.reset(); // Close the transport outside the mutex before another attempt.
-            // Other clients' registrations expire, so a full client list is retried. Every other refusal ends the session.
-            const bool full = terminal_reason == "too_many_clients";
-            if (!terminal_reason.empty()) {
-                if (!stopping && callbacks.on_connect)
-                    callbacks.on_connect(gen, false, terminal_reason);
-                if (!full)
-                    return;
-            }
+            if (stopping)
+                return;
             if (healthy)
                 backoff = timings.reconnect_min;
+            const bool full = code == "too_many_clients";
+            const bool terminal = code == "unauthorized" || code == "not_cc2" || code == "missing_ota_version";
+            const auto delay = full ? timings.too_many_clients_retry : backoff;
+            if (terminal)
+                BOOST_LOG_TRIVIAL(warning) << "CC2 session: " << code << ", no retry";
+            else
+                BOOST_LOG_TRIVIAL(warning) << "CC2 session: " << code << ", retry in " << delay.count() << " ms";
+            if ((full || terminal) && callbacks.on_connect)
+                callbacks.on_connect(gen, false, code == "missing_ota_version" ? "not_cc2" : code);
+            if (terminal)
+                return;
             std::unique_lock<std::mutex> lock(mutex);
-            wake.wait_for(lock, full ? timings.too_many_clients_retry : backoff, [&] { return stopping.load(); });
+            wake.wait_for(lock, delay, [&] { return stopping.load(); });
             if (!full)
                 backoff += std::min(backoff, timings.reconnect_max - backoff);
         }

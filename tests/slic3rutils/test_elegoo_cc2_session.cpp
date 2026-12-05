@@ -554,6 +554,7 @@ TEST_CASE("Too many clients retries after at least 30 seconds instead of giving 
     // The printer frees a registration about a minute after its client's last request.
     CHECK(Slic3r::ElegooCC2Timings{}.too_many_clients_retry >= 30s);
 
+    log_test::LogCapture log;
     Options options;
     options.full_for         = 1;
     auto t                   = timings();
@@ -565,6 +566,7 @@ TEST_CASE("Too many clients retries after at least 30 seconds instead of giving 
     REQUIRE(until([&] { return p.seen->connects == 1; }, 2s));
     CHECK(p.session->ready());
     CHECK(p.seen->registrations == 2);
+    CHECK(log.count("too_many_clients, retry in 400 ms") == 1);
     {
         std::lock_guard<std::mutex> lock(p.seen->mutex);
         CHECK(p.seen->mqtt_clients == std::vector<std::string>{client_id, client_id});

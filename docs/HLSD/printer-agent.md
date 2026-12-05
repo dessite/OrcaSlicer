@@ -245,8 +245,8 @@ reads settle. Each connection has a generation; queued GUI callbacks and guarded
 they run, so work from an earlier connection or a different printer at the same address is dropped. MQTT
 keepalive pings and an application `PING` every ten seconds keep the registration alive; no `PONG` for
 65 s reconnects. The flag is read only on the GUI thread, and a ten-second check closes the session once it is
-off. The printer holds a few registrations, each until about a minute after its client's last request. A
-registration refused with `too many clients` is not reported to the GUI as a failure, which would deselect the
+off. Each failed session attempt logs its cause and the next retry delay, or that retries have ended. The printer holds a few
+registrations, each until about a minute after its client's last request. A registration refused with `too many clients` is not reported to the GUI as a failure, which would deselect the
 printer and so end the session: the printer stays selected and offline, the session registers again after
 30 s or more, and the existing connection-failure notice shows once per series of refusals, the first after a
 connection or a selection, and not for a refusal the GUI learns of only after a retry got in. Deselecting the
