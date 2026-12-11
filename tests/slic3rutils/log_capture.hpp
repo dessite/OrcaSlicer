@@ -2,7 +2,7 @@
 
 #include "libslic3r/Utils.hpp"
 
-#include <boost/log/core.hpp>
+#include <boost/log/core/core.hpp>
 #include <boost/log/sinks/sync_frontend.hpp>
 #include <boost/log/sinks/text_ostream_backend.hpp>
 #include <boost/smart_ptr/make_shared_object.hpp>
