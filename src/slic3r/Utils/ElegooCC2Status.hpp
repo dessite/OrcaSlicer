@@ -107,6 +107,8 @@ private:
     // the uuid at the end of a print), and the first one names the run. Any other uuid is a new job.
     std::string m_run_uuid;
     std::uint64_t m_run_serial = 0; // counts the runs
+    // The run whose frame last carried the remaining time: the merged value is another job's or run's after a new one.
+    std::uint64_t m_remaining_time_run = 0;
     // The sub status an activity outside a print began over, or the one it ended over, until a frame reports one.
     std::optional<int> m_inherited_sub_status;
 
