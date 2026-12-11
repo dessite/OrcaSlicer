@@ -880,6 +880,8 @@ TEST_CASE("A remaining time is whole minutes rounded up and never negative", "[E
         CHECK_FALSE(print.contains("mc_remaining_time"));
     else
         CHECK(print.at("mc_remaining_time") == minutes);
+    // Only a positive time is an estimate; the Device tab shows no time for anything else.
+    CHECK(print.at("orca_no_remaining_time") == !(minutes.is_number() && minutes.get<int>() > 0));
 }
 
 TEST_CASE("A status number beyond the int range is not read as another status", "[ElegooCC2Status]")

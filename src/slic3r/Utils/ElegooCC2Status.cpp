@@ -493,13 +493,17 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
     // print, which the printer still reports, are left out; the empty name replaces the one MachineObject keeps.
     const bool outside_print = activity(m_status);
     p["orca_outside_print"]  = outside_print;
+    // A print without an estimate yet (a frame before the printer reports one, or 0 during the preparation): the
+    // Orca-only orca_no_remaining_time, always said, has the Device tab show no time rather than "Almost complete".
+    const std::optional<int> seconds = int_at(m_status, {"print_status", "remaining_time_sec"});
+    p["orca_no_remaining_time"]      = !(seconds && *seconds > 0);
     if (outside_print) {
         p["subtask_name"] = "";
         p["gcode_file"]   = "";
     } else {
         if (const std::optional<int> percent = int_at(m_status, {"machine_status", "progress"}))
             p["mc_percent"] = *percent;
-        if (const std::optional<int> seconds = int_at(m_status, {"print_status", "remaining_time_sec"}); seconds && *seconds >= 0)
+        if (seconds && *seconds >= 0)
             p["mc_remaining_time"] = *seconds / 60 + (*seconds % 60 != 0 ? 1 : 0);
         if (const std::optional<int> layer = int_at(m_status, {"print_status", "current_layer"}))
             p["layer_num"] = *layer;

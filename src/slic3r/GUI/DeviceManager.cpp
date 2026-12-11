@@ -2636,6 +2636,7 @@ void MachineObject::reset()
     m_full_msg_count = 0;
     m_filament_snapshot_ready = false;
     outside_print = false;
+    no_remaining_time = false;
     if (m_config) {
         m_config->ResetExplicitChamberTempDisplay();
         m_config->ResetFanSpeedsRead();
@@ -2713,11 +2714,15 @@ void MachineObject::update_print_progress(const json& value)
         curr_task->task_progress = mc_print_percent;
 }
 
-// Orca: a printer agent says it in every status push; every other status push leaves it out, which reads as false.
-void MachineObject::parse_outside_print(const json& push)
+// Orca: a printer agent says them in every status push; every other status push leaves them out, which reads as false.
+void MachineObject::parse_orca_flags(const json& push)
 {
-    const auto it = push.find("orca_outside_print");
-    outside_print = it != push.end() && it->is_boolean() && it->get<bool>();
+    const auto flag = [&push](const char* key) {
+        const auto it = push.find(key);
+        return it != push.end() && it->is_boolean() && it->get<bool>();
+    };
+    outside_print     = flag("orca_outside_print");
+    no_remaining_time = flag("orca_no_remaining_time");
 }
 
 // Orca: the agents that inherit MoonrakerPrinterAgent's connection and discovery.
@@ -3487,7 +3492,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     if (jj.contains("mc_percent")) {
                         update_print_progress(jj["mc_percent"]);
                     }
-                    parse_outside_print(jj);
+                    parse_orca_flags(jj);
                     if (jj.contains("mc_print_sub_stage")) {
                         if (jj["mc_print_sub_stage"].is_number_integer())
                             mc_print_sub_stage = j["print"]["mc_print_sub_stage"].get<int>();
