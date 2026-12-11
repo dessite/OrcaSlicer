@@ -304,8 +304,6 @@ void ElegooCC2Status::track_job(const json& frame)
         m_last_tray.reset();
         m_running_stage.reset();
     }
-    if (find(frame, {"print_status", "remaining_time_sec"}))
-        m_remaining_time_run = m_run_serial;
     // Once the run prints, a nozzle wait (1045) is a pulse of under a second around a temperature change, as 1066 ends
     // one: it keeps the stage.
     if (printing_run())
@@ -497,9 +495,7 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
     p["orca_outside_print"]  = outside_print;
     // A print without an estimate yet (a frame before the printer reports one, or 0 during the preparation): the
     // Orca-only orca_no_remaining_time, always said, has the Device tab show no time rather than "Almost complete".
-    // A time read before the run began is the job before's, which the printer may keep until it reports a new one.
-    const std::optional<int> seconds = m_remaining_time_run == m_run_serial ? int_at(m_status, {"print_status", "remaining_time_sec"})
-                                                                            : std::nullopt;
+    const std::optional<int> seconds = int_at(m_status, {"print_status", "remaining_time_sec"});
     p["orca_no_remaining_time"]      = !(seconds && *seconds > 0);
     if (outside_print) {
         p["subtask_name"] = "";

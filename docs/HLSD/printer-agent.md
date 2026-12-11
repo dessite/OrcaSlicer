@@ -425,8 +425,7 @@ in its status messages.
   remaining time and layers not available and the job buttons disabled, as for an idle printer. A status
   cannot do this otherwise: `MachineObject` keeps the progress of the last print once one was reported.
 - `orca_no_remaining_time` status key, read the same way, where absent reads as `false`. `true`, for a job
-  without an estimate of its time left (a CC2 print's first frames, 0 during its preparation, or a time the
-  printer still holds from the job or run before, until the new run reports its own), has the
+  without an estimate of its time left (a CC2 print's first frames, or 0 during its preparation), has the
   Device tab show the remaining and the end time as not available while the job runs; a finished job keeps
   its usual text. A status cannot do this otherwise: the panel shows no time left (`mc_remaining_time` 0,
   also what `MachineObject` starts with) as "Almost complete".

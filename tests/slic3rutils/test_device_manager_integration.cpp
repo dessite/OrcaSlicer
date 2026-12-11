@@ -1037,25 +1037,18 @@ TEST_CASE("A CC2 busy outside a print after a finished print shows no job values
     CHECK_FALSE(p.printer.outside_print);
 }
 
-namespace {
-
-// parse_json needs the running app for every status push; these are the reads it makes of a CC2 status push's
-// state, remaining time and flags.
-void read_times(MachineObject& printer, const ElegooCC2Status& status)
-{
-    const json print     = status.push_status().at("print");
-    printer.print_status = print.at("gcode_state").get<std::string>();
-    if (print.contains("mc_remaining_time"))
-        printer.mc_left_time = print.at("mc_remaining_time").get<int>() * 60;
-    printer.parse_orca_flags(print);
-}
-
-} // namespace
-
 TEST_CASE("A CC2 print without a remaining time shows none until its first estimate", "[DeviceManager]")
 {
+    // parse_json needs the running app for every status push; these are the reads it makes of the state, the
+    // remaining time and the flags.
     ConnectedPrinter p("IDLE");
-    const auto parse = [&](const ElegooCC2Status& status) { read_times(p.printer, status); };
+    const auto parse = [&](const ElegooCC2Status& status) {
+        const json print = status.push_status().at("print");
+        p.printer.print_status = print.at("gcode_state").get<std::string>();
+        if (print.contains("mc_remaining_time"))
+            p.printer.mc_left_time = print.at("mc_remaining_time").get<int>() * 60;
+        p.printer.parse_orca_flags(print);
+    };
 
     // The first frame of a connection to a running print, without the remaining time: upstream would show
     // "Almost complete" for the 0 MachineObject starts with.
@@ -1086,45 +1079,6 @@ TEST_CASE("A CC2 print without a remaining time shows none until its first estim
     REQUIRE(p.printer.print_status == "FINISH");
     CHECK(p.printer.is_printing_finished());
     CHECK(GUI::StatusPanel::shows_remaining_time(&p.printer));
-}
-
-TEST_CASE("A new CC2 job shows no time of the job before until its own estimate", "[DeviceManager]")
-{
-    // The job boundaries of a run (ElegooCC2Status::track_job): a new job whose state and uuid come in one frame, a
-    // uuid alone, and a new run after the end of a print that left the printer's remaining time as it was.
-    const auto [boundary, frames] = GENERATE(table<std::string, std::vector<json>>({
-        {"uuid and state", {{{"print_status", {{"uuid", "job-2"}}}, {"machine_status", {{"status", 2}, {"sub_status", 2075}}}}}},
-        {"uuid alone", {{{"print_status", {{"uuid", "job-2"}}}}}},
-        {"run after the end",
-         {{{"machine_status", {{"sub_status", 2077}}}},
-          {{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"print_status", {{"uuid", ""}}}},
-          {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}}}},
-    }));
-    CAPTURE(boundary);
-    ConnectedPrinter p("IDLE");
-
-    ElegooCC2Status status;
-    status.apply_full({{"machine_status", {{"status", 2}, {"sub_status", 2075}, {"progress", 64}}},
-                       {"print_status", {{"uuid", "job-1"}, {"filename", "cube.gcode"}, {"remaining_time_sec", 2400}}}});
-    read_times(p.printer, status);
-    REQUIRE(GUI::StatusPanel::shows_remaining_time(&p.printer));
-    // Another delta of the same job keeps its estimate.
-    int id = 1;
-    status.apply_delta(id++, {{"machine_status", {{"progress", 65}}}});
-    read_times(p.printer, status);
-    CHECK(GUI::StatusPanel::shows_remaining_time(&p.printer));
-
-    for (const json& frame : frames)
-        status.apply_delta(id++, frame);
-    read_times(p.printer, status);
-    REQUIRE(p.printer.print_status == "RUNNING");
-    CHECK_FALSE(GUI::StatusPanel::shows_remaining_time(&p.printer));
-
-    // The new job's first estimate.
-    status.apply_delta(id++, {{"print_status", {{"remaining_time_sec", 3000}}}});
-    read_times(p.printer, status);
-    CHECK(GUI::StatusPanel::shows_remaining_time(&p.printer));
-    CHECK(p.printer.mc_left_time == 3000);
 }
 
 TEST_CASE("A status without the Orca-only keys shows the job as before", "[DeviceManager]")
