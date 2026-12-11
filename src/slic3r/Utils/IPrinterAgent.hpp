@@ -479,6 +479,14 @@ public:
     virtual std::string get_camera_url() const { return {}; }
 
     /**
+     * Get the web interface URL of the printer with the given device id, for opening its own page.
+     *
+     * Returns a URL for the given printer, or an empty string when no web interface is available.
+     * The default returns an empty string.
+     */
+    virtual std::string get_printer_web_url(const std::string& dev_id) const { (void) dev_id; return {}; }
+
+    /**
      * Hardware serial number reported by this agent for dev_id when the UI should display it instead of dev_id.
      */
     virtual std::optional<std::string> display_serial(const std::string& dev_id) const { return std::nullopt; }
