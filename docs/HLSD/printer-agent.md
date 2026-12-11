@@ -423,12 +423,8 @@ in its status messages.
 - `orca_outside_print` status key, read only from a status push, where absent reads as `false`. `true`, for
   a printer busy outside a print, has the Device tab show the stage alone, with the job name, progress,
   remaining time and layers not available and the job buttons disabled, as for an idle printer. A status
-  cannot do this otherwise: `MachineObject` keeps the progress of the last print once one was reported.
-- `orca_no_remaining_time` status key, read the same way, where absent reads as `false`. `true`, for a job
-  without an estimate of its time left (a CC2 print's first frames, or 0 during its preparation), has the
-  Device tab show the remaining and the end time as not available while the job runs; a finished job keeps
-  its usual text. A status cannot do this otherwise: the panel shows no time left (`mc_remaining_time` 0,
-  also what `MachineObject` starts with) as "Almost complete".
+  cannot do this otherwise: `MachineObject` keeps the progress of the last print once one was reported,
+  and no remaining time shows as not available in both the remaining and the end time.
 
 `MachineObject` keeps a key a message leaves out, so the CC2 agent sends these status keys in every
 status, with `false` or `null` for what has no reading: the first full status of a new connection, a

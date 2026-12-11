@@ -3498,8 +3498,6 @@ std::string StatusPanel::unloaded_path_ams(const IPrinterAgent* agent, const std
     return slot_ams_id.empty() && agent && agent->clears_filament_path_without_tray() ? drawn_ams_id : slot_ams_id;
 }
 
-bool StatusPanel::shows_remaining_time(MachineObject* obj) { return !obj->no_remaining_time || obj->is_printing_finished(); }
-
 void StatusPanel::update_ams(MachineObject *obj)
 {
     // update obj in sub dlg
@@ -3979,12 +3977,7 @@ void StatusPanel::update_subtask(MachineObject *obj)
             }
             m_project_task_panel->enable_partskip_button(obj, true);
             // update printing stage
-            if (shows_remaining_time(obj)) {
-                m_project_task_panel->update_left_time(obj->mc_left_time, obj->is_printing_finished());
-            } else {
-                m_project_task_panel->update_left_time(NA_STR);
-                m_project_task_panel->update_end_time(NA_STR);
-            }
+            m_project_task_panel->update_left_time(obj->mc_left_time, obj->is_printing_finished());
             if (obj->subtask_) {
                 m_project_task_panel->update_stage_value_with_machine(obj->get_curr_stage(), obj->subtask_->task_progress, obj);
                 m_project_task_panel->update_progress_percent(wxString::Format("%d", obj->subtask_->task_progress), "%");

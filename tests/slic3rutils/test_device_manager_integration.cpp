@@ -1000,7 +1000,7 @@ TEST_CASE("A CC2 busy outside a print after a finished print shows no job values
     ConnectedPrinter p("IDLE");
     const auto parse = [&](const ElegooCC2Status& status) {
         const json print = status.push_status().at("print");
-        p.printer.parse_orca_flags(print);
+        p.printer.parse_outside_print(print);
         return print;
     };
 
@@ -1037,80 +1037,29 @@ TEST_CASE("A CC2 busy outside a print after a finished print shows no job values
     CHECK_FALSE(p.printer.outside_print);
 }
 
-TEST_CASE("A CC2 print without a remaining time shows none until its first estimate", "[DeviceManager]")
+TEST_CASE("A status without the outside-print key shows the job as before", "[DeviceManager]")
 {
-    // parse_json needs the running app for every status push; these are the reads it makes of the state, the
-    // remaining time and the flags.
     ConnectedPrinter p("IDLE");
-    const auto parse = [&](const ElegooCC2Status& status) {
-        const json print = status.push_status().at("print");
-        p.printer.print_status = print.at("gcode_state").get<std::string>();
-        if (print.contains("mc_remaining_time"))
-            p.printer.mc_left_time = print.at("mc_remaining_time").get<int>() * 60;
-        p.printer.parse_orca_flags(print);
-    };
-
-    // The first frame of a connection to a running print, without the remaining time: upstream would show
-    // "Almost complete" for the 0 MachineObject starts with.
-    ElegooCC2Status status;
-    status.apply_full({{"machine_status", {{"status", 2}, {"sub_status", 2075}, {"progress", 0}}},
-                       {"print_status", {{"uuid", "job-1"}, {"filename", "cube.gcode"}, {"current_layer", 0}}}});
-    parse(status);
-    REQUIRE(p.printer.print_status == "RUNNING");
-    REQUIRE(p.printer.mc_left_time == 0);
-    CHECK_FALSE(GUI::StatusPanel::shows_remaining_time(&p.printer));
-    // A remaining time of 0 during the preparation is no estimate either.
-    status.apply_delta(1, {{"print_status", {{"remaining_time_sec", 0}}}});
-    parse(status);
-    CHECK_FALSE(GUI::StatusPanel::shows_remaining_time(&p.printer));
-
-    // The first estimate: upstream's formatter shows its end time.
-    status.apply_delta(2, {{"print_status", {{"remaining_time_sec", 2400}}}});
-    parse(status);
-    CHECK(GUI::StatusPanel::shows_remaining_time(&p.printer));
-    CHECK(p.printer.mc_left_time == 2400);
-    CHECK_FALSE(get_bbl_monitor_end_time_dhm(p.printer.mc_left_time).empty());
-
-    // The end of the print: no time left, and the finished print keeps upstream's text.
-    status.apply_delta(3, {{"machine_status", {{"sub_status", 2077}}}});
-    status.apply_delta(4, {{"machine_status", {{"status", 1}, {"sub_status", 0}, {"progress", 100}}},
-                           {"print_status", {{"uuid", ""}, {"remaining_time_sec", 0}, {"state", "complete"}}}});
-    parse(status);
-    REQUIRE(p.printer.print_status == "FINISH");
-    CHECK(p.printer.is_printing_finished());
-    CHECK(GUI::StatusPanel::shows_remaining_time(&p.printer));
-}
-
-TEST_CASE("A status without the Orca-only keys shows the job as before", "[DeviceManager]")
-{
-    ConnectedPrinter p("RUNNING");
-    p.printer.outside_print     = true; // as a CC2 left them before another agent's status
-    p.printer.no_remaining_time = true;
+    p.printer.outside_print = true; // as a CC2 left it before another agent's status
     const json push = {{"command", "push_status"}, {"gcode_state", "RUNNING"}, {"mc_percent", 42}};
     // The two reads parse_json makes of a status push's progress and flag.
     p.printer.update_print_progress(push.at("mc_percent"));
-    p.printer.parse_orca_flags(push);
+    p.printer.parse_outside_print(push);
     CHECK_FALSE(p.printer.outside_print);
-    CHECK_FALSE(p.printer.no_remaining_time);
     REQUIRE(p.printer.get_subtask() != nullptr);
     CHECK(p.printer.get_subtask()->task_progress == 42);
-    // Upstream's times, "Almost complete" for no time left included.
-    CHECK(GUI::StatusPanel::shows_remaining_time(&p.printer));
     // A value that is not a boolean counts as missing.
-    p.printer.parse_orca_flags({{"orca_outside_print", 1}, {"orca_no_remaining_time", 1}});
+    p.printer.parse_outside_print({{"orca_outside_print", 1}});
     CHECK_FALSE(p.printer.outside_print);
-    CHECK_FALSE(p.printer.no_remaining_time);
 }
 
-TEST_CASE("The Orca-only flags end when the printer object is reset for a new connection", "[DeviceManager]")
+TEST_CASE("The outside-print flag ends when the printer object is reset for a new connection", "[DeviceManager]")
 {
     ConnectedPrinter p("RUNNING");
-    p.printer.parse_orca_flags({{"orca_outside_print", true}, {"orca_no_remaining_time", true}});
+    p.printer.parse_outside_print({{"orca_outside_print", true}});
     REQUIRE(p.printer.outside_print);
-    REQUIRE(p.printer.no_remaining_time);
     p.printer.reset();
     CHECK_FALSE(p.printer.outside_print);
-    CHECK_FALSE(p.printer.no_remaining_time);
 }
 
 TEST_CASE("A click on the video area toggles play only with the opt-in", "[DeviceManager]")

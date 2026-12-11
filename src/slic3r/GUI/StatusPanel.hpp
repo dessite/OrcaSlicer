@@ -841,10 +841,6 @@ public:
     // reports no slot and the agent opts in (IPrinterAgent::clears_filament_path_without_tray), the one drawn last.
     static std::string unloaded_path_ams(const IPrinterAgent* agent, const std::string& slot_ams_id, const std::string& drawn_ams_id);
 
-    // Whether the Device tab shows the job's remaining and end time from mc_left_time: not while the agent has no
-    // estimate for the job running (MachineObject::no_remaining_time), which would read as "Almost complete".
-    static bool shows_remaining_time(MachineObject* obj);
-
 public:
     StatusPanel(wxWindow *      parent,
                 wxWindowID      id    = wxID_ANY,

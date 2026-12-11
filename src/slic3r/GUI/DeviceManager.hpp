@@ -482,9 +482,6 @@ public:
     // Orca: busy outside a print (the Orca-only orca_outside_print, false when a status leaves it out): the Device
     // tab shows the stage and no job values.
     bool    outside_print { false };
-    // Orca: no estimate of the time left for the job (the Orca-only orca_no_remaining_time, false when a status
-    // leaves it out): the Device tab shows no remaining or end time while the job runs.
-    bool    no_remaining_time { false };
     bool    nozzle_blob_detection_enabled{ false };
     time_t  nozzle_blob_detection_hold_start = 0;
 
@@ -905,8 +902,8 @@ public:
 
     void set_print_state(std::string status);
     void update_print_progress(const nlohmann::json& value);
-    // Reads orca_outside_print and orca_no_remaining_time from a status push.
-    void parse_orca_flags(const nlohmann::json& push);
+    // Reads orca_outside_print from a status push.
+    void parse_outside_print(const nlohmann::json& push);
 
     bool is_connected();
     bool is_connecting();
