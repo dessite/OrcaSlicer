@@ -1,5 +1,7 @@
 #pragma once
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include "libslic3r/CommonDefs.hpp"
@@ -38,6 +40,7 @@ private:
     bool m_restore_last_machine{ false };                       /* see restore_last_machine() */
     std::chrono::steady_clock::time_point m_lan_connect_started; /* the selected LAN machine's last connect */
     std::string selected_machine;                               /* dev_id */
+    std::atomic<std::uint64_t> m_selection_serial{0};           /* see get_selection_serial() */
     std::string local_selected_machine;                         /* dev_id */
     std::map<std::string, MachineObject*> localMachineList;     /* dev_id -> MachineObject*, localMachine SSDP   */
     std::map<std::string, MachineObject*> userMachineList;      /* dev_id -> MachineObject*  cloudMachine of User */
@@ -57,6 +60,9 @@ public:
 
     MachineObject* get_selected_machine();
     bool set_selected_machine(std::string dev_id);
+    // Differs after every change of the selected printer, so something kept from before one can tell even when the same
+    // printer is selected again.
+    std::uint64_t get_selection_serial() const { return m_selection_serial; }
 
     // why: clears stale sidebar sync-status / AMS visuals. Public so the printer-agent
     // swap path can reuse it instead of duplicating the two sidebar calls.

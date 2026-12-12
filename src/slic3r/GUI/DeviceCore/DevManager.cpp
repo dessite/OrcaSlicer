@@ -1257,9 +1257,11 @@ namespace Slic3r
         GUI::wxGetApp().sidebar().load_ams_list(nullptr);
     }
 
-    void DeviceManager::OnSelectedMachineChanged(const std::string& /*pre_dev_id*/,
+    void DeviceManager::OnSelectedMachineChanged(const std::string& pre_dev_id,
                                                  const std::string& new_dev_id)
     {
+        if (pre_dev_id != new_dev_id) // logging out may keep the selection
+            ++m_selection_serial;
         {
             LifecycleEventContext ctx;
             ctx.name = new_dev_id; // empty string is a valid deselection

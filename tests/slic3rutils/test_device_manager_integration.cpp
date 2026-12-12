@@ -771,7 +771,7 @@ TEST_CASE("A job command names the job it was offered for when the agent binds j
 TEST_CASE("A job command offered for a job or printer no longer shown publishes nothing", "[DeviceManager][Printer]")
 {
     const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
-    const std::string changed = GENERATE(as<std::string>{}, "job", "printer", "job ended", "nothing offered");
+    const std::string changed = GENERATE(as<std::string>{}, "job", "printer", "nothing offered");
     CAPTURE(command, changed);
     ConnectedPrinter p("RUNNING");
     p.agent->binds_jobs = true;
@@ -784,8 +784,6 @@ TEST_CASE("A job command offered for a job or printer no longer shown publishes 
     other.job_id_             = "job-A";
     if (changed == "job")
         p.printer.job_id_ = "job-B";
-    else if (changed == "job ended")
-        p.printer.job_id_.clear();
     else if (changed == "nothing offered")
         offered.reset();
     MachineObject& selected = changed == "printer" ? other : p.printer;
@@ -798,6 +796,55 @@ TEST_CASE("A job command offered for a job or printer no longer shown publishes 
     CHECK(send_offered(selected, command, selected.shown_job()) == 0);
     REQUIRE(p.agent->published_message.is_object());
     CHECK(p.agent->published_message.at("print").value("job_id", "?") == selected.job_id_);
+}
+
+TEST_CASE("A job command is not published while the printer shows no job", "[DeviceManager][Printer]")
+{
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    const bool offered_before = GENERATE(true, false);
+    CAPTURE(command, offered_before);
+    ConnectedPrinter p("RUNNING");
+    p.agent->binds_jobs = true;
+    p.printer.job_id_   = offered_before ? "job-A" : "";
+    const auto offered  = p.printer.shown_job();
+    p.printer.job_id_.clear();
+
+    // Neither for the job shown before nor for the empty one shown now.
+    for (const auto& job : {offered, p.printer.shown_job()}) {
+        CHECK_FALSE(p.printer.is_shown_job(job));
+        CHECK(send_offered(p.printer, command, job) != 0);
+    }
+    CHECK(p.agent->published_message.is_null());
+}
+
+TEST_CASE("A confirmation stays void after its printer is selected again", "[DeviceManager][Printer]")
+{
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    const bool binds_jobs     = GENERATE(true, false);
+    CAPTURE(command, binds_jobs);
+    LocalMachine local;
+    REQUIRE(local.object != nullptr);
+    MachineObject& printer  = *local.object;
+    local.agent->binds_jobs = binds_jobs;
+    REQUIRE(local.manager.set_selected_machine(printer.get_dev_id()));
+    printer.job_id_    = "job-A";
+    const auto offered = printer.shown_job();
+    REQUIRE(printer.is_shown_job(offered));
+
+    // The selection goes away and comes back, and the printer still runs job-A.
+    local.manager.clean_user_info();
+    REQUIRE(local.manager.set_selected_machine(printer.get_dev_id()));
+    printer.job_id_ = "job-A";
+    local.agent->published_message = nullptr;
+
+    // An agent that does not bind job commands keeps sending it.
+    CHECK(printer.is_shown_job(offered) == !binds_jobs);
+    CHECK((send_offered(printer, command, offered) == 0) == !binds_jobs);
+    CHECK(local.agent->published_message.is_null() == binds_jobs);
+
+    // Offered after the selection came back, it is sent either way.
+    CHECK(send_offered(printer, command, printer.shown_job()) == 0);
+    CHECK(local.agent->published_message.is_object());
 }
 
 TEST_CASE("A job command is published as before when the agent does not bind job commands", "[DeviceManager][Printer]")

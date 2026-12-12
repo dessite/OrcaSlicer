@@ -413,12 +413,14 @@ in its status messages.
 - `binds_job_commands()`, default `false`. `true` binds a pause, resume or stop to the job the user saw when
   it was offered. The Stop confirmation is not modal, so the print it asks about can end, another can begin or
   another printer can be selected before the user answers, and the buttons are refreshed later than the status
-  they show. `MachineObject::shown_job()` gives the device ID and job ID shown; the Device tab and the
-  calibration page keep it when the job buttons are refreshed and when a confirmation opens, and pass it to the
-  command. `MachineObject::is_shown_job()` compares it with what is shown when the command is given: on a
-  difference nothing is published and the confirmation closes, otherwise the message carries the `job_id`. A
-  command given without a job is not published either, so a caller that does not keep one cannot stop a print by
-  mistake. `false` leaves `shown_job()` empty, and the messages and their timing are those of a Bambu printer.
+  they show. `MachineObject::shown_job()` gives the device ID, the job ID and `DeviceManager`'s selection serial;
+  the Device tab and the calibration pages keep it when they are refreshed, copy it when a confirmation opens and
+  pass it to the command. `MachineObject::is_shown_job()` compares it with what is shown when the command is
+  given: on a difference nothing is published and the confirmation closes, otherwise the message carries the
+  `job_id`. The serial changes with every change of the selected printer, so a confirmation is void for good once
+  another printer was selected, also when the first one is selected again and still runs the same job. A command
+  given without a job, or while the printer shows none, is not published either, so a caller that does not keep
+  the job cannot stop a print by mistake. `false` leaves `shown_job()` empty, and the messages and their timing are those of a Bambu printer.
 - `orca_chamber_temp_display` status key, default absent. `true` shows the chamber temperature, which
   otherwise only X1-series printers show. The key is Orca's own because Bambu firmware may send
   `support_chamber_temp_display`, whose meaning must stay unchanged for Bambu printers.

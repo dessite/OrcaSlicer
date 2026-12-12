@@ -1601,7 +1601,7 @@ std::optional<MachineObject::ShownJob> MachineObject::shown_job() const
     const auto agent = m_agent ? m_agent->get_printer_agent() : nullptr;
     if (!agent || !agent->binds_job_commands())
         return std::nullopt;
-    return ShownJob{get_dev_id(), job_id_};
+    return ShownJob{get_dev_id(), job_id_, m_manager ? m_manager->get_selection_serial() : 0};
 }
 
 int MachineObject::command_task_abort(const std::optional<ShownJob>& offered)

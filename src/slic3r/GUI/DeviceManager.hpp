@@ -789,15 +789,19 @@ public:
     // the confirmation's opening) and pass it to the command.
     struct ShownJob
     {
-        std::string dev_id;
-        std::string job_id;
-        bool operator==(const ShownJob& other) const { return dev_id == other.dev_id && job_id == other.job_id; }
+        std::string   dev_id;
+        std::string   job_id;
+        std::uint64_t selection; // DeviceManager::get_selection_serial()
+        bool operator==(const ShownJob& other) const
+        { return dev_id == other.dev_id && job_id == other.job_id && selection == other.selection; }
     };
     // Empty unless the agent opts in to IPrinterAgent::binds_job_commands().
     std::optional<ShownJob> shown_job() const;
     // Whether a command offered for `offered` still refers to the printer and job shown now. Always true between agents
-    // that do not opt in. For one that does, a command offered for no job refers to none.
-    bool is_shown_job(const std::optional<ShownJob>& offered) const { return offered == shown_job(); }
+    // that do not opt in. For one that does, false once another printer was selected, also after this one is selected
+    // again, and while no job is shown.
+    bool is_shown_job(const std::optional<ShownJob>& offered) const
+    { return offered == shown_job() && (!offered || !offered->job_id.empty()); }
 
     // Pause, resume and stop publish nothing and return an error when is_shown_job(offered) is false.
     int command_task_abort(const std::optional<ShownJob>& offered = std::nullopt);
