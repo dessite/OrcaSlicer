@@ -17,6 +17,7 @@
 #include <wx/event.h>
 #include <string>
 #include <map>
+#include <optional>
 #include "libslic3r/Config.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include <functional>
@@ -93,6 +94,7 @@ public:
 
 protected:
     void on_cali_go_home();
+    void on_go_home_confirmed(wxCommandEvent& event);
 
     // Queues a page as a build step, created hidden and added to the pages sizer.
     void add_page_step(CalibrationWizardPageStep*& step, std::function<CalibrationWizardPage*()> make);
@@ -124,6 +126,8 @@ protected:
     std::vector<CalibrationWizardPageStep*> m_page_steps;
 
     SecondaryCheckDialog *go_home_dialog = nullptr;
+    std::optional<MachineObject::ShownJob> m_shown_job;   // what the pages were last refreshed for
+    std::optional<MachineObject::ShownJob> m_go_home_job; // what go_home_dialog asks about
 };
 
 class PressureAdvanceWizard : public CalibrationWizard {

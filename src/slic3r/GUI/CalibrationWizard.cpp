@@ -11,6 +11,7 @@
 #include <wx/event.h>
 #include <wx/string.h>
 #include <map>
+#include <optional>
 #include "libslic3r/Preset.hpp"
 #include <utility>
 #include "libslic3r/PrintConfig.hpp"
@@ -195,6 +196,7 @@ void CalibrationWizard::show_step(CalibrationWizardPageStep* step)
 void CalibrationWizard::update(MachineObject* obj)
 {
     curr_obj = obj;
+    m_shown_job = obj ? obj->shown_job() : std::nullopt;
 
     /* only update curr step
     if (m_curr_step) {
@@ -513,21 +515,12 @@ void CalibrationWizard::on_cali_go_home()
         double_confirm = true;
     }
     if (obj_cali_mode == m_mode && curr_obj && (curr_obj->is_in_printing() || double_confirm)) {
-        if (go_home_dialog == nullptr)
+        if (go_home_dialog == nullptr) {
             go_home_dialog = new SecondaryCheckDialog(this, wxID_ANY, _L("Confirm"));
+            go_home_dialog->Bind(EVT_SECONDARY_CHECK_CONFIRM, &CalibrationWizard::on_go_home_confirmed, this);
+        }
 
-        go_home_dialog->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this, job = curr_obj->shown_job()](wxCommandEvent &e) {
-            if (curr_obj) {
-                curr_obj->command_task_abort(job);
-            } else {
-                assert(false);
-            }
-            if (!m_page_steps.empty()) {
-                back_preset_info(curr_obj, true);
-                show_step(m_page_steps.front());
-            }
-        });
-
+        m_go_home_job = m_shown_job;
         go_home_dialog->update_text(_L("Are you sure to cancel the current calibration and return to the home page?"));
         go_home_dialog->on_show();
     } else {
@@ -535,6 +528,19 @@ void CalibrationWizard::on_cali_go_home()
             back_preset_info(curr_obj, true, obj_cali_mode == m_mode);
             show_step(m_page_steps.front());
         }
+    }
+}
+
+void CalibrationWizard::on_go_home_confirmed(wxCommandEvent& event)
+{
+    if (curr_obj) {
+        curr_obj->command_task_abort(m_go_home_job);
+    } else {
+        assert(false);
+    }
+    if (!m_page_steps.empty()) {
+        back_preset_info(curr_obj, true);
+        show_step(m_page_steps.front());
     }
 }
 
