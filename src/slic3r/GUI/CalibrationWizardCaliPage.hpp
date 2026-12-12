@@ -28,6 +28,7 @@ public:
     void create_page(wxWindow* parent);
     void on_subtask_pause_resume(wxCommandEvent& event);
     void on_subtask_abort(wxCommandEvent& event);
+    void on_abort_confirmed(wxCommandEvent& event);
     void set_cali_img();
     void update(MachineObject* obj) override;
     void update_subtask(MachineObject* obj);
@@ -52,6 +53,7 @@ protected:
     PrintingTaskPanel*  m_printing_panel { nullptr };
     CaliPagePicture*    m_picture_panel;
     SecondaryCheckDialog* abort_dlg { nullptr };
+    MachineObject*      m_abort_obj { nullptr }; // the printer abort_dlg was first opened for
     std::optional<MachineObject::ShownJob> m_shown_job; // what the job buttons were last refreshed for
     std::optional<MachineObject::ShownJob> m_abort_job; // what abort_dlg asks about
     int                 m_cur_extruder_id{0};

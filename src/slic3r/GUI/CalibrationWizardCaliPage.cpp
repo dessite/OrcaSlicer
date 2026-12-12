@@ -114,17 +114,23 @@ void CalibrationCaliPage::on_subtask_abort(wxCommandEvent& event)
 
     if (abort_dlg == nullptr) {
         abort_dlg = new SecondaryCheckDialog(this->GetParent(), wxID_ANY, _L("Cancel print"));
-        abort_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this, obj](wxCommandEvent& e) {
-            // This handler keeps the printer the dialog was first opened for. A confirmation bound to a job (see
-            // MachineObject::is_shown_job) goes to the selected printer instead, if it still shows that job.
-            DeviceManager* dev     = m_abort_job ? Slic3r::GUI::wxGetApp().getDeviceManager() : nullptr;
-            MachineObject* machine = m_abort_job ? (dev ? dev->get_selected_machine() : nullptr) : obj;
-            if (machine) machine->command_task_abort(m_abort_job);
-            });
+        m_abort_obj = obj;
+        // The dialog is the parent's child and may outlive this page. Bound as a method, not a lambda, wx drops the
+        // handler when the page is destroyed.
+        abort_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, &CalibrationCaliPage::on_abort_confirmed, this);
     }
     m_abort_job = m_shown_job;
     abort_dlg->update_text(_L("Are you sure you want to cancel this print?"));
     abort_dlg->on_show();
+}
+
+void CalibrationCaliPage::on_abort_confirmed(wxCommandEvent& event)
+{
+    // A confirmation bound to a job (MachineObject::is_shown_job) goes to the selected printer, if it still shows that
+    // job; any other goes to the printer the dialog was first opened for.
+    DeviceManager* dev     = m_abort_job ? Slic3r::GUI::wxGetApp().getDeviceManager() : nullptr;
+    MachineObject* machine = m_abort_job ? (dev ? dev->get_selected_machine() : nullptr) : m_abort_obj;
+    if (machine) machine->command_task_abort(m_abort_job);
 }
 
 void CalibrationCaliPage::set_cali_img()
