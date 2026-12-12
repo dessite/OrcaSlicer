@@ -8,6 +8,7 @@
 #include "slic3r/Utils/Http.hpp"
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
+#include "slic3r/Utils/bambu_networking.hpp"
 
 #include "GUI.hpp"
 #include "GUI_App.hpp"
