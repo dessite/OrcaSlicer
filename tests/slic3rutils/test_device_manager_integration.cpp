@@ -110,6 +110,8 @@ public:
     bool clears_filament_path_without_tray() const override
     { return clears_path_without_tray || OrcaPrinterAgent::clears_filament_path_without_tray(); }
 
+    bool binds_job_commands() const override { return binds_jobs || OrcaPrinterAgent::binds_job_commands(); }
+
     int connect_printer(const PrinterConnectionParams& params) override
     {
         connected_ca_file = params.ca_file;
@@ -129,6 +131,7 @@ public:
     bool offers_fan_control = true; // false stands in for an agent without fan control, such as the CC2's
     bool autoplays_camera = false;  // true stands in for an agent that opts in to camera autoplay, such as the CC2
     bool clears_path_without_tray = false; // true stands in for an agent that opts in, such as the CC2
+    bool binds_jobs = false; // true stands in for an agent that opts in, such as the CC2
     int selections{0};
 
 private:
@@ -735,6 +738,114 @@ TEST_CASE("Pause, resume and stop publish the printer's command", "[DeviceManage
     CHECK(sent.value().state == state);
     CHECK(p.agent->published_device == "SERIAL-0123");
     CHECK(p.agent->published_message.at("print").at("command") == published);
+}
+
+namespace {
+
+// Sends pause, resume or stop as the Device tab's buttons do, for the job they were offered for.
+int send_offered(MachineObject& printer, const std::string& command, const std::optional<MachineObject::ShownJob>& offered)
+{
+    return command == "pause"  ? printer.command_task_pause(offered) :
+           command == "resume" ? printer.command_task_resume(offered) :
+                                 printer.command_task_abort(offered);
+}
+
+} // namespace
+
+TEST_CASE("A job command names the job it was offered for when the agent binds job commands", "[DeviceManager][Printer]")
+{
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    CAPTURE(command);
+    ConnectedPrinter p("RUNNING");
+    p.agent->binds_jobs = true;
+    p.printer.job_id_   = "job-A";
+    const auto offered  = p.printer.shown_job();
+
+    CHECK(p.printer.is_shown_job(offered));
+    CHECK(send_offered(p.printer, command, offered) == 0);
+    REQUIRE(p.agent->published_message.is_object());
+    CHECK(p.agent->published_message.at("print").at("command") == command);
+    CHECK(p.agent->published_message.at("print").value("job_id", "") == "job-A");
+}
+
+TEST_CASE("A job command offered for a job or printer no longer shown publishes nothing", "[DeviceManager][Printer]")
+{
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    const std::string changed = GENERATE(as<std::string>{}, "job", "printer", "job ended", "nothing offered");
+    CAPTURE(command, changed);
+    ConnectedPrinter p("RUNNING");
+    p.agent->binds_jobs = true;
+    p.printer.job_id_   = "job-A";
+    // What the Stop confirmation keeps when it opens, and the Pause button when it is refreshed.
+    auto offered = p.printer.shown_job();
+
+    MachineObject other{&p.manager, &p.network, "Other printer", "SERIAL-4567", "192.0.2.11"};
+    other.dev_connection_type = "lan";
+    other.job_id_             = "job-A";
+    if (changed == "job")
+        p.printer.job_id_ = "job-B";
+    else if (changed == "job ended")
+        p.printer.job_id_.clear();
+    else if (changed == "nothing offered")
+        offered.reset();
+    MachineObject& selected = changed == "printer" ? other : p.printer;
+
+    CHECK_FALSE(selected.is_shown_job(offered));
+    CHECK(send_offered(selected, command, offered) != 0);
+    CHECK(p.agent->published_message.is_null());
+
+    // Offered again for what is shown now, it is sent.
+    CHECK(send_offered(selected, command, selected.shown_job()) == 0);
+    REQUIRE(p.agent->published_message.is_object());
+    CHECK(p.agent->published_message.at("print").value("job_id", "?") == selected.job_id_);
+}
+
+TEST_CASE("A job command is published as before when the agent does not bind job commands", "[DeviceManager][Printer]")
+{
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    CAPTURE(command);
+    CHECK_FALSE(BBLPrinterAgent().binds_job_commands());
+    CHECK_FALSE(OrcaPrinterAgent("").binds_job_commands());
+    ConnectedPrinter p("RUNNING");
+    p.printer.job_id_  = "job-A";
+    const auto offered = p.printer.shown_job();
+    CHECK_FALSE(offered.has_value());
+    // Another job begins while the confirmation is open: the command still goes out, without a job.
+    p.printer.job_id_ = "job-B";
+
+    const std::string sequence_id = std::to_string(MachineObject::m_sequence_id);
+    CHECK(send_offered(p.printer, command, offered) == 0);
+    CHECK(p.agent->published_message == json{{"print", {{"command", command}, {"param", ""}, {"sequence_id", sequence_id}}}});
+}
+
+TEST_CASE("A confirmation does not carry over to a printer of another agent", "[DeviceManager][Printer]")
+{
+    const bool bound_first = GENERATE(true, false);
+    CAPTURE(bound_first);
+    ConnectedPrinter p("RUNNING");
+    p.printer.job_id_   = "job-A";
+    p.agent->binds_jobs = bound_first;
+    const auto offered  = p.printer.shown_job();
+    p.agent->binds_jobs = !bound_first;
+
+    CHECK(p.printer.command_task_abort(offered) != 0);
+    CHECK(p.agent->published_message.is_null());
+}
+
+TEST_CASE("A job command sent by the operations names the job shown", "[DeviceManager][Printer]")
+{
+    using GUI::Ops::JobCommand;
+    const auto [state, command] = GENERATE(table<std::string, JobCommand>({
+        {"RUNNING", JobCommand::Pause},
+        {"PAUSE", JobCommand::Resume},
+        {"RUNNING", JobCommand::Stop},
+    }));
+    CAPTURE(state);
+    ConnectedPrinter p(state);
+    p.agent->binds_jobs = true;
+    p.printer.job_id_   = "job-A";
+    REQUIRE(GUI::Ops::send_job_command(&p.printer, command));
+    CHECK(p.agent->published_message.at("print").value("job_id", "") == "job-A");
 }
 
 TEST_CASE("A job command the printer did not take is not reported sent", "[DeviceManager][Printer]")

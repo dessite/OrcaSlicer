@@ -210,9 +210,10 @@ Outcome<JobCommandSent> send_job_command(MachineObject* printer, JobCommand comm
     if (std::optional<Refusal> refusal = job_command_refusal(printer, command))
         return *refusal;
     JobCommandSent sent{printer->get_dev_name(), printer->print_status};
-    const int published = command == JobCommand::Pause  ? printer->command_task_pause() :
-                          command == JobCommand::Resume ? printer->command_task_resume() :
-                                                          printer->command_task_abort();
+    const auto job      = printer->shown_job();
+    const int published = command == JobCommand::Pause  ? printer->command_task_pause(job) :
+                          command == JobCommand::Resume ? printer->command_task_resume(job) :
+                                                          printer->command_task_abort(job);
     if (published != 0)
         return job_command_failure(published);
     return sent;

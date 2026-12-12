@@ -1595,12 +1595,22 @@ int MachineObject::command_task_partskip(std::vector<int> part_ids)
     return this->publish_json(j, 1);
 }
 
-int MachineObject::command_task_abort()
+std::optional<MachineObject::ShownJob> MachineObject::shown_job() const
+{
+    const auto agent = m_agent ? m_agent->get_printer_agent() : nullptr;
+    if (!agent || !agent->binds_job_commands())
+        return std::nullopt;
+    return ShownJob{get_dev_id(), job_id_};
+}
+
+int MachineObject::command_task_abort(const std::optional<ShownJob>& offered)
 {
     BOOST_LOG_TRIVIAL(trace) << "command_task_abort: ";
+    if (!is_shown_job(offered)) return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
     json j;
     j["print"]["command"] = "stop";
     j["print"]["param"] = "";
+    if (offered) j["print"]["job_id"] = offered->job_id;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
     return this->publish_json(j, 1);
@@ -1618,23 +1628,27 @@ int MachineObject::command_task_cancel(std::string job_id)
     return this->publish_json(j, 1);
 }
 
-int MachineObject::command_task_pause()
+int MachineObject::command_task_pause(const std::optional<ShownJob>& offered)
 {
+    if (!is_shown_job(offered)) return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
     json j;
     j["print"]["command"] = "pause";
     j["print"]["param"] = "";
+    if (offered) j["print"]["job_id"] = offered->job_id;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
     return this->publish_json(j, 1);
 }
 
-int MachineObject::command_task_resume()
+int MachineObject::command_task_resume(const std::optional<ShownJob>& offered)
 {
+    if (!is_shown_job(offered)) return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
     if(check_resume_condition()) return 0;
 
     json j;
     j["print"]["command"] = "resume";
     j["print"]["param"] = "";
+    if (offered) j["print"]["job_id"] = offered->job_id;
     j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
 
     return this->publish_json(j, 1);

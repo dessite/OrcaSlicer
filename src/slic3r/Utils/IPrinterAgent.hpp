@@ -504,6 +504,12 @@ public:
     // toolhead nor filament in it, as a printer whose unload ends in one status does; otherwise the path stays drawn.
     virtual bool clears_filament_path_without_tray() const { return false; }
 
+    // Whether a pause, resume or stop must be for the job the user saw when it was offered: MachineObject then publishes
+    // it with that job's id, and not at all once another printer or job is shown. Without this a confirmation left open
+    // while one print ends and the next begins stops the next one. An opt-in, so that the other agents' printers get
+    // the same messages at the same time as before.
+    virtual bool binds_job_commands() const { return false; }
+
     // Path to an optional printer picture image file for the Update page.
     virtual std::optional<std::string> display_picture() const { return std::nullopt; }
 };

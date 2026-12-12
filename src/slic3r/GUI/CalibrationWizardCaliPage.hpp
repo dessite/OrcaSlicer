@@ -4,6 +4,7 @@
 #include "CalibrationWizardPage.hpp"
 #include "StatusPanel.hpp"
 #include "libslic3r/calib.hpp"
+#include <optional>
 #include <wx/event.h>
 #include <wx/gdicmn.h>
 #include "slic3r/GUI/DeviceManager.hpp"
@@ -51,6 +52,8 @@ protected:
     PrintingTaskPanel*  m_printing_panel { nullptr };
     CaliPagePicture*    m_picture_panel;
     SecondaryCheckDialog* abort_dlg { nullptr };
+    std::optional<MachineObject::ShownJob> m_shown_job; // what the job buttons were last refreshed for
+    std::optional<MachineObject::ShownJob> m_abort_job; // what abort_dlg asks about
     int                 m_cur_extruder_id{0};
 };
 

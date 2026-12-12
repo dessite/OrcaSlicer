@@ -2856,11 +2856,11 @@ void StatusPanel::on_subtask_pause_resume(wxCommandEvent &event)
     if (obj) {
         if (obj->can_resume()) {
             BOOST_LOG_TRIVIAL(info) << "monitor: resume current print task dev_id =" << obj->get_dev_id();
-            obj->command_task_resume();
+            obj->command_task_resume(m_shown_job);
         }
         else {
             BOOST_LOG_TRIVIAL(info) << "monitor: pause current print task dev_id =" << obj->get_dev_id();
-            obj->command_task_pause();
+            obj->command_task_pause(m_shown_job);
         }
     }
 }
@@ -2872,10 +2872,13 @@ void StatusPanel::on_subtask_abort(wxCommandEvent &event)
         abort_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this](wxCommandEvent &e) {
             if (obj) {
                 BOOST_LOG_TRIVIAL(info) << "monitor: stop current print task dev_id =" << obj->get_dev_id();
-                obj->command_task_abort();
+                // The dialog is not modal: by now another printer may be selected or another job run, and then nothing
+                // is sent (MachineObject::is_shown_job).
+                obj->command_task_abort(m_abort_job);
             }
         });
     }
+    m_abort_job = m_shown_job;
     abort_dlg->update_text(_L("Are you sure you want to stop this print?"));
     abort_dlg->m_button_cancel->SetLabel(_L("No"));
     abort_dlg->m_button_ok->SetLabel(_L("Yes"));
@@ -2979,6 +2982,7 @@ void StatusPanel::update(MachineObject *obj)
 
     //m_project_task_panel->Freeze();
     update_subtask(obj);
+    m_shown_job = obj->shown_job();
     //m_project_task_panel->Thaw();
 
 #if !BBL_RELEASE_TO_PUBLIC

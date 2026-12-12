@@ -100,9 +100,9 @@ void CalibrationCaliPage::on_subtask_pause_resume(wxCommandEvent& event)
     if (!obj) return;
 
     if (obj->can_resume())
-        obj->command_task_resume();
+        obj->command_task_resume(m_shown_job);
     else
-        obj->command_task_pause();
+        obj->command_task_pause(m_shown_job);
 }
 
 void CalibrationCaliPage::on_subtask_abort(wxCommandEvent& event)
@@ -114,10 +114,15 @@ void CalibrationCaliPage::on_subtask_abort(wxCommandEvent& event)
 
     if (abort_dlg == nullptr) {
         abort_dlg = new SecondaryCheckDialog(this->GetParent(), wxID_ANY, _L("Cancel print"));
-        abort_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [obj](wxCommandEvent& e) {
-            if (obj) obj->command_task_abort();
+        abort_dlg->Bind(EVT_SECONDARY_CHECK_CONFIRM, [this, obj](wxCommandEvent& e) {
+            // This handler keeps the printer the dialog was first opened for. A confirmation bound to a job (see
+            // MachineObject::is_shown_job) goes to the selected printer instead, if it still shows that job.
+            DeviceManager* dev     = m_abort_job ? Slic3r::GUI::wxGetApp().getDeviceManager() : nullptr;
+            MachineObject* machine = m_abort_job ? (dev ? dev->get_selected_machine() : nullptr) : obj;
+            if (machine) machine->command_task_abort(m_abort_job);
             });
     }
+    m_abort_job = m_shown_job;
     abort_dlg->update_text(_L("Are you sure you want to cancel this print?"));
     abort_dlg->on_show();
 }
@@ -324,6 +329,7 @@ void CalibrationCaliPage::update(MachineObject* obj)
 void CalibrationCaliPage::update_subtask(MachineObject* obj)
 {
     if (!obj) return;
+    m_shown_job = obj->shown_job();
 
     if (obj->is_support_layer_num) {
         m_printing_panel->update_layers_num(true);

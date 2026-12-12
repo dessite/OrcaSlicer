@@ -785,12 +785,27 @@ public:
     int command_auto_leveling();
     int command_go_home();
 
-    int command_task_abort();
+    // The printer and job a pause, resume or stop is offered for. Take it where the job is shown (the button's refresh,
+    // the confirmation's opening) and pass it to the command.
+    struct ShownJob
+    {
+        std::string dev_id;
+        std::string job_id;
+        bool operator==(const ShownJob& other) const { return dev_id == other.dev_id && job_id == other.job_id; }
+    };
+    // Empty unless the agent opts in to IPrinterAgent::binds_job_commands().
+    std::optional<ShownJob> shown_job() const;
+    // Whether a command offered for `offered` still refers to the printer and job shown now. Always true between agents
+    // that do not opt in. For one that does, a command offered for no job refers to none.
+    bool is_shown_job(const std::optional<ShownJob>& offered) const { return offered == shown_job(); }
+
+    // Pause, resume and stop publish nothing and return an error when is_shown_job(offered) is false.
+    int command_task_abort(const std::optional<ShownJob>& offered = std::nullopt);
     /* cancelled the job_id */
     int command_task_partskip(std::vector<int> part_ids);
     int command_task_cancel(std::string job_id);
-    int command_task_pause();
-    int command_task_resume();
+    int command_task_pause(const std::optional<ShownJob>& offered = std::nullopt);
+    int command_task_resume(const std::optional<ShownJob>& offered = std::nullopt);
     int command_hms_idle_ignore(const std::string &error_str, int type);
     int command_hms_resume(const std::string& error_str, const std::string& job_id);
     int command_hms_ignore(const std::string& error_str, const std::string& job_id);

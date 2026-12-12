@@ -677,6 +677,8 @@ protected:
 
     DeviceErrorDialog* m_print_error_dlg = nullptr;
     SecondaryCheckDialog* abort_dlg = nullptr;
+    std::optional<MachineObject::ShownJob> m_shown_job; // what the job buttons were last refreshed for
+    std::optional<MachineObject::ShownJob> m_abort_job; // what abort_dlg asks about
     SecondaryCheckDialog* con_load_dlg = nullptr;
     MessageDialog *       ctrl_e_hint_dlg             = nullptr;
 
