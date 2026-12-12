@@ -1452,6 +1452,14 @@ struct AgentRig
     bool connected() { return pump([&] { return !connects.empty() && !messages.empty() && gui->size() == 0; }); }
     int send(const nlohmann::json& envelope, const std::string& dev_id = agent_dev_id)
     { return agent->send_message_to_printer(dev_id, envelope.dump(), 1, 0); }
+    // Pause, resume or stop as the GUI sends it: for the job of the last status it applied.
+    nlohmann::json job_command(const std::string& command) const
+    {
+        auto envelope         = print_command(command);
+        const auto shown      = std::find_if(messages.rbegin(), messages.rend(), [](const nlohmann::json& m) { return m.contains("print"); });
+        envelope["print"]["job_id"] = shown == messages.rend() ? "" : shown->at("print").value("job_id", "");
+        return envelope;
+    }
     // The session has no live generation: a pushall then fails without a status to deliver.
     bool session_down() { return send({{"pushing", {{"command", "pushall"}}}}) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED; }
     // Waits until the session has applied a delta the GUI has not been shown yet.
@@ -1500,7 +1508,7 @@ TEST_CASE("With the flag off no session starts", "[ElegooCC2PrinterAgent]")
     CHECK(rig.http.requests().empty());
     CHECK(rig.printer->connections == 0);
     CHECK(rig.connects.empty());
-    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    CHECK(rig.send(rig.job_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
 }
 
@@ -1559,7 +1567,7 @@ TEST_CASE("Pause sends 1021 for the current job and is dropped when the job chan
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(until([&] { return rig.printer->count(1021) == 1; }));
     rig.settle();
     CHECK(rig.notes.empty());
@@ -1568,7 +1576,7 @@ TEST_CASE("Pause sends 1021 for the current job and is dropped when the job chan
     const auto queued = rig.gui->size();
     rig.printer->push_delta({{"print_status", {{"uuid", "job-B"}}}});
     REQUIRE(until([&] { return rig.gui->size() > queued; }));
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return !rig.notes.empty(); }));
     rig.settle();
 
@@ -1586,7 +1594,7 @@ TEST_CASE("A failed pause shows one notification", "[ElegooCC2PrinterAgent]")
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return !rig.notes.empty(); }));
     rig.settle();
 
@@ -1603,7 +1611,7 @@ TEST_CASE("Resume and stop send 1023 and 1022", "[ElegooCC2PrinterAgent]")
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
 
-    CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("resume")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
     until([&] { return rig.printer->count(1023) == 1 && rig.printer->count(1022) == 1; });
     CHECK(rig.printer->count(1023) == 1);
@@ -1622,7 +1630,7 @@ TEST_CASE("An unanswered pause reports that the printer did not answer in time",
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return !rig.notes.empty(); }));
     rig.settle();
 
@@ -1639,9 +1647,9 @@ TEST_CASE("A second pause while the first waits for its answer is ignored", "[El
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     REQUIRE(until([&] { return rig.printer->count(1021) == 1; }));
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return !rig.notes.empty(); }));
     rig.settle();
 
@@ -2058,7 +2066,7 @@ TEST_CASE("Turning the flag off shuts the session down at the next check", "[Ele
     const unsigned reads = *rig.flag_reads;
     rig.settle();
     CHECK(*rig.flag_reads == reads);
-    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    CHECK(rig.send(rig.job_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
 }
 
@@ -2106,8 +2114,8 @@ TEST_CASE("Job commands for a print an activity ended write nothing", "[ElegooCC
     // has not applied it yet, so its buttons still name job-A.
     rig.hidden_delta({{"machine_status", {{"status", 3}}}});
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
-    CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("resume")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return rig.notes.size() == 3; }));
     rig.settle();
@@ -2132,8 +2140,8 @@ TEST_CASE("Job commands for a print whose activity is ending write nothing", "[E
     rig.hidden_delta({{"machine_status", {{"sub_status", 1157}}}});
     rig.hidden_delta({{"machine_status", {{"status", 1}}}});
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
-    CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("resume")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return rig.notes.size() == 3; }));
     rig.settle();
@@ -2145,8 +2153,8 @@ TEST_CASE("Job commands for a print whose activity is ending write nothing", "[E
 
     // The load ends with its own sub status: job-A still runs nothing.
     rig.hidden_delta({{"machine_status", {{"sub_status", 0}}}});
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
-    CHECK(rig.send(print_command("resume")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("resume")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return rig.notes.size() == 6; }));
     rig.settle();
@@ -2198,7 +2206,7 @@ TEST_CASE("A pause targets the job of the last status the GUI received", "[Elego
     rig.hidden_delta({{"print_status", {{"uuid", "job-B"}}}});
     rig.settle();
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return !rig.notes.empty(); }));
     rig.settle();
 
@@ -2225,8 +2233,8 @@ TEST_CASE("A command targets the job the GUI has applied, not one still queued f
     rig.gui->run();
     REQUIRE(rig.messages.back().at("print").at("job_id") == "job-A");
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
-    CHECK(rig.send(print_command("stop")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("stop")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return rig.notes.size() == 2; }));
     rig.settle();
     CHECK(rig.printer->count(1021) == 0);
@@ -2238,7 +2246,7 @@ TEST_CASE("A command targets the job the GUI has applied, not one still queued f
 
     // Both queued calls have run: the GUI shows job B, and the command targets it.
     REQUIRE(rig.messages.back().at("print").at("job_id") == "job-B");
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return rig.printer->count(1021) == 1; }));
     rig.finish();
 }
@@ -2256,7 +2264,7 @@ TEST_CASE("While a delta gap is repaired a pause is not sent", "[ElegooCC2Printe
     rig.printer->push_delta({{"heater_bed", {{"temperature", 41}}}});
     REQUIRE(until([&] { return rig.printer->full_held.load(); }));
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return !rig.notes.empty(); }));
     // The repairing status is recognisable by its bed temperature; it reaches the GUI once the session applied it.
     rig.printer->locked([](FakePrinter& p) { return p.full["heater_bed"] = {{"temperature", 55}}; });
@@ -2267,7 +2275,7 @@ TEST_CASE("While a delta gap is repaired a pause is not sent", "[ElegooCC2Printe
     CHECK(rig.notes[0].second == pause_failed);
 
     // Once the repair is applied the pause is sent.
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(until([&] { return rig.printer->count(1021) == 1; }));
     rig.finish();
 }
@@ -2300,7 +2308,7 @@ TEST_CASE("A malformed answer to a job command shows the command's own message",
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
 
-    CHECK(rig.send(print_command(command)) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command(command)) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return !rig.notes.empty(); }));
     rig.settle();
 
@@ -2320,16 +2328,16 @@ TEST_CASE("A pause for a new job is sent while the pause for the old one waits",
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     REQUIRE(until([&] { return rig.printer->count(1021) == 1; }));
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS); // job-A again: still waiting
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS); // job-A again: still waiting
     rig.printer->push_delta({{"print_status", {{"uuid", "job-B"}}}});
     // Shown once the GUI work queued with the status has run.
     rig.pump([&] { return rig.messages.back().at("print").value("job_id", "") == "job-B" && rig.gui->size() == 0; });
     REQUIRE(rig.messages.back().at("print").value("job_id", "") == "job-B");
     REQUIRE(rig.gui->size() == 0);
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     CHECK(until([&] { return rig.printer->count(1021) == 2; }));
     rig.settle();
     CHECK(rig.printer->count(1021) == 2);
@@ -2345,7 +2353,7 @@ TEST_CASE("A supported command without a live session fails and an unknown one i
     REQUIRE(until([&] { return rig.printer->connections == 1; }));
     rig.settle();
 
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
     CHECK(rig.send(nlohmann::json{{"info", {{"command", "get_version"}}}}) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
     CHECK(rig.send(print_command("gcode_line", "M140 S60")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
@@ -2371,7 +2379,7 @@ TEST_CASE("Turning the flag off then syncing filaments only closes the session i
     // in the application check, where a CC2 preset exists.
     CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
     CHECK(log.count("session closed before the filament read") == 1);
-    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    CHECK(rig.send(rig.job_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
 }
 
@@ -2392,7 +2400,7 @@ TEST_CASE("Another model fails with its neutral reason and no retry", "[ElegooCC
     const unsigned reads = *rig.flag_reads;
     rig.settle();
     CHECK(*rig.flag_reads == reads);
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
     rig.finish();
 }
 
@@ -2490,7 +2498,7 @@ TEST_CASE("Connecting without a CC2 preset for the printer starts nothing", "[El
     CHECK(rig.http.requests().empty());
     CHECK(rig.connects.empty());
     CHECK(*rig.flag_reads == 1);
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
     rig.finish();
 }
 
@@ -2534,7 +2542,7 @@ TEST_CASE("Destroying the agent with a pause in flight ends it without a notific
     AgentRig rig(printer);
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_SUCCESS);
     REQUIRE(until([&] { return rig.printer->count(1021) == 1; }));
 
     const auto start = Clock::now();
@@ -2559,14 +2567,14 @@ TEST_CASE("Without a session to close the first flag-off sync takes the PR-1 pat
         rig.tokens.clear(); // no CC2 preset: nothing starts
         REQUIRE_FALSE(rig.connect());
     }
-    CHECK(rig.send(print_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    CHECK(rig.send(rig.job_command("pause")) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
 
     *rig.flag = false;
     LogCapture log;
     CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
     CHECK(log.count("session closed before the filament read") == 0);
     // The last flag read said off, so commands answer as in PR-1.
-    CHECK(rig.send(print_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+    CHECK(rig.send(rig.job_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
 }
 
@@ -3881,3 +3889,56 @@ TEST_CASE("Another CC2 at the address that refuses the registration shows no cam
     CHECK_FALSE(rig.agent->get_camera_url().empty());
     rig.finish();
 }
+
+TEST_CASE("A stop confirmed for a print that ended does not stop the next print", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    REQUIRE(rig.messages.back().at("print").at("job_id") == "job-A");
+    // A stop meant for job-A that does not say so, as MachineObject sends it for an agent that does not bind commands.
+    const auto confirmed = print_command("stop");
+
+    rig.hidden_delta({{"machine_status", {{"sub_status", 2077}}}});
+    rig.hidden_delta({{"print_status", {{"uuid", ""}, {"filename", ""}}}});
+    rig.hidden_delta({{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"print_status", {{"state", "complete"}}}});
+    rig.hidden_delta(printer_status(2, 2075, "job-B", "b.gcode"));
+    rig.settle();
+    REQUIRE(rig.messages.back().at("print").at("job_id") == "job-B");
+
+    rig.send(confirmed);
+    rig.settle();
+    CHECK(rig.printer->count(1022) == 0);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == "The printer did not stop the print.");
+
+    // A stop for the print now shown is sent.
+    rig.send(rig.job_command("stop"));
+    CHECK(rig.pump([&] { return rig.printer->count(1022) == 1; }));
+    rig.finish();
+}
+
+TEST_CASE("A job command without a valid job id is refused", "[ElegooCC2PrinterAgent]")
+{
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    const auto job_id         = GENERATE(std::optional<nlohmann::json>(), std::optional<nlohmann::json>(7),
+                                         std::optional<nlohmann::json>(nlohmann::json(nullptr)), std::optional<nlohmann::json>(""));
+    CAPTURE(command, job_id ? job_id->dump() : "missing");
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    auto envelope = print_command(command);
+    if (job_id)
+        envelope["print"]["job_id"] = *job_id;
+    rig.send(envelope);
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+    CHECK(rig.printer->count(1021) + rig.printer->count(1022) + rig.printer->count(1023) == 0);
+    CHECK(rig.notes.size() == 1);
+    rig.finish();
+}
+
+TEST_CASE("The CC2 agent binds job commands to the job shown", "[ElegooCC2PrinterAgent]")
+{ CHECK(ElegooCC2PrinterAgent("").binds_job_commands()); }

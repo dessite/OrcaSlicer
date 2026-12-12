@@ -325,13 +325,15 @@ The end of a manual filament change reads the CANVAS only within the run that re
 its nozzle heating (1045, 1066) is one of its steps, so a load or unload, from the printer's panel outside a print
 too, reads the CANVAS once, at its end.
 
-**Commands.** Pause, resume and stop become 1021, 1023 and 1022 for the job the user sees: the agent
-records the job of a status only in a GUI call queued after the one in which the GUI applies that status,
-so a command issued before the GUI shows a new job still names the old one. The session sends a command
-only while its generation and that job are still the printer's and the job's run lasts (preparing,
+**Commands.** Pause, resume and stop become 1021, 1023 and 1022. Those methods name no job, so the printer
+would apply a late one to whatever it runs by then; the agent therefore opts in to `binds_job_commands()` (see
+Shared opt-ins) and sends a command only for the job its envelope names. An envelope without a `job_id`, or with
+one that is empty or not a string, is refused: the agent never fills in the job that happens to run. The session
+sends a command only while its generation and that job are still the printer's and the job's run lasts (preparing,
 printing or paused), checked under the state mutex where the request is queued: the printer still names
 a job after its run ended, finished, failed or followed by an activity outside a print, and a command for
-it is refused like one for another job, and the same command for the same job is not sent again while it waits for an answer.
+it is refused like one for another job. The same command for the same job is not sent again while it waits for an
+answer.
 The command is not awaited on the GUI thread; a refusal, a malformed answer or no answer becomes a
 notification the agent raises itself through `GUI_App::push_notification`, since the Bambu command path
 has no channel back for a command that was accepted and then failed. Every other command envelope
@@ -408,6 +410,15 @@ in its status messages.
 - `clears_filament_path_without_tray()`, default `false`. The AMS view clears a filament path only for the
   AMS a status names, so a printer that reports no tray (`tray_now` 255) and no filament in the same
   status would leave the path of the unloaded slot drawn. `true` clears the path drawn last in that case.
+- `binds_job_commands()`, default `false`. `true` binds a pause, resume or stop to the job the user saw when
+  it was offered. The Stop confirmation is not modal, so the print it asks about can end, another can begin or
+  another printer can be selected before the user answers, and the buttons are refreshed later than the status
+  they show. `MachineObject::shown_job()` gives the device ID and job ID shown; the Device tab and the
+  calibration page keep it when the job buttons are refreshed and when a confirmation opens, and pass it to the
+  command. `MachineObject::is_shown_job()` compares it with what is shown when the command is given: on a
+  difference nothing is published and the confirmation closes, otherwise the message carries the `job_id`. A
+  command given without a job is not published either, so a caller that does not keep one cannot stop a print by
+  mistake. `false` leaves `shown_job()` empty, and the messages and their timing are those of a Bambu printer.
 - `orca_chamber_temp_display` status key, default absent. `true` shows the chamber temperature, which
   otherwise only X1-series printers show. The key is Orca's own because Bambu firmware may send
   `support_chamber_temp_display`, whose meaning must stay unchanged for Bambu printers.

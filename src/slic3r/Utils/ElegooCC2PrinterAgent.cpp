@@ -593,7 +593,7 @@ std::string upload_failed() { return _u8L("The upload to the printer failed. Che
 std::chrono::milliseconds remaining(Clock::time_point deadline)
 { return std::max(std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()), std::chrono::milliseconds(0)); }
 
-// The job a pause, resume or stop envelope names, if any (MachineObject::command_task_cancel sends one).
+// The job a pause, resume or stop envelope names; empty when it names none or not as a string.
 std::string envelope_job_id(const std::string& json_str)
 {
     const nlohmann::json doc = nlohmann::json::parse(json_str, nullptr, false);
@@ -649,7 +649,6 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     std::uint64_t attempt = 0;
     std::shared_ptr<ElegooCC2Session> session;
     bool pushing = true;
-    std::string shown_job; // the job of the last status the GUI received: the job a pause, resume or stop is meant for
     // The CANVAS units of the last filament read at use_printer_agents on that returned true: what the print dialog
     // mapped from. A Print takes it when it begins.
     std::optional<std::vector<CanvasUnit>> dialog_canvas;
@@ -843,18 +842,6 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             device   = dev_id;
         }
         callback(device, message.dump());
-        // The job a pause, resume or stop is meant for is the one the user sees. The GUI applies the status in a call
-        // it queues, so the job changes in a call queued after that one, never before the GUI shows it.
-        const auto print = message.find("print");
-        if (print == message.end() || !print->is_object())
-            return;
-        post([weak = weak_from_this(), id, gen, job = read_string(*print, "job_id").value_or("")] {
-            const auto self = weak.lock();
-            if (!self || !self->current(id, gen))
-                return;
-            std::lock_guard<std::mutex> lock(self->mutex);
-            self->shown_job = job;
-        });
     }
 
     // GUI thread. A CANVAS read the session made on its own (after a reconnect or a filament change) updates the slots;
@@ -912,20 +899,18 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         notify(find_machine(app, device), message);
     }
 
-    // GUI thread. Sends pause (1021), resume (1023) or stop (1022) for the job without waiting for the answer;
-    // the session sends it only while that job and generation are still the printer's.
+    // GUI thread. Sends pause (1021), resume (1023) or stop (1022) for the job the GUI named, without waiting for the
+    // answer; the session sends it only while that job and generation are still the printer's, so one for no job never.
     void job_command(const std::shared_ptr<ElegooCC2Session>& live,
                      std::uint64_t id,
                      std::uint64_t gen,
                      const std::string& command,
-                     const std::string& named_job)
+                     const std::string& job)
     {
         const int method = command == "pause" ? 1021 : command == "resume" ? 1023 : 1022;
-        std::string job;
         std::vector<std::future<void>> finished;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            job = named_job.empty() ? shown_job : named_job;
             if (!commands_in_flight.emplace(command, job, gen).second)
                 return; // the same command for the same job is still waiting for its answer
             const auto done = std::partition(commands.begin(), commands.end(), [](const std::future<void>& task) {
@@ -1556,7 +1541,6 @@ int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params
         m_shared->token_refreshed = false;
         m_shared->full_notified   = false;
         m_shared->pushing         = true;
-        m_shared->shown_job.clear();
     }
     m_shared->start(*target, std::move(confirmed_sn));
     m_shared->start_timer();
