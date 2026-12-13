@@ -251,9 +251,13 @@ struct Connection
     void complete(std::uint64_t id, Call call, const json* result, std::exception_ptr error, Events& events)
     {
         // An overtaken answer neither replaces the model nor reaches the caller nor ends the repair of a gap: the session
-        // reads again, within the time the first read had.
-        if (!error && call.overtaken)
-            return request(call.method, {}, call.deadline, call.purpose, std::move(call.promise));
+        // reads again, within the time the first read had. Not a job's CANVAS read: the read that overtook it, or the one
+        // that follows a gap, brings the tray, and a later job has a read of its own.
+        if (!error && call.overtaken) {
+            if (call.purpose != Purpose::JobCanvas)
+                request(call.method, {}, call.deadline, call.purpose, std::move(call.promise));
+            return;
+        }
         json merged;
         if (call.method == 1002) {
             if (call.purpose == Purpose::FullStatus)
@@ -288,16 +292,19 @@ struct Connection
                 std::vector<Agent::CanvasUnit> units;
                 const auto parsed = Agent::parse_canvas_info(*result, units);
                 if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas) {
-                    overtake(2005, id);
                     merged = *result;
                     merged["canvas_info"].update(call.canvas); // the deltas since the read are newer
                     result = &merged;
                     canvas = merged;
                 }
             }
-            if (call.purpose == Purpose::JobCanvas) {
-                // Only while the run it was sent for still needs its tray; otherwise it changes nothing.
-                if (!canvas.is_null() && status.apply_job_canvas(canvas.at("canvas_info"), call.run))
+            // A job's read counts only while the run it was sent for still needs its tray; otherwise it changes nothing.
+            const bool job_read = call.purpose == Purpose::JobCanvas;
+            const bool applied  = !canvas.is_null() && (!job_read || status.apply_job_canvas(canvas.at("canvas_info"), call.run));
+            if (applied)
+                overtake(2005, id);
+            if (job_read) {
+                if (applied)
                     events.canvas = std::move(canvas);
             } else {
                 // A failed initial read leaves what the deltas brought since the connection began, which is newer.

@@ -286,11 +286,11 @@ What the printer answers to a request sent after the delta is newer. A full stat
 changes the job (status, sub status, uuid, state, file name) therefore counts for nothing, and the same holds
 for a full status or a CANVAS answer (2005) requested before a gap was found or before a read already
 answered. The session reads again within the time limit of the overtaken read, so a caller gets either an
-answer that the model has taken or a timeout. While a gap in the deltas is being repaired the model may miss a
-change of job, so no guarded command is sent and no Print or Send decides on the status until a full status
-newer than every such change arrives; the Device tab keeps showing the last status meanwhile. When the time
-limit of the repair passes, the session reconnects. A full status answer without a valid
-`machine_status.status` fails the read that asked for it.
+answer that the model has taken or a timeout; only a run's own CANVAS read for its tray is not repeated. While
+a gap in the deltas is being repaired the model may miss a change of job, so no guarded command is sent and no
+Print or Send decides on the status until a full status newer than every such change arrives; the Device tab
+keeps showing the last status meanwhile. When the time limit of the repair passes, the session reconnects. A
+full status answer without a valid `machine_status.status` fails the read that asked for it.
 
 **Activities outside a print.** Filament loading (status 3) and unloading (4) from the printer's panel, bed
 leveling (5), PID calibration (6), the resonance test (7), the self-check (8), a firmware update (9), homing (10),

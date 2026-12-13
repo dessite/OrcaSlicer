@@ -87,6 +87,7 @@ struct Options
     // what the printer reported at connect: jobA printing, and canvas_tray.
     unsigned late_full = 0, late_canvas = 0;
     bool gap_before_late = false; // that reply comes in its turn instead, right after a delta that reveals a gap
+    bool new_job_before_late = false; // jobC prepares (2/1045) just before that reply
     bool short_session_reply     = false; // the first full status reply follows one to the CANVAS request of a short session
     bool old_reply_on_reconnect  = false; // the second connection first gets the first one's full status reply, showing jobOld
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
@@ -434,8 +435,12 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
                 }
                 publish(peer, client + "api_response", reply);
-                if (const auto late = late_replies.extract(method); !late.empty())
+                if (const auto late = late_replies.extract(method); !late.empty()) {
+                    if (options.new_job_before_late)
+                        delta(++delta_id,
+                              {{"machine_status", {{"status", 2}, {"sub_status", 1045}}}, {"print_status", {{"uuid", "jobC"}}}});
                     publish(peer, client + "api_response", late.mapped());
+                }
                 if (options.delta_after_resync && method == 1002 && seen->full_reads == 2)
                     delta(++delta_id, {{"extruder", {{"temperature", 61}}}});
             }
@@ -1222,6 +1227,59 @@ TEST_CASE("A job's CANVAS read that fails keeps the slots and is not repeated", 
     CHECK_FALSE(until([&] { return p.seen->canvas_reads > 2; }, 5 * timings().heartbeat));
     CHECK(p.session->status_snapshot().canvas_result() == slots);
     CHECK(p.seen->null_canvases == 0);
+    p.finish();
+}
+
+// Table rows E5, W25.
+TEST_CASE("A job's CANVAS read answered after a later read leaves the next job its own read", "[ElegooCC2Session]")
+{
+    Options o;
+    o.late_canvas         = 2; // jobB's read: 1 is the read at connect
+    o.new_job_before_late = true;
+    o.later_canvas_tray   = 2;
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.call(9014).get(); // jobB prints without a known tray
+    REQUIRE(until([&] { return p.seen->canvas_reads == 2; }));
+    (void) p.call(2005).get(); // then jobC prepares, and the answer to jobB's read comes
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > 3; }, 5 * timings().heartbeat));
+    (void) p.call(9013).get(); // jobC prints
+    REQUIRE(until([&] { return p.seen->canvas_reads == 4; }));
+    CHECK(until([&] { return !p.session->status_snapshot().needs_job_tray(); }));
+    p.finish();
+}
+
+// Table rows E9, W25.
+TEST_CASE("A job's CANVAS read answered after a delta gap is not repeated next to the repair's", "[ElegooCC2Session]")
+{
+    Options o;
+    o.late_canvas       = 2; // jobB's read: 1 is the read at connect
+    o.gap_before_late   = true;
+    o.resync_uuid       = "jobB";
+    o.resync_sub_status = 2075;
+    o.later_canvas_tray = 2;
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.call(9014).get(); // jobB prints without a known tray
+    REQUIRE(until([&] { return p.seen->canvas_reads >= 3; })); // the repair's
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > 3; }, 5 * timings().heartbeat));
+    CHECK_FALSE(p.session->status_snapshot().needs_job_tray());
+    p.finish();
+}
+
+// Table row W25.
+TEST_CASE("A job's CANVAS read that is ignored has no earlier read repeated", "[ElegooCC2Session]")
+{
+    Options o;
+    o.late_canvas           = 2; // a caller's read: its answer follows the one to jobB's read
+    o.new_job_before_canvas = 3; // jobC prints before jobB's read is answered
+    Printer p(o);
+    REQUIRE(p.connected());
+    auto read = p.call(2005);
+    (void) p.call(9014).get(); // jobB prints without a known tray
+    CHECK_NOTHROW(read.get());
+    REQUIRE(until([&] { return p.seen->canvas_reads >= 4; })); // jobC's own read
+    CHECK_FALSE(until([&] { return p.seen->canvas_reads > 4; }, 5 * timings().heartbeat));
     p.finish();
 }
 
