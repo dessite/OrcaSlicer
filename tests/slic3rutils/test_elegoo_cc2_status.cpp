@@ -2474,6 +2474,35 @@ TEST_CASE("A print that ended while a gap was repaired shows as ended like the o
     CHECK_FALSE(status.job_confirmed());
 }
 
+// Table row W31.
+TEST_CASE("A full status that still says complete does not end the print that began since", "[ElegooCC2Status]")
+{
+    // A recorded start reports the status alone, the uuid 41 ms later and the state, "complete" until then, after 0.8 s.
+    const std::vector<json> start = GENERATE(values<std::vector<json>>({
+        {{{"machine_status", {{"status", 2}}}}, {{"print_status", {{"uuid", "job-b"}}}}},
+        {job_status(2, 1045, "job-b")},
+    }));
+    CAPTURE(json(start).dump());
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    std::vector<json> deltas;
+    for (const Frame& frame : END_OF_PRINT)
+        deltas.push_back(result_of(frame.text));
+    deltas.insert(deltas.end(), start.begin(), start.end());
+    json full = result_of(PRINT_1002);
+    int id    = 0;
+    for (const json& delta : deltas) {
+        status.apply_delta(++id, delta);
+        full.merge_patch(delta);
+    }
+    REQUIRE(full.at("print_status").at("state") == "complete");
+    for (int i = 0; i < 2; ++i) {
+        status.apply_full(full);
+        CHECK(status.gcode_state() == GcodeState::Running);
+        CHECK(status.job_confirmed());
+    }
+}
+
 // Table row W28.
 TEST_CASE("A phase left by a job that is complete opens no run for the job named over it", "[ElegooCC2Status]")
 {
@@ -2516,6 +2545,20 @@ TEST_CASE("A print that is complete over its pause takes no more commands", "[El
     status.apply_delta(3, machine_status(2, GENERATE(1045, 2502))); // the next run keeps the uuid
     REQUIRE(status.job_running());
     CHECK_FALSE(status.job_confirmed());
+}
+
+TEST_CASE("A full status that repeats the complete of a print keeps it finished", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, {{"print_status", {{"state", "complete"}}}});
+    json full                     = result_of(PRINT_1002);
+    full["print_status"]["state"] = "complete";
+    status.apply_full(full);
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    status.apply_delta(2, machine_status(1, 0));
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    CHECK(status.start_allowed());
 }
 
 TEST_CASE("A full status that shows another phase or state begins the run of the job named after a complete one", "[ElegooCC2Status]")

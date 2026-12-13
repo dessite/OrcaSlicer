@@ -347,11 +347,11 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
     // do not change what the finished print shows. A job that never ran has not finished. During an activity, and
     // after it until the next run or job, a full status still says "complete" of the print before, which the activity
-    // superseded.
+    // superseded, and so does one read in the first second of a print, whose phase the printer reported since.
     if (activity(m_status))
         m_complete_superseded = true;
     if (!activity(m_status) && !m_job_unstarted &&
-        (frame_sub == 2077 || (!m_complete_superseded && string_at(frame, {"print_status", "state"}) == "complete")))
+        (frame_sub == 2077 || (!m_complete_superseded && complete && (m_phase_ended || raw_status() != 2))))
         m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
     // The run, from the merged state. An activity outside a print, with its own stages (push_status), a pause or a
