@@ -1349,6 +1349,20 @@ TEST_CASE("A failed caller or resync CANVAS read leaves the current run its own 
     p.finish();
 }
 
+TEST_CASE("A reply of the connection before a reconnect answers no request of the new one",
+          "[ElegooCC2Session]")
+{
+    Options o;
+    o.old_reply_on_reconnect = true;
+    Printer p(o, 2);
+    REQUIRE(p.connected());
+    CHECK_THROWS_AS(p.call(9003).get(), std::runtime_error);
+    REQUIRE(until([&] { return p.seen->connects == 2 && p.session->ready(); }));
+    CHECK(p.session->status_snapshot().job_uuid() != "jobOld");
+    CHECK(p.session->status_snapshot().raw_status() == 1);
+    p.finish();
+}
+
 TEST_CASE("A command that timed out behind a stalled write never reaches the printer", "[ElegooCC2Session]")
 {
     auto t         = timings();

@@ -71,7 +71,6 @@ struct Connection
     Client transport;
     ElegooCC2Status status;
     std::map<std::uint64_t, Call> calls;
-    std::uint64_t next_id  = 0;
     bool closed            = false;
     bool registered        = false;
     bool full_received     = false;
@@ -118,7 +117,10 @@ struct Connection
                 promise->set_exception(std::make_exception_ptr(ElegooCC2Session::NotSent()));
             return;
         }
-        const auto id = ++next_id;
+        // Counted across connections: the reply topic stays the same, so an answer the printer still sends for an
+        // earlier connection must match no request of this one.
+        static std::atomic<std::uint64_t> last_id{0};
+        const auto id = ++last_id;
         auto it = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid), status.run_serial()}).first;
         json message  = {{"id", id}, {"method", method}};
         if (!params.empty())
