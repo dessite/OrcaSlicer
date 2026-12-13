@@ -2474,6 +2474,75 @@ TEST_CASE("A print that ended while a gap was repaired shows as ended like the o
     CHECK_FALSE(status.job_confirmed());
 }
 
+// Table row W28.
+TEST_CASE("A phase left by a job that is complete opens no run for the job named over it", "[ElegooCC2Status]")
+{
+    const int sub_status = GENERATE(2075, 1045, 2502);
+    const bool by_delta  = GENERATE(true, false);
+    CAPTURE(sub_status, by_delta);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, sub_status));
+    status.apply_delta(2, {{"print_status", {{"state", "complete"}}}});
+    const auto run = status.run_serial();
+    json named                     = job_status(2, sub_status, "job-b");
+    named["print_status"]["state"] = "complete";
+    for (int i = 0; i < 2; ++i) {
+        if (by_delta)
+            status.apply_delta(3 + i, {{"print_status", {{"uuid", "job-b"}}}});
+        else
+            status.apply_full(named);
+        CHECK_FALSE(status.job_confirmed());
+        CHECK(status.gcode_state() != GcodeState::Finish);
+        CHECK(status.gcode_state() != GcodeState::Running);
+        CHECK(status.run_serial() == run);
+    }
+    status.apply_delta(by_delta ? 5 : 3, machine_status(2, 2075)); // job-b's own, "complete" still in the status
+    CHECK(status.job_confirmed());
+    CHECK(status.run_serial() == run + 1);
+}
+
+TEST_CASE("A full status that shows another phase or state begins the run of the job named after a complete one", "[ElegooCC2Status]")
+{
+    const auto [sub_status, state] = GENERATE(table<int, std::string>({{2075, "printing"}, {1045, "complete"}}));
+    CAPTURE(sub_status, state);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2075));
+    status.apply_delta(2, {{"print_status", {{"state", "complete"}}}});
+    const auto run                = status.run_serial();
+    json full                     = job_status(2, sub_status, "job-b");
+    full["print_status"]["state"] = state;
+    status.apply_full(full);
+    CHECK(status.job_confirmed());
+    CHECK(status.run_serial() == run + 1);
+}
+
+TEST_CASE("An idle status over the phase of a complete job opens no run until the printer prints again", "[ElegooCC2Status]")
+{
+    const bool by_delta = GENERATE(true, false);
+    CAPTURE(by_delta);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2075));
+    status.apply_delta(2, {{"print_status", {{"state", "complete"}}}});
+    const auto run                = status.run_serial();
+    json full                     = job_status(1, 2075, "job-b");
+    full["print_status"]["state"] = "complete";
+    if (by_delta) {
+        status.apply_delta(3, {{"machine_status", {{"status", 1}}}});
+        status.apply_delta(4, {{"print_status", {{"uuid", "job-b"}}}});
+    } else {
+        status.apply_full(full);
+    }
+    CHECK_FALSE(status.job_running());
+    CHECK(status.run_serial() == run);
+    full["machine_status"]["status"] = 2;
+    status.apply_full(full);
+    CHECK(status.job_confirmed());
+    CHECK(status.run_serial() == run + 1);
+}
+
 TEST_CASE("A run without a uuid has no confirmed job until it is named", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

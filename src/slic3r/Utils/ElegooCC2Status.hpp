@@ -131,6 +131,8 @@ private:
     // m_job_uuid was named outside a run and without its own end: the end in the status is the job before's.
     bool m_job_unstarted = false;
     std::optional<std::string> m_paused_uuid; // m_run_uuid of the run that last reported a pause (2502 or 2505) of its own
+    // The phase in the status is that of a job the printer said was complete; it has reported none since.
+    bool m_phase_ended = false;
     // From the deltas missed since the last full status.
     struct Missed
     {

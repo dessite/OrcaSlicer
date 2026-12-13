@@ -334,6 +334,16 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
         m_job_unstarted = false;
     else if (new_job)
         m_job_unstarted = !(m_missed.printed && m_missed.uuid == frame_uuid);
+    // "complete" ends a job without another status, so the phase in the status is the ended job's until the printer
+    // reports one again, or a status other than Idle. What a full status repeats next to "complete" it does not report.
+    const std::optional<int> frame_status = int_at(frame, {"machine_status", "status"});
+    const bool complete                   = string_at(frame, {"print_status", "state"}) == "complete";
+    const bool repeats                    = replaced && complete;
+    if (complete && !(replaced && string_at(*replaced, {"print_status", "state"}) == "complete"))
+        m_phase_ended = true;
+    else if ((frame_sub && !(repeats && sub_status_of(*replaced) == *frame_sub)) ||
+             (frame_status && *frame_status != 1 && !(repeats && int_at(*replaced, {"machine_status", "status"}) == *frame_status)))
+        m_phase_ended = false;
     // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
     // do not change what the finished print shows. A job that never ran has not finished. During an activity, and
     // after it until the next run or job, a full status still says "complete" of the print before, which the activity
@@ -347,7 +357,7 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     // The run, from the merged state. An activity outside a print, with its own stages (push_status), a pause or a
     // failure reported during one included, ends it like Idle, FINISH and FAILED.
     const bool no_run = m_job_state == JobState::None || m_job_state == JobState::Ended;
-    const bool paused = gcode_state() == GcodeState::Pause && !activity(m_status);
+    const bool paused = gcode_state() == GcodeState::Pause && !activity(m_status) && !(no_run && m_phase_ended);
     if (printing_run() || paused) {
         if (no_run) {
             m_job_unstarted = false;
@@ -511,8 +521,9 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
         return GcodeState::Finish;
     // A phase the end of an activity left over is the activity's step, not a job's. An end that is neither a failure nor
     // a finished print here is the job before's: the job named now, or the next one, has not begun.
-    if ((status == 2 && !end_sub_status(sub_status)) ||
-        (!outside_print && !uuid.empty() && active_phase(sub_status) && sub_status != m_inherited_sub_status))
+    if (!m_phase_ended &&
+        ((status == 2 && !end_sub_status(sub_status)) ||
+         (!outside_print && !uuid.empty() && active_phase(sub_status) && sub_status != m_inherited_sub_status)))
         return GcodeState::Running;
     // Idle (1), and also the statuses outside a print and a missing one: start_allowed() tells them apart.
     return GcodeState::Idle;

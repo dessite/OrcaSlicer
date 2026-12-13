@@ -282,6 +282,7 @@ printer is idle. A print seen only in such deltas is over as well once the print
 trace of a job, its name, its print and its end, an idle status that names it looks like the announcement of a new
 job, and a later run under that uuid counts as confirmed. An end (2077, 2503, 2504) that stays in the status after
 another job is named, or under a status that returns to printing, begins no run: the next job's first phase does.
+The same holds for a phase left in the status by a job that ended with "complete" alone.
 
 The deltas and the answers come on different topics, so an answer may be older than a delta received before it.
 What the printer answers to a request sent after the delta is newer. A full status requested before a delta that
