@@ -84,7 +84,11 @@ public:
     // Only post() and stop() may be called concurrently with run().
     Status run(const std::function<void(const std::string& topic, const std::string& payload)>& on_message,
                const std::function<void()>& on_tick, std::chrono::milliseconds tick, std::chrono::seconds keepalive);
-    bool post(std::string topic, std::string payload); // True when a QoS 0 publication was queued for the running session.
+    // Queue a QoS 0 publication. True when the running session took it. It is written only before its deadline: one still
+    // queued then is dropped, and one only partly written ends the session with Timeout, so the peer never gets it whole.
+    // What the system already took from a finished write is beyond recall.
+    bool post(std::string topic, std::string payload,
+              std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
     void stop(); // Causes run() to return Closed even if stop() races with entry to run().
 
 private:

@@ -102,7 +102,8 @@ public:
     // and shutdown or disconnect with a plain std::runtime_error. A guarded call is also Stale while the session repairs a
     // gap in the deltas. With a guard its deadline replaces the timeout. A
     // request that was never handed to the connection fails with Stale, Expired (a Timeout) or NotSent (a
-    // std::runtime_error); every other failure may follow a request the printer received.
+    // std::runtime_error); every other failure may follow a request the printer received. The connection writes no
+    // request whose deadline has passed, so one that timed out behind a stalled write is not sent later.
     std::future<nlohmann::json> rpc(int method,
                                     nlohmann::json params,
                                     std::chrono::milliseconds timeout,

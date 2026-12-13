@@ -262,6 +262,60 @@ TEST_CASE("A message posted from another thread reaches the broker", "[MqttWebSo
     CHECK(qos_zero);
 }
 
+TEST_CASE("A message still queued at its deadline is never written", "[MqttWebSocketClient]")
+{
+    std::vector<std::string> received;
+    FakeMqttBroker broker([&](Session& session) {
+        accept_subscription(session);
+        session.send(Mqtt::encode_publish("events", "ready"));
+        for (unsigned i = 0; i < 2; ++i)
+            if (const auto message = Mqtt::parse_publish(session.read_packet()))
+                received.push_back(message->payload);
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    const auto result = client.run(
+        [&](const auto&, const auto&) {
+            // The client writes only after this callback returns: by then the second message's time is up.
+            const auto deadline = Clock::now() + 20ms;
+            client.post("request", "one");
+            client.post("request", "late", deadline);
+            client.post("request", "three", Clock::now() + 30s);
+            std::this_thread::sleep_until(deadline);
+        },
+        [] {}, 100ms, 30s);
+    CHECK(result == Status::Closed);
+    broker.join();
+    CHECK(received == std::vector<std::string>{"one", "three"});
+}
+
+TEST_CASE("A write unfinished at its deadline ends the session", "[MqttWebSocketClient]")
+{
+    FakeMqttBroker broker([](Session& session) {
+        accept_subscription(session);
+        session.send(Mqtt::encode_publish("events", "ready"));
+        session.stall(); // two seconds without reading
+    });
+    Client client(Clock::now() + 2s);
+    subscribe(client, broker);
+    // More than the socket buffers hold, so one message stays partly written. Closing the connection is the only way
+    // to keep its rest from a printer that reads again.
+    const std::string large(900 * 1024, 'x');
+    Clock::time_point deadline;
+    const auto result = client.run(
+        [&](const auto&, const auto&) {
+            deadline = Clock::now() + 300ms;
+            for (unsigned i = 0; i < 16; ++i)
+                client.post("request", large, deadline);
+        },
+        [] {}, 100ms, 30s);
+    const auto end = Clock::now();
+    CHECK(result == Status::Timeout);
+    CHECK(end >= deadline);
+    CHECK(end < deadline + 1s);
+    CHECK_NOTHROW(broker.join());
+}
+
 TEST_CASE("The session sends PINGREQ and survives PINGRESP", "[MqttWebSocketClient]")
 {
     unsigned pings = 0;

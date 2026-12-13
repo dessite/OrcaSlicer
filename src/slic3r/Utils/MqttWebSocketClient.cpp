@@ -362,7 +362,13 @@ struct MqttWebSocketClient::Impl::RunLoop
     net::steady_timer tick_timer{session.ioc};
     net::steady_timer ping_timer{session.ioc};
     std::array<std::uint8_t, 8192> read_buffer{};
-    std::deque<std::vector<std::uint8_t>> writes{};
+    struct Write
+    {
+        std::vector<std::uint8_t> bytes;
+        Clock::time_point deadline;
+    };
+    std::deque<Write> writes{};
+    net::steady_timer write_timer{session.ioc};
     Clock::time_point next_ping = Clock::now() + keepalive;
     Status result          = Status::Ok;
     bool awaiting_pingresp = false;
@@ -382,14 +388,29 @@ struct MqttWebSocketClient::Impl::RunLoop
         result = session.fail(reason);
         tick_timer.cancel();
         ping_timer.cancel();
+        write_timer.cancel();
     }
 
+    // Starts the next write whose deadline has not passed, dropping those whose has.
     void write_next()
     {
+        while (!writes.empty() && Clock::now() >= writes.front().deadline)
+            writes.pop_front();
+        if (writes.empty())
+            return;
         // Allow a full response interval from transmission when a PINGREQ waited behind another write.
-        if (writes.front().front() == 0xc0)
+        if (writes.front().bytes.front() == 0xc0)
             next_ping = Clock::now() + keepalive;
-        session.ws.async_write(net::buffer(writes.front()), [this](beast::error_code ec, std::size_t) {
+        if (writes.front().deadline != Clock::time_point::max()) {
+            write_timer.expires_at(writes.front().deadline);
+            write_timer.async_wait([this](beast::error_code ec) {
+                // The write may have ended while this handler was queued: the front is then a later one.
+                if (!ec && running() && !writes.empty() && Clock::now() >= writes.front().deadline)
+                    finish(Status::Timeout);
+            });
+        }
+        session.ws.async_write(net::buffer(writes.front().bytes), [this](beast::error_code ec, std::size_t) {
+            write_timer.cancel();
             writes.pop_front();
             if (ec)
                 finish(Status::Closed);
@@ -398,11 +419,11 @@ struct MqttWebSocketClient::Impl::RunLoop
         });
     }
 
-    void enqueue(std::vector<std::uint8_t> bytes)
+    void enqueue(std::vector<std::uint8_t> bytes, Clock::time_point deadline = Clock::time_point::max())
     {
         if (!running())
             return;
-        writes.push_back(std::move(bytes));
+        writes.push_back({std::move(bytes), deadline});
         if (writes.size() == 1)
             write_next();
     }
@@ -642,14 +663,14 @@ MqttWebSocketClient::Status MqttWebSocketClient::run(const std::function<void(co
     return loop.result;
 }
 
-bool MqttWebSocketClient::post(std::string topic, std::string payload)
+bool MqttWebSocketClient::post(std::string topic, std::string payload, std::chrono::steady_clock::time_point deadline)
 {
     auto& session = *m_impl;
     std::lock_guard<std::mutex> lock(session.loop_mutex);
     if (!session.active_loop || session.stop_requested)
         return false;
-    net::post(session.ioc, [loop = session.active_loop, bytes = Mqtt::encode_publish(topic, payload)]() mutable {
-        loop->enqueue(std::move(bytes));
+    net::post(session.ioc, [loop = session.active_loop, bytes = Mqtt::encode_publish(topic, payload), deadline]() mutable {
+        loop->enqueue(std::move(bytes), deadline);
     });
     return true;
 }

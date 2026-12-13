@@ -79,6 +79,8 @@ struct Options
     // n > 0: jobC begins printing from the external spool just before the nth CANVAS reply, so the reads after that
     // one report tray -1.
     unsigned new_job_before_canvas = 0;
+    bool job_before_later_full   = false; // a delta starts jobB just before every full status reply after the first
+    bool old_reply_on_reconnect  = false; // the second connection first gets the first one's full status reply, showing jobOld
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
     int later_canvas_tray = -1;
@@ -100,6 +102,9 @@ struct Observations
     std::atomic<unsigned> canvases{0}, null_canvases{0};
     std::vector<json> canvas_results;
     std::atomic<unsigned> storage_reads{0}, release_storage{0};
+    std::atomic<unsigned> large_requests{0}; // method 9022
+    std::atomic<bool> release_reads{false};  // ends the pause in reading that method 9021 begins
+    std::atomic<std::int64_t> first_full_id{-1};
 
     std::string failure()
     {
@@ -218,6 +223,18 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 switch (method) {
                 case 1002:
                     ++seen->full_reads;
+                    if (seen->full_reads == 1)
+                        seen->first_full_id = req.at("id").get<std::int64_t>();
+                    if (options.old_reply_on_reconnect && registration == 2)
+                        publish(peer, client + "api_response",
+                                {{"id", seen->first_full_id.load()},
+                                 {"method", 1002},
+                                 {"result",
+                                  {{"error_code", 0},
+                                   {"machine_status", {{"status", 2}, {"sub_status", 2075}}},
+                                   {"print_status", {{"uuid", "jobOld"}}}}}});
+                    if (options.job_before_later_full && seen->full_reads > 1)
+                        delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
                     if (!options.answer_full || (options.hold_resync && seen->full_reads > 1))
                         continue;
                     result["heater_bed"] = {{"temperature", 34}};
@@ -347,6 +364,16 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         delta(++delta_id, {{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
                     }
                     break;
+                case 9020: // A delta, a gap, then jobB begins before the full status that repairs the gap is answered.
+                    delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
+                    delta_id += 2;
+                    delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
+                    delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
+                    break;
+                case 9021: // The printer stops reading, as on a stalled link.
+                    until([&] { return seen->release_reads.load(); }, 20s);
+                    continue;
+                case 9022: ++seen->large_requests; continue;
                 case 9008: // The printer files an upload, without a job.
                     delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
                     break;
@@ -1319,5 +1346,44 @@ TEST_CASE("A failed caller or resync CANVAS read leaves the current run its own 
     (void) p.call(9013).get(); // another frame after the run's own read failed
     CHECK(tray_now(p.session->status_snapshot().push_status()) == "2");
     CHECK(p.seen->canvas_reads == 3);
+    p.finish();
+}
+
+TEST_CASE("A command that timed out behind a stalled write never reaches the printer", "[ElegooCC2Session]")
+{
+    auto t         = timings();
+    t.pong_timeout = 30s;
+    Printer p({}, 1, t);
+    REQUIRE(p.connected());
+    const auto gen = p.session->generation();
+
+    auto stall = p.session->rpc(9021, json::object(), 30s); // the printer stops reading
+    constexpr unsigned large_count = 16;
+    const json large               = {{"padding", std::string(900 * 1024, 'x')}};
+    std::vector<std::future<json>> pending;
+    for (unsigned i = 0; i < large_count; ++i)
+        pending.push_back(p.session->rpc(9022, large, 30s));
+
+    Session::Guard guard{gen, "", Clock::now() + 200ms};
+    guard.start  = true;
+    auto command = p.session->rpc(9000, json::object(), 5s, guard);
+    bool expired_before_queue = false, timed_out = false;
+    try {
+        (void) command.get();
+    } catch (const Session::Expired&) {
+        expired_before_queue = true;
+    } catch (const Session::Timeout&) {
+        timed_out = true;
+    }
+    const unsigned read_before_release = p.seen->large_requests;
+    p.seen->release_reads              = true;
+    const bool drained                 = until([&] { return p.seen->large_requests == large_count; }, 10s);
+    const bool command_arrived         = until([&] { return p.seen->unanswered > 0; }, 1s);
+
+    REQUIRE_FALSE(expired_before_queue);
+    REQUIRE(timed_out); // the caller was told the command failed
+    REQUIRE(read_before_release == 0);
+    REQUIRE(drained);
+    CHECK_FALSE(command_arrived);
     p.finish();
 }

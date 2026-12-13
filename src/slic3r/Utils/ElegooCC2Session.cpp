@@ -125,7 +125,7 @@ struct Connection
             message["params"] = params;
         bool queued = false;
         try {
-            queued = Clock::now() < deadline && transport.post(client_topic + "api_request", message.dump());
+            queued = Clock::now() < deadline && transport.post(client_topic + "api_request", message.dump(), deadline);
         } catch (const std::exception&) {
             // Serialization errors can contain user-provided strings.
         }
