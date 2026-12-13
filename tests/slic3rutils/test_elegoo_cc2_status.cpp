@@ -1961,6 +1961,46 @@ TEST_CASE("A full status that names a new job preparing after an activity begins
     CHECK(status.job_running());
 }
 
+TEST_CASE("A job that prepares under Idle keeps its run when its printing phase comes before status 2", "[ElegooCC2Status]")
+{
+    const bool read_again = GENERATE(true, false);
+    CAPTURE(read_again);
+    ElegooCC2Status status;
+    status.apply_full(job_status(1, 1150, "job-b"));
+    REQUIRE(status.job_confirmed());
+    const auto run = status.run_serial();
+    status.apply_delta(1, delta_sub(2075));
+    if (read_again)
+        status.apply_full(job_status(1, 2075, "job-b"));
+    CHECK(status.job_confirmed());
+    status.apply_delta(2, {{"machine_status", {{"status", 2}}}});
+    CHECK(status.job_confirmed());
+    CHECK(status.run_serial() == run);
+}
+
+TEST_CASE("A job whose preparation under Idle began in a delta gap keeps its run", "[ElegooCC2Status]")
+{
+    const bool announced = GENERATE(true, false); // before the gap, or job-b follows a print that ended in it
+    const int step       = GENERATE(1150, 1157);  // the one the gap shows; the full status shows the last
+    CAPTURE(announced, step);
+    ElegooCC2Status status;
+    if (announced) {
+        status.apply_full(job_status(1, 0, "job-b"));
+    } else {
+        status.apply_full(result_of(PRINT_1002));
+        status.miss_delta(machine_status(1, 0));
+    }
+    status.miss_delta(delta_sub(step));
+    status.miss_delta(delta_sub(1157));
+    status.apply_full(job_status(1, 1157, "job-b"));
+    CHECK(status.gcode_state() == GcodeState::Running);
+    CHECK(status.job_confirmed());
+    const auto run = status.run_serial();
+    status.apply_delta(1, machine_status(2, 2075));
+    CHECK(status.job_confirmed());
+    CHECK(status.run_serial() == run);
+}
+
 TEST_CASE("A full status without a job during an activity keeps the inherited pause or failure ignored", "[ElegooCC2Status]")
 {
     const auto [sub_status, shown] = GENERATE(table<int, GcodeState>({{2501, GcodeState::Pause}, {2503, GcodeState::Failed}}));
@@ -2178,6 +2218,76 @@ TEST_CASE("A status outside printing reported alone over 2075 ends the run", "[E
     REQUIRE(status.job_running());
     status.apply_delta(1, {{"machine_status", {{"status", code}}}});
     CHECK_FALSE(status.job_running());
+}
+
+// Table row W34.
+TEST_CASE("Idle reported alone over the phase of a print ends that print", "[ElegooCC2Status]")
+{
+    const int sub_status = GENERATE(2075, 1045, 2502);
+    const bool by_delta  = GENERATE(true, false); // or a full status that repeats the phase
+    CAPTURE(sub_status, by_delta);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, sub_status));
+    const auto run = status.run_serial();
+    REQUIRE(status.job_confirmed());
+    for (int i = 0; i < 2; ++i) {
+        if (by_delta && i == 0)
+            status.apply_delta(2, {{"machine_status", {{"status", 1}}}});
+        else
+            status.apply_full(job_status(1, sub_status, PRINT_UUID));
+        CHECK(status.gcode_state() == GcodeState::Idle);
+        CHECK_FALSE(status.job_running());
+        CHECK_FALSE(status.start_allowed());
+    }
+    CHECK(status.run_serial() == run);
+    status.apply_full(job_status(2, 1045, PRINT_UUID)); // the next run, still under that uuid
+    CHECK(status.run_serial() == run + 1);
+    CHECK_FALSE(status.job_confirmed());
+}
+
+TEST_CASE("Idle over the printing phase of a job named for the first time is no run of it", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    if (GENERATE(true, false)) // or the first status of a connection
+        status.apply_full(result_of(PRINT_1002));
+    const auto run = status.run_serial();
+    for (int i = 0; i < 2; ++i) {
+        status.apply_full(job_status(1, 2075, "job-b"));
+        CHECK(status.gcode_state() == GcodeState::Idle);
+        CHECK_FALSE(status.job_running());
+        CHECK(status.run_serial() == run);
+    }
+}
+
+TEST_CASE("A print seen in a delta gap is over when the full status says Idle over its phase", "[ElegooCC2Status]")
+{
+    const bool cleared = GENERATE(true, false); // the uuid of the print before, which finished
+    CAPTURE(cleared);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2077));
+    status.apply_delta(2, cleared ? job_status(1, 0, "") : machine_status(1, 0));
+    status.miss_delta(delta_sub(2075)); // job-b: its name and its status 2 were lost
+    status.miss_delta({{"machine_status", {{"status", 1}}}});
+    status.apply_full(job_status(1, 2075, "job-b"));
+    CHECK_FALSE(status.job_running());
+    status.apply_full(job_status(2, 1045, "job-b")); // the next run, still under that uuid
+    REQUIRE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
+}
+
+TEST_CASE("Idle next to the name of a new job opens no run from the phase of the job before", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    const auto run = status.run_serial();
+    status.apply_delta(1, {{"machine_status", {{"status", 1}}}, {"print_status", {{"uuid", "job-b"}}}});
+    CHECK_FALSE(status.job_running());
+    CHECK(status.run_serial() == run);
+    status.apply_delta(2, machine_status(2, 1045));
+    CHECK(status.job_confirmed());
+    CHECK(status.run_serial() == run + 1);
 }
 
 TEST_CASE("A start needs a well-formed uuid field and a state that agrees with Idle", "[ElegooCC2Status]")
@@ -2496,18 +2606,25 @@ TEST_CASE("An end left under an activity opens no run when the status alone retu
     CHECK(status.run_serial() == run + 1);
 }
 
-// Table row W24.
+// Table rows W24, W34.
 TEST_CASE("A filament change of a job that ended in a gap does not show in the next job", "[ElegooCC2Status]")
 {
+    // The next job is named, or still comes under the uuid of the one before.
+    const auto [ended, next, stage] = GENERATE(table<json, json, int>({
+        {machine_status(2, 2077), job_status(2, 2075, "job-b"), 0},
+        {json({{"machine_status", {{"status", 1}}}}), job_status(2, 1045, PRINT_UUID), 7},
+    }));
+    CAPTURE(ended.dump());
     ElegooCC2Status status = printing_on_tray_2();
     status.apply_delta(1, delta_sub(2075), at(0));
     const auto run = status.run_serial();
     status.apply_delta(2, delta_tray(-1), at(1));
     REQUIRE(stage_of(status, at(1)) == 4);
-    REQUIRE(status.apply_delta(4, machine_status(2, 2077), at(2)) == ElegooCC2Status::Delta::Gap);
-    status.apply_full(job_status(2, 2075, "job-b"), at(3));
+    REQUIRE(status.apply_delta(4, ended, at(2)) == ElegooCC2Status::Delta::Gap);
+    status.apply_full(next, at(3));
     CHECK(status.run_serial() == run + 1);
-    CHECK(stage_of(status, at(3)) == 0);
+    CHECK(stage_of(status, at(3)) == stage);
+    CHECK(status.job_confirmed() == (status.job_uuid() != PRINT_UUID));
 }
 
 // Table row W27.
@@ -2586,7 +2703,8 @@ TEST_CASE("A print that ended while a gap was repaired shows as ended like the o
 TEST_CASE("A job that began in a delta gap takes commands only while its own run goes on", "[ElegooCC2Status]")
 {
     const json complete = {{"print_status", {{"state", "complete"}}}}, named_b = {{"print_status", {{"uuid", "job-b"}}}};
-    const json ends = GENERATE_COPY(machine_status(2, 2077), machine_status(1, 0), job_status(1, 0, ""), machine_status(14, 0), complete);
+    const json ends = GENERATE_COPY(machine_status(2, 2077), machine_status(1, 0), job_status(1, 0, ""), machine_status(14, 0), complete,
+                                    json({{"machine_status", {{"status", 1}}}}));
     // The last two are half a machine status, as the printer reports only what changed.
     const json prints  = GENERATE(machine_status(2, 2075), machine_status(2, 2502), json({{"machine_status", {{"status", 2}}}}),
                                   delta_sub(2075));

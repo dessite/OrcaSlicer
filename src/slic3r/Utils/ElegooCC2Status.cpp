@@ -269,6 +269,7 @@ void ElegooCC2Status::follow_missed(const json& full)
     const auto uuid_of          = [](const json& frame) { return string_at(frame, {"print_status", "uuid"}); };
     const std::string full_uuid = uuid_of(full);
     const int full_status       = int_at(full, {"machine_status", "status"}).value_or(-1);
+    const int full_sub          = sub_status_of(full);
     const int sub_before        = sub_status_of(m_status);
     const auto name_job         = [&] {
         if (!full_uuid.empty() && full_uuid != m_job_uuid)
@@ -289,10 +290,11 @@ void ElegooCC2Status::follow_missed(const json& full)
         if (delta >= unnamed && (nameless || unseen))
             name_job();
         // Half a machine status, the other half lost: a status alone over an end, or a phase alone over Idle or a failure, is
-        // of the next print.
+        // of the next print, unless the full status shows a job that prepares under Idle.
         if (status == 2 && !sub && end_sub_status(sub_status_of(m_status)))
             (*delta)["machine_status"]["sub_status"] = 0;
-        if (!status && sub && active_phase(*sub) && (raw_status() == 1 || raw_status() == 14))
+        if (!status && sub && active_phase(*sub) && (raw_status() == 1 || raw_status() == 14) &&
+            !(full_status == 1 && full_sub != 2075 && active_phase(full_sub)))
             (*delta)["machine_status"]["status"] = 2;
         // A new job named before any machine status was reported has not begun: the phase is of the job before.
         if (const std::string uuid = uuid_of(*delta); !reported && !nameless && !uuid.empty() && uuid != m_job_uuid)
@@ -306,7 +308,7 @@ void ElegooCC2Status::follow_missed(const json& full)
             name_job();
     }
     // An end code that the status before the gap showed may be that one still.
-    if (end_sub_status(sub_before) && sub_before == sub_status_of(full))
+    if (end_sub_status(sub_before) && sub_before == full_sub)
         merge(m_status, {{"machine_status", {{"sub_status", sub_before}}}});
     m_missed.clear();
 }
@@ -360,8 +362,9 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     // printer spreads over separate frames: set by a frame carrying 2077 or "complete", released by a new job
     // or by a frame changing the status or sub status to running (2 without 2077, which may come in two frames).
     // A field that is not a valid integer counts as missing, so it changes nothing.
-    const int sub_status     = sub_status_of(m_status);
-    const bool status_change = int_at(frame, {"machine_status", "status"}) || frame_sub;
+    const int sub_status                  = sub_status_of(m_status);
+    const std::optional<int> frame_status = int_at(frame, {"machine_status", "status"});
+    const bool status_change              = frame_status || frame_sub;
     if (status_change && ((raw_status() == 2 && sub_status != 2077) || activity(m_status)))
         m_finished_job.reset();
     // An end the frame reports is the current job's. Next to a uuid named for the first time, an end it only repeats is
@@ -370,15 +373,21 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
         m_job_unstarted = false;
     else if (new_job)
         m_job_unstarted = !job_running();
-    // "complete" ends a job without another status, so the phase in the status is the ended job's until the printer
-    // reports one again, or a status other than Idle. What a full status repeats next to "complete" it does not report.
-    const std::optional<int> frame_status = int_at(frame, {"machine_status", "status"});
-    const bool complete                   = string_at(frame, {"print_status", "state"}) == "complete";
-    const bool repeats                    = replaced && complete;
+    // "complete" ends a job without another status, and so does Idle: over a phase it does not report again, or reported next
+    // to printing (2075), as a job may only prepare under Idle. The phase in the status is then the ended job's until the
+    // printer reports one, or a status other than Idle. What a full status repeats next to "complete", or of the same job
+    // next to Idle, it does not report.
+    const bool complete    = string_at(frame, {"print_status", "state"}) == "complete";
+    const bool repeats     = replaced && complete;
+    const bool same_status = replaced && int_at(*replaced, {"machine_status", "status"}) == frame_status;
+    const bool same_sub    = !frame_sub || (replaced && sub_status_of(*replaced) == *frame_sub);
     if (complete && !(replaced && string_at(*replaced, {"print_status", "state"}) == "complete"))
         m_phase_ended = true;
-    else if ((frame_sub && !(repeats && sub_status_of(*replaced) == *frame_sub)) ||
-             (frame_status && *frame_status != 1 && !(repeats && int_at(*replaced, {"machine_status", "status"}) == *frame_status)))
+    else if (frame_status == 1 && same_sub && !(replaced && new_job))
+        m_phase_ended = m_phase_ended || !same_status;
+    else if (frame_status == 1 && frame_sub == 2075)
+        m_phase_ended = true;
+    else if ((frame_sub && !(repeats && same_sub)) || (frame_status && *frame_status != 1 && !(repeats && same_status)))
         m_phase_ended = false;
     // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
     // do not change what the finished print shows. A job that never ran has not finished. During an activity, and

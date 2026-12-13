@@ -278,9 +278,10 @@ confirmed: its job is known only once its own uuid arrives. A full status that r
 confirm it; a delta that names it does. A run whose uuid the printer clears is not confirmed until it is named
 again. A job is over also when only its end was seen, not its run, and stays so while the printer is idle. An end
 (2077, 2503, 2504) that stays in the status after another job is named, or under a status that returns to printing,
-begins no run: the next job's first phase does. The same holds for a phase or a pause left in the status by a job that
-ended with "complete" alone. The printer says "complete" for up to a second into the next print, so a full status
-that repeats it next to a phase reported since ends nothing.
+begins no run: the next job's first phase does. The same holds for a phase or a pause left in the status by a job
+that ended with "complete" alone or with status 1 alone. A job may prepare under status 1, but printing (2075)
+reported together with it is a print that has ended. The printer says "complete" for up to a second into the next
+print, so a full status that repeats it next to a phase reported since ends nothing.
 
 The full status that repairs a gap in the deltas does not say which jobs ran and ended in the gap, nor in which order.
 The deltas received until it comes are therefore kept and followed in their order before it is taken, and so are those

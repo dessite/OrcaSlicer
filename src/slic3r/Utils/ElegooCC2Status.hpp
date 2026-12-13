@@ -141,8 +141,8 @@ private:
     // The sub status in the status came before m_job_uuid and is not of its run: a full status that has none does not keep it.
     bool m_sub_of_last_job = false;
     std::optional<std::string> m_paused_uuid; // m_run_uuid of the run that last reported a pause (2502 or 2505) of its own
-    // The phase in the status is that of a job the printer said was complete, or that a missed delta ended or replaced; it
-    // has reported none since.
+    // The phase in the status is that of a job that ended without another one ("complete", or Idle alone), or that a missed
+    // delta replaced; the printer has reported none since.
     bool m_phase_ended = false;
     std::vector<nlohmann::json> m_missed; // the deltas missed since the last full status, in their order
     // The sub status an activity outside a print began over, or the one it ended over, until a frame reports one.
