@@ -15,6 +15,7 @@
 #include <exception>
 #include <future>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,15 +44,14 @@ struct Events
     std::optional<json> status;
 };
 
-// Whether a delta changes what a job command or a start depends on.
+// Whether a delta changes what a full status (1002) says of the job.
 bool changes_job(const json& delta)
 {
     const auto has = [&](const char* object, std::initializer_list<const char*> keys) {
         const auto it = delta.find(object);
         return it != delta.end() && std::any_of(keys.begin(), keys.end(), [&](const char* key) { return it->contains(key); });
     };
-    return has("machine_status", {"status", "sub_status"}) || has("print_status", {"uuid", "state", "filename"}) ||
-           delta.contains("canvas_info");
+    return has("machine_status", {"status", "sub_status"}) || has("print_status", {"uuid", "state", "filename"});
 }
 
 // All protocol state belongs to one connection. The session mutex serializes it with RPC callers
@@ -67,9 +67,10 @@ struct Connection
         std::optional<std::promise<json>> promise;
         std::string uuid;
         std::uint64_t run = 0; // the status's run when the call was sent
-        // The answer may be older than the deltas that came since the call was sent.
-        bool overtaken = false;          // 1002: one changed the job
-        json canvas    = json::object(); // 2005: their CANVAS info
+        // For a read of the full status (1002) or the CANVAS (2005): whether its answer may be older than something the
+        // session has learned since it was sent.
+        bool overtaken = false;
+        json canvas    = json::object(); // 2005: the CANVAS info of the deltas received since it was sent
     };
 
     Connection(Agent::SystemInfo system_info, const std::string& client_id, ElegooCC2Timings t)
@@ -158,18 +159,23 @@ struct Connection
         }
     }
 
+    // The answers to the reads of this method sent before the request `before` no longer count.
+    void overtake(int method, std::uint64_t before = std::numeric_limits<std::uint64_t>::max())
+    {
+        for (auto& [id, call] : calls)
+            if (id < before && call.method == method)
+                call.overtaken = true;
+    }
+
     // Every delta counts, one the model does not take included: whatever the printer answers to a request sent after
     // the delta arrived is newer than the delta.
     void overtake_calls(const json& delta)
     {
-        const bool job    = changes_job(delta);
-        const auto canvas = delta.find("canvas_info");
-        for (auto& [id, call] : calls) {
-            if (call.method == 1002)
-                call.overtaken |= job;
-            else if (call.method == 2005 && canvas != delta.end() && canvas->is_object())
-                call.canvas.update(*canvas);
-        }
+        if (changes_job(delta))
+            overtake(1002);
+        if (const auto canvas = delta.find("canvas_info"); canvas != delta.end() && canvas->is_object())
+            for (auto& entry : calls)
+                entry.second.canvas.update(*canvas);
     }
 
     void request_full()
@@ -204,6 +210,8 @@ struct Connection
                 return;
             }
             if (status.apply_delta(*delta_id, frame) != ElegooCC2Status::Delta::Applied) {
+                overtake(1002); // the lost deltas may have changed anything
+                overtake(2005);
                 request_full();
                 return;
             }
@@ -239,19 +247,18 @@ struct Connection
     }
 
     // Apply the response before waking the caller so its snapshot already includes the answer.
-    void complete(Call call, const json* result, std::exception_ptr error, Events& events)
+    void complete(std::uint64_t id, Call call, const json* result, std::exception_ptr error, Events& events)
     {
+        // An overtaken answer neither replaces the model nor reaches the caller nor ends the repair of a gap: the session
+        // reads again, within the time the first read had.
+        if (!error && call.overtaken)
+            return request(call.method, {}, call.deadline, call.purpose, std::move(call.promise));
         json merged;
         if (call.method == 1002) {
-            const bool valid = !error && result->contains("machine_status") &&
-                               Agent::integer<int>(result->at("machine_status"), "status");
-            // An answer older than a change of the job neither replaces the model nor ends the repair of a gap: the
-            // session reads again, within the time the first read had.
-            if (valid && call.overtaken && call.purpose == Purpose::FullStatus)
-                return request(1002, {}, call.deadline, Purpose::FullStatus);
             if (call.purpose == Purpose::FullStatus)
                 awaiting_full = false;
-            if (valid && !call.overtaken) {
+            if (!error && result->contains("machine_status") && Agent::integer<int>(result->at("machine_status"), "status")) {
+                overtake(1002, id);
                 const bool first  = !full_received;
                 const bool resync = !first && call.purpose == Purpose::FullStatus;
                 // The CANVAS read of a resync also covers a filament change the full status shows over; one it does
@@ -270,7 +277,7 @@ struct Connection
                 }
             } else if (call.purpose == Purpose::FullStatus) {
                 fail("full_status_failed");
-            } else if (!error && !valid) {
+            } else if (!error) {
                 // The cached status was not refreshed, so the caller's read failed.
                 error = std::make_exception_ptr(ElegooCC2Session::BadReply());
             }
@@ -280,6 +287,7 @@ struct Connection
                 std::vector<Agent::CanvasUnit> units;
                 const auto parsed = Agent::parse_canvas_info(*result, units);
                 if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas) {
+                    overtake(2005, id);
                     merged = *result;
                     merged["canvas_info"].update(call.canvas); // the deltas since the read are newer
                     result = &merged;
@@ -345,7 +353,7 @@ struct Connection
             error = std::make_exception_ptr(ElegooCC2Session::BadReply());
         else if (*code != 0)
             error = std::make_exception_ptr(ElegooCC2Session::PrinterError(*code));
-        complete(std::move(call), result == message.end() ? nullptr : &*result, error, events);
+        complete(node.key(), std::move(call), result == message.end() ? nullptr : &*result, error, events);
     }
 
     void message(const std::string& topic, const json& data, Events& events)
@@ -405,7 +413,7 @@ struct Connection
                 continue;
             }
             auto node = calls.extract(it++);
-            complete(std::move(node.mapped()), nullptr, timed_out(), events);
+            complete(node.key(), std::move(node.mapped()), nullptr, timed_out(), events);
             if (closed)
                 return;
         }

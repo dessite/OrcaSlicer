@@ -1430,13 +1430,18 @@ TEST_CASE("A change of job received while a delta gap is repaired stops commands
     p.finish();
 }
 
-TEST_CASE("A CANVAS change received while a delta gap is repaired has the full status read again", "[ElegooCC2Session]")
+TEST_CASE("A CANVAS change received while a delta gap is repaired shows after the repair", "[ElegooCC2Session]")
 {
-    Printer p;
+    // The full status says nothing of the CANVAS, so its answer counts; the CANVAS read after it brings the change.
+    Options o;
+    o.canvas_tray       = 2;
+    o.later_canvas_tray = 1;
+    Printer p(o);
     REQUIRE(p.connected());
     (void) p.call(9023).get();
-    REQUIRE(until([&] { return p.session->synced_status().has_value(); }));
-    CHECK(p.seen->full_reads == 3);
+    REQUIRE(until([&] { return p.seen->canvases == 2; }));
+    CHECK(p.seen->full_reads == 2);
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "1");
     p.finish();
 }
 
@@ -1476,6 +1481,40 @@ TEST_CASE("A repair goes on past overtaken answers on the same connection", "[El
     CHECK(p.seen->full_reads == 4); // at connect, two overtaken and the one that counts
     CHECK(p.session->status_snapshot().job_uuid() == "jobB");
     CHECK(p.session->generation() == gen);
+    p.finish();
+}
+
+TEST_CASE("An answer older than a delta gap or than the answer to a later read changes nothing", "[ElegooCC2Session]")
+{
+    enum { GapFound, LaterAnswer, Both }; // what the session knows by then
+    const int known = GENERATE(GapFound, LaterAnswer, Both);
+    CAPTURE(known);
+    Options o;
+    o.print_at_connect  = true;
+    o.resync_uuid       = "jobB"; // it began in a lost delta
+    o.resync_sub_status = 2075;
+    o.canvas_tray       = 2;
+    o.later_canvas_tray = 1;
+    const int method    = GENERATE(1002, 2005);
+    CAPTURE(method);
+    (method == 1002 ? o.late_full : o.late_canvas) = 2;
+    o.gap_before_late = known == GapFound;
+    Printer p(o);
+    REQUIRE(p.connected());
+    auto read = p.call(method);
+    if (known == LaterAnswer)
+        (void) p.call(method).get();
+    if (known == Both)
+        (void) p.call(9017).get(); // a gap: the session reads both itself
+    const json answer = read.get();
+    if (method == 1002)
+        CHECK(answer.at("print_status").at("uuid") == "jobB");
+    else
+        CHECK(answer.at("canvas_info").at("active_tray_id") == 1);
+    if (method == 1002)
+        CHECK(p.session->status_snapshot().job_uuid() == "jobB");
+    else
+        CHECK(tray_now(p.session->status_snapshot().push_status()) == "1");
     p.finish();
 }
 
@@ -1536,23 +1575,29 @@ TEST_CASE("A CANVAS answer older than a delta shows the list of the delta", "[El
     p.finish();
 }
 
-TEST_CASE("A full status reply older than a delta keeps the job the delta started", "[ElegooCC2Session]")
+TEST_CASE("A full status reply older than a delta is read again for its caller", "[ElegooCC2Session]")
 {
     Options o;
     o.print_at_connect      = true;
     o.resync_uuid           = "jobA";
     o.resync_sub_status     = 2075;
-    o.job_before_later_full = true;
+    o.job_before_later_full = 1;
     Printer p(o);
     REQUIRE(p.connected());
-    const auto statuses = p.seen->pushes().size();
-    (void) p.call(1002).get(); // jobB's delta arrives first, then the answer that still names jobA
+    // jobB's delta arrives first, then the answer that still names jobA. It reaches neither the status nor the caller.
+    const json answer = p.call(1002).get();
+    CHECK(answer.at("print_status").at("uuid") == "jobB");
+    CHECK(p.seen->full_reads == 3);
+    CHECK(p.session->status_snapshot().job_uuid() == "jobB");
+    const auto shows = [](const std::string& job) {
+        return [job](const json& push) { return push.at("print").value("job_id", "") == job; };
+    };
     REQUIRE(until([&] {
         const auto pushes = p.seen->pushes();
-        return std::any_of(pushes.begin() + statuses, pushes.end(),
-                           [](const json& push) { return push.at("print").value("job_id", "") == "jobB"; });
+        return std::any_of(pushes.begin(), pushes.end(), shows("jobB"));
     }));
-    CHECK(p.session->status_snapshot().job_uuid() == "jobB");
+    const auto pushes = p.seen->pushes();
+    CHECK(std::none_of(std::find_if(pushes.begin(), pushes.end(), shows("jobB")), pushes.end(), shows("jobA")));
     p.finish();
 }
 

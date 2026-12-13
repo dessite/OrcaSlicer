@@ -4049,6 +4049,42 @@ TEST_CASE("A Print is refused while the printer's idle status says a state it ca
     rig.finish();
 }
 
+TEST_CASE("A job the status read reports next to a CANVAS change stops the upload", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    // No delta names the job: only the answer of the job's own read does, after a delta with the active tray alone.
+    rig.printer->locked([](FakePrinter& p) {
+        p.delta_on_full = nlohmann::json{{"canvas_info", {{"active_tray_id", 1}}}};
+        p.full          = printer_status(2, 2075, "job-B", upload_name);
+        return 0;
+    });
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
+    CHECK(run.errors() == std::vector<std::string>{name_printing});
+    CHECK(rig.printer->puts == 0);
+    rig.finish();
+}
+
+TEST_CASE("A CANVAS answer that comes after a newer one does not allow the start", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    // The mapped tray 0 turns white in a lost delta while the job reads the CANVAS. The read that repairs the gap shows it
+    // white, then the answer to the job's read still shows it black.
+    rig.printer->locked([](FakePrinter& p) {
+        auto white = p.canvas;
+        white["canvas_info"]["canvas_list"][0]["tray_list"][0]["filament_color"] = "#FFFFFF";
+        p.canvas_after_late_answer = white;
+        return 0;
+    });
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(starts(*rig.printer).empty());
+    CHECK(run.errors() == std::vector<std::string>{remap});
+    rig.finish();
+}
+
 TEST_CASE("A CANVAS connected after the last read stops a start without a slot map",
           "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {

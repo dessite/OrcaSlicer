@@ -103,7 +103,9 @@ public:
     // BadReply, no answer before the deadline with Timeout, a guard whose job or generation no longer holds with Stale,
     // and shutdown or disconnect with a plain std::runtime_error. A guarded call is also Stale while the session repairs a
     // gap in the deltas, and a start fails with SlotsChanged while it reads the CANVAS after one. With a guard its
-    // deadline replaces the timeout. A CANVAS answer (2005) has the CANVAS info of later deltas merged in. A
+    // deadline replaces the timeout. A CANVAS answer (2005) has the CANVAS info of later deltas merged in.
+    // A full status (1002) or CANVAS answer that may be older than what the session knows is read again before the
+    // deadline, so an answer returned is one status_snapshot() has taken. A
     // request that was never handed to the connection fails with Stale, Expired (a Timeout) or NotSent (a
     // std::runtime_error); every other failure may follow a request the printer received. The connection writes no
     // request whose deadline has passed, so one that timed out behind a stalled write is not sent later.
