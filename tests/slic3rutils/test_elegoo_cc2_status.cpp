@@ -2014,7 +2014,7 @@ TEST_CASE("A stopped print followed by a panel activity allows a start once idle
     // The printer keeps the stopped job's uuid (not observed on a device: no stop recording).
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002));
-    status.apply_delta(1, machine_status(1, 2504)); // stopped, uuid kept
+    status.apply_delta(1, {{"machine_status", {{"status", 1}, {"sub_status", 2504}}}, {"print_status", {{"state", ""}}}}); // uuid kept
     REQUIRE(status.start_allowed());
     status.apply_delta(2, {{"machine_status", {{"status", 3}}}});
     status.apply_delta(3, delta_sub(1157));
@@ -2072,6 +2072,27 @@ TEST_CASE("A new run that reports its state before its uuid names no file of the
     CHECK(status.job_filename() == "b.gcode");
 }
 
+TEST_CASE("An Idle status that contradicts itself allows no start", "[ElegooCC2Status]")
+{
+    const std::string kind = GENERATE(as<std::string>{}, "printing without a uuid", "uuid that is not a string");
+    CAPTURE(kind);
+    json full = {{"machine_status", {{"status", 1}}}, {"print_status", {{"state", "printing"}, {"filename", "a.gcode"}}}};
+    if (kind == "uuid that is not a string")
+        full["print_status"]["uuid"] = 7;
+    ElegooCC2Status status;
+    status.apply_full(full);
+    CHECK_FALSE(status.start_allowed());
+}
+
+TEST_CASE("A stop of the job before does not allow a start once another job is named", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(job_status(1, 2504, "job-a"));
+    REQUIRE(status.start_allowed());
+    status.apply_delta(1, {{"print_status", {{"uuid", "job-b"}}}});
+    CHECK_FALSE(status.start_allowed());
+}
+
 TEST_CASE("A status outside printing reported alone over 2075 ends the run", "[ElegooCC2Status]")
 {
     const int code = GENERATE(0, 11, 12);
@@ -2083,7 +2104,93 @@ TEST_CASE("A status outside printing reported alone over 2075 ends the run", "[E
     CHECK_FALSE(status.job_running());
 }
 
+TEST_CASE("A start needs a well-formed uuid field and a state that agrees with Idle", "[ElegooCC2Status]")
+{
+    // print_status of a printer that says status 1. The recorded Idle has "" for both, and a finished print "complete".
+    const auto [print_status, allowed] = GENERATE(table<std::string, bool>({
+        {R"({"uuid":"","state":""})", true},
+        {R"({"uuid":"","state":"complete"})", true},
+        {R"({"uuid":""})", true},
+        {R"({"state":""})", false},
+        {R"({"uuid":null,"state":""})", false},
+        {R"({"uuid":"","state":7})", false},
+        {R"({"uuid":"","state":"printing"})", false},
+        {R"({"uuid":"","state":"paused"})", false},
+    }));
+    CAPTURE(print_status);
+    ElegooCC2Status status;
+    status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"print_status", json::parse(print_status)}});
+    CHECK(status.consistent() == allowed);
+    CHECK(status.start_allowed() == allowed);
+
+    // A delta that breaks the field counts as well.
+    status.apply_delta(1, {{"print_status", {{"uuid", 7}}}});
+    CHECK_FALSE(status.start_allowed());
+}
+
+TEST_CASE("A printing status whose state has not followed yet is consistent", "[ElegooCC2Status]")
+{
+    // canvas_probe_192.168.100.10_1795959429646.json: the preparation reports status 2 and its uuid with state "".
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", 2}}}});
+    status.apply_delta(2, {{"print_status", {{"uuid", "job-a"}, {"filename", "a.gcode"}}}});
+    CHECK(status.consistent());
+}
+
+TEST_CASE("A printing status without a uuid is inconsistent and an activity without one is not", "[ElegooCC2Status]")
+{
+    const auto [code, state, consistent] = GENERATE(table<int, std::string, bool>(
+        {{2, "", false}, {15, "", false}, {4, "", true}, {11, "", true}, {11, "printing", false}, {4, "paused", false}}));
+    CAPTURE(code, state);
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", code}}}, {"print_status", {{"state", state}}}});
+    CHECK(status.consistent() == consistent);
+}
+
 // Table rows W7, W8.
+TEST_CASE("The end of the job before does not allow a start while another job is named", "[ElegooCC2Status]")
+{
+    json ended = job_status(1, 0, "job-a"); // the printer kept the uuid
+    if (GENERATE(true, false))
+        ended["machine_status"]["sub_status"] = 2504; // stopped
+    else
+        ended["print_status"]["state"] = "complete";
+    CAPTURE(ended.dump());
+    ElegooCC2Status status;
+    status.apply_full(ended);
+    REQUIRE(status.start_allowed());
+
+    status.apply_delta(1, {{"print_status", {{"uuid", "job-b"}}}});
+    CHECK_FALSE(status.start_allowed());
+    // A full status repeats the old end next to the new uuid.
+    json repeated                    = ended;
+    repeated["print_status"]["uuid"] = "job-b";
+    status.apply_full(repeated);
+    CHECK_FALSE(status.start_allowed());
+
+    SECTION("Until the named job reports its own end")
+    {
+        status.apply_delta(2, ended.at("machine_status").at("sub_status") == 2504 ? delta_sub(2504) :
+                                                                                    json{{"print_status", {{"state", "complete"}}}});
+        CHECK(status.start_allowed());
+    }
+    SECTION("Until the named job has run")
+    {
+        status.apply_delta(2, machine_status(2, 2075));
+        CHECK(status.job_confirmed());
+        status.apply_delta(3, {{"machine_status", {{"status", 3}}}}); // a filament load from the panel
+        status.apply_delta(4, machine_status(1, 0));
+        CHECK(status.start_allowed());
+    }
+    SECTION("Until the printer names no job")
+    {
+        status.apply_delta(2, {{"print_status", {{"uuid", ""}}}});
+        CHECK(status.start_allowed());
+    }
+}
+
 // Table rows W1-W4.
 TEST_CASE("A run that begins under the uuid of a finished print has no confirmed job", "[ElegooCC2Status]")
 {

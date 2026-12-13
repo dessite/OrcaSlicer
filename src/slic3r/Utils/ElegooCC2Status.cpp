@@ -200,7 +200,7 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
     const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
     const bool same_job                  = job_uuid() == string_at(full, {"print_status", "uuid"});
-    m_status                             = full;
+    const json replaced                  = std::exchange(m_status, full);
     if (canvas.is_object() && !m_status.contains("canvas_info"))
         m_status["canvas_info"] = std::move(canvas);
     // Only within one job: another job's pause or failure is not this one's.
@@ -211,7 +211,7 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     // A new job only for a uuid it names: a cleared or missing one may still be the activity's frame.
     const std::string full_uuid = string_at(full, {"print_status", "uuid"});
     track_inherited_sub_status(full, full_uuid.empty() || same_job, last_status, last_sub);
-    track_job(full, false);
+    track_job(full, &replaced);
     track_filament_change(full, now);
 }
 
@@ -229,23 +229,24 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
     const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
     merge(m_status, result_6000);
     track_inherited_sub_status(result_6000, std::nullopt, last_status, last_sub);
-    track_job(result_6000, true);
+    track_job(result_6000, nullptr);
     track_filament_change(result_6000, now);
     return delta;
 }
 
-void ElegooCC2Status::track_job(const json& frame, bool delta)
+void ElegooCC2Status::track_job(const json& frame, const json* replaced)
 {
     // A new job: the frame names a uuid other than the current one.
     const std::string frame_uuid = string_at(frame, {"print_status", "uuid"});
-    if (!frame_uuid.empty() && frame_uuid != m_job_uuid) {
+    const bool new_job = !frame_uuid.empty() && frame_uuid != m_job_uuid;
+    if (new_job) {
         m_job_uuid = frame_uuid;
         m_job_name.clear();
         m_job_layers = 0;
         m_finished_job.reset();
         m_complete_superseded = false;
     }
-    if (delta && !frame_uuid.empty() && frame_uuid == m_over_uuid)
+    if (!replaced && !frame_uuid.empty() && frame_uuid == m_over_uuid)
         m_over_uuid.clear();
     // A uuid during a run names it when it had none, and is a new job, whose end was not seen, when it had another.
     const bool in_run = job_running();
@@ -284,13 +285,24 @@ void ElegooCC2Status::track_job(const json& frame, bool delta)
         (frame_sub == 2077 || (!m_complete_superseded && string_at(frame, {"print_status", "state"}) == "complete")))
         m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
+    // Whether the frame reports an end, which is then the current job's. A full status that repeats the end already in
+    // the status reports none: next to a uuid it names for the first time, that end is the job before's.
+    const bool ended = ((frame_sub == 2077 || frame_sub == 2504) && !(replaced && sub_status_of(*replaced) == *frame_sub)) ||
+                       (string_at(frame, {"print_status", "state"}) == "complete" &&
+                        !(replaced && string_at(*replaced, {"print_status", "state"}) == "complete"));
+    if (ended)
+        m_job_unstarted = false;
+    else if (new_job)
+        m_job_unstarted = true;
+
     // The run, from the merged state. An activity outside a print, with its own stages (push_status), a pause or a
     // failure reported during one included, ends it like Idle, FINISH and FAILED.
     const bool no_run = m_job_state == JobState::None || m_job_state == JobState::Ended;
     const bool paused = gcode_state() == GcodeState::Pause && !activity(m_status);
     if (printing_run() || paused) {
         if (no_run) {
-            m_run_uuid = job_uuid();
+            m_job_unstarted = false;
+            m_run_uuid      = job_uuid();
             ++m_run_serial;
             m_job_name = name; // the preceding run may have kept its uuid
             m_complete_superseded = false;
@@ -311,7 +323,7 @@ void ElegooCC2Status::track_job(const json& frame, bool delta)
     if (!job_running()) {
         const GcodeState state = gcode_state();
         const bool over        = state == GcodeState::Finish || state == GcodeState::Failed;
-        if (over && !job_uuid().empty())
+        if (over && !m_job_unstarted && !job_uuid().empty())
             m_over_uuid = job_uuid();
         else if ((over || raw_status() == 1) && !m_run_uuid.empty())
             m_over_uuid = m_run_uuid;
@@ -458,9 +470,22 @@ bool ElegooCC2Status::resumable() const
     return m_job_state == JobState::Paused && job_confirmed() && raw_status() != 15 && (sub_status == 2502 || sub_status == 2505);
 }
 
+bool ElegooCC2Status::consistent() const
+{
+    const json* uuid  = find(m_status, {"print_status", "uuid"});
+    const json* state = find(m_status, {"print_status", "state"});
+    if (!uuid || !uuid->is_string() || (state && !state->is_string()))
+        return false;
+    const int status    = raw_status();
+    const bool printing = state && (*state == "printing" || *state == "paused");
+    if (printing && (status == 1 || job_uuid().empty()))
+        return false;
+    return !job_uuid().empty() || (status != 2 && status != 15);
+}
+
 bool ElegooCC2Status::start_allowed() const
 {
-    if (raw_status() != 1)
+    if (raw_status() != 1 || !consistent() || (m_job_unstarted && !job_uuid().empty()))
         return false;
     const int sub_status = sub_status_of(m_status);
     if (sub_status != m_inherited_sub_status && (active_phase(sub_status) || paused_sub_status(sub_status) || sub_status == 2503))

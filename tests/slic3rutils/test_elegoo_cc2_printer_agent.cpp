@@ -3988,3 +3988,21 @@ TEST_CASE("A resume is sent only to a paused print", "[ElegooCC2PrinterAgent]")
     CHECK(printer->count(1023) == 0);
     rig.finish();
 }
+
+TEST_CASE("Send refuses a status that contradicts itself about a job", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // Idle, but printing: our file without a job, or another file.
+    const bool other_file = GENERATE(false, true);
+    CAPTURE(other_file);
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer  = std::make_shared<FakePrinter>();
+    printer->full = {{"machine_status", {{"status", 1}}}, {"print_status", {{"state", "printing"}, {"filename", upload_name}}}};
+    if (other_file)
+        printer->full["print_status"].update({{"uuid", "job-A"}, {"filename", "other.gcode"}});
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
+    CHECK(run.result != BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.printer->puts == 0);
+    rig.finish();
+}

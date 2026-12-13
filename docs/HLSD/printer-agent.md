@@ -264,7 +264,10 @@ replaced whole; a gap in the delta ids requests a new full status) and renders t
 `push_status` that `MachineObject` parses. The printer clears the job about 70 ms after a print ends,
 so FINISH is latched from the end-of-print frames until the next job, with the finished job's name.
 `start_allowed()` is a whitelist: Idle without a job or with a superseded job ID, Finish, or a stopped print. Every other
-state, including a printer still filing an upload (status 11), refuses a start. A job's file name counts only
+state, including a printer still filing an upload (status 11), refuses a start. The status must also be
+`consistent()`: the job's uuid is a string, empty only where neither the status nor the state speaks of a print, and an idle
+printer does not say that it prints or is paused. The end of the job before (2504, 2077, "complete") allows no
+start once the printer names another job, until that job runs or reports its own end. A job's file name counts only
 once a frame reports it for the current run, even when the previous run kept the same job ID.
 
 A job ends when the printer reports its end or is idle; initialization (0), a file transfer (11) and video composing
@@ -364,8 +367,8 @@ opt-ins). The camera serves a few viewers at a time; the preview holds one conne
 **Print and Send.** The job holds the session and the agent's shared state itself, so releasing the agent
 ends the job with an error instead of freeing what it uses. One job runs per printer serial number. Before
 the transfer it checks on the GUI thread that the selected preset still resolves to the connected target. Before
-the first byte it reads the status (a Print needs `start_allowed()`, and neither operation overwrites the
-file being printed) and the free storage (1048). The PUT goes to the preset's address over a connection
+the first byte it reads the status (a Print needs `start_allowed()`, a Send at least a consistent status, and neither
+operation overwrites the file being printed) and the free storage (1048). The PUT goes to the preset's address over a connection
 of its own, so right before the first 1 MiB chunk `GET /system/info` must report the same model and
 serial number as the session; the local checks are repeated after that request. Chunks are not retried.
 A Print then waits for status 11 to clear and, before every start (1020), reads the status and the CANVAS

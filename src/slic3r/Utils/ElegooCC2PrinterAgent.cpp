@@ -1116,12 +1116,12 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     }
 
     // Nothing is sent while a Print would not start, or while the printer prints a file of this name or one whose name
-    // it does not report.
+    // it does not report, or its status contradicts itself.
     static void check_state(const ElegooCC2Status& status, bool start, const std::string& name)
     {
         if (status.start_allowed())
             return;
-        if (start)
+        if (start || !status.consistent())
             throw JobFailed{printer_printing()};
         const std::string active = status.job_filename();
         if (active == name)

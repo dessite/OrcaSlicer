@@ -42,6 +42,9 @@ public:
     // The confirmed job has paused, for a user or an exception: not while it is still pausing (2501), and not while the
     // printer recovers from a power loss (status 15).
     bool resumable() const;
+    // The job fields are well formed and agree with the status: the uuid is a string, empty only where the status and
+    // state speak of no print, and an idle printer does not say that it prints or is paused.
+    bool consistent() const;
     // The run prints and does not know its tray: one CANVAS read tells it.
     bool needs_job_tray() const { return m_job_state == JobState::Printing && !m_last_tray; }
     // The canvas_info of a CANVAS read made for run_serial run: applied only while that run still needs its tray, so a
@@ -52,7 +55,8 @@ public:
     void set_total_layers(const std::string& uuid, int layers);
 
     GcodeState gcode_state() const;
-    // Whether a new job may be started now: status 1 and Idle with no current job, Finish, or Failed after a stop (2504).
+    // Whether a new job may be started now: a consistent status 1 and Idle with no current job, Finish, or Failed after
+    // a stop (2504). The end of the job before allows nothing once the printer names another one.
     bool start_allowed() const;
     std::string job_uuid() const;
     // The file name reported for this run; empty without a job or before its name arrived.
@@ -74,7 +78,8 @@ public:
 private:
     // Follows the job, latches and releases FINISH and keeps the running stage, from the fields the incoming
     // frame (a delta or a full status) carries: values only inherited in the merged status may be stale.
-    void track_job(const nlohmann::json& frame, bool delta);
+    // replaced: the merged status a full status took the place of; null for a delta.
+    void track_job(const nlohmann::json& frame, const nlohmann::json* replaced);
     // Opens, advances and closes the filament change window from the fields the incoming frame carries.
     void track_filament_change(const nlohmann::json& frame, Clock::time_point now);
     // Keeps m_inherited_sub_status from a frame and the status and sub status before it: a delta (full_same_job
@@ -115,6 +120,8 @@ private:
     // The uuid of the last job known to be over. The printer may keep it into the next run, which is not that job; a
     // delta that names it during a run takes it back, a full status only repeats it.
     std::string m_over_uuid;
+    // m_job_uuid was named outside a run and without its own end: the end in the status is the job before's.
+    bool m_job_unstarted = false;
     // The sub status an activity outside a print began over, or the one it ended over, until a frame reports one.
     std::optional<int> m_inherited_sub_status;
 
