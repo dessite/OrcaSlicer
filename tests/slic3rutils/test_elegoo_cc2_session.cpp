@@ -425,6 +425,13 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 case 9027: // A print prepares, without a uuid of its own.
                     delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 1045}}}});
                     break;
+                case 9028: // A delta, a gap, then the print ends and another, whose uuid is lost, prints before the full status
+                           // that repairs the gap is answered.
+                    delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
+                    delta_id += 2;
+                    delta(delta_id, {{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"print_status", {{"uuid", ""}}}});
+                    delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}});
+                    break;
                 case 9021: // The printer stops reading, as on a stalled link.
                     until([&] { return seen->release_reads.load(); }, 20s);
                     continue;
@@ -1568,6 +1575,35 @@ TEST_CASE("A print that ended while a delta gap is repaired does not confirm the
     (void) p.call(9025).get();
     REQUIRE(until([&] { return p.session->synced_status().has_value() && p.session->status_snapshot().job_uuid() == "jobB"; }));
     CHECK_NOTHROW(stop("jobB").get());
+    p.finish();
+}
+
+TEST_CASE("Commands for a job that began in a delta gap are sent until it ends", "[ElegooCC2Session]")
+{
+    Options o;
+    o.print_at_connect  = true;
+    o.resync_uuid       = "jobB"; // kept by the printer after jobB has ended
+    o.resync_sub_status = 2075;
+    Printer p(o);
+    REQUIRE(p.connected());
+    const auto send = [&](int method, const std::string& job) {
+        return p.session->rpc(method, json::object(), 1s, Session::Guard{p.session->generation(), job, Clock::now() + 1s});
+    };
+    (void) p.call(9028).get();
+    REQUIRE(until([&] { return p.session->synced_status().has_value(); }));
+    REQUIRE(p.session->status_snapshot().job_uuid() == "jobB");
+    for (const int method : {1021, 1022}) {
+        CAPTURE(method);
+        CHECK_NOTHROW(send(method, "jobB").get());
+        CHECK_THROWS_AS(send(method, "jobA").get(), Session::Stale);
+    }
+    (void) p.call(9024).get(); // jobB ends in another gap
+    REQUIRE(until([&] { return p.session->synced_status().has_value(); }));
+    REQUIRE(p.session->status_snapshot().job_running());
+    for (const int method : {1021, 1022, 1023}) {
+        CAPTURE(method);
+        CHECK_THROWS_AS(send(method, "jobB").get(), Session::Stale);
+    }
     p.finish();
 }
 

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace Slic3r {
 
@@ -26,9 +27,9 @@ public:
     void apply_full(const nlohmann::json& result_1002, Clock::time_point now = Clock::now());
     // Merges a delta: objects recursively, arrays and exception_status replaced whole.
     Delta apply_delta(int id, const nlohmann::json& result_6000, Clock::time_point now = Clock::now());
-    // A delta that cannot be merged, because an earlier one was lost or no full status came yet: the next full status
-    // replaces it, except that it does not say that a job ran or ended in between. apply_delta does this for a Gap or
-    // Reset.
+    // A delta that cannot be merged, because an earlier one was lost or no full status came yet. The next full status
+    // replaces it, except that it does not say which jobs ran or ended in between, nor in which order. apply_delta does
+    // this for a Gap or Reset.
     void miss_delta(const nlohmann::json& result_6000);
     // The canvas_info of a CANVAS read (2005) sent during run `run`; anything but an object, for a read that failed,
     // withdraws the slots. An active run keeps its last displayed tray while it refreshes it. A read sent before
@@ -87,6 +88,11 @@ private:
     // replaced: the merged status a full status took the place of; null for a delta.
     void track_job(const nlohmann::json& frame, const nlohmann::json* replaced);
     void end_run();
+    // Merges a delta and follows the job in it.
+    void follow(const nlohmann::json& delta);
+    // Follows the job through the missed deltas, in their order, up to the full status that repairs the gap. The deltas
+    // lost between them are unknown, so in doubt the job that the full status names is over.
+    void follow_missed(const nlohmann::json& full);
     // Opens, advances and closes the filament change window from the fields the incoming frame carries.
     void track_filament_change(const nlohmann::json& frame, Clock::time_point now);
     // Keeps m_inherited_sub_status from a frame and the status and sub status before it: a delta (full_same_job
@@ -131,17 +137,10 @@ private:
     // m_job_uuid was named outside a run and without its own end: the end in the status is the job before's.
     bool m_job_unstarted = false;
     std::optional<std::string> m_paused_uuid; // m_run_uuid of the run that last reported a pause (2502 or 2505) of its own
-    // The phase in the status is that of a job the printer said was complete; it has reported none since.
+    // The phase in the status is that of a job the printer said was complete, or that a missed delta ended or replaced; it
+    // has reported none since.
     bool m_phase_ended = false;
-    // From the deltas missed since the last full status.
-    struct Missed
-    {
-        std::string uuid;          // the last one named
-        bool printed = false;      // that job was seen to print, or a job was while none was named
-        bool ended   = false;      // and a later delta, or the same, said that it ended
-        std::optional<int> status; // the last machine status reported
-    };
-    Missed m_missed;
+    std::vector<nlohmann::json> m_missed; // the deltas missed since the last full status, in their order
     // The sub status an activity outside a print began over, or the one it ended over, until a frame reports one.
     std::optional<int> m_inherited_sub_status;
 

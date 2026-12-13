@@ -2285,8 +2285,9 @@ TEST_CASE("An end in a delta the status could not take closes the job it was of"
         {{machine_status(14, 0)}, PRINT_UUID, false},
         {{machine_status(1, 0)}, PRINT_UUID, false},
         {{{{"print_status", {{"state", "complete"}}}}}, PRINT_UUID, false},
+        {{finished, machine_status(2, 2075)}, PRINT_UUID, false},       // the next print was seen, its uuid was not
         {{machine_status(2, 2502), delta_sub(2075)}, PRINT_UUID, true}, // no end
-        {{finished, named_b}, "job-b", true},                          // the end of the job before
+        {{finished, named_b}, "job-b", true},                           // the end of the job before
         {{named_b, finished}, "job-b", false},
     }));
     CAPTURE(json(missed).dump(), uuid);
@@ -2304,6 +2305,36 @@ TEST_CASE("An end in a delta the status could not take closes the job it was of"
     status.apply_delta(1, {{"print_status", {{"uuid", "job-c"}}}});
     CHECK(status.job_confirmed());
     status.apply_full(job_status(2, 1045, "job-c"));
+    CHECK(status.job_confirmed());
+}
+
+// Table row W15, with another job after the end.
+TEST_CASE("An end in a missed delta is not of the job that printed after it when the one before is known", "[ElegooCC2Status]")
+{
+    const bool known = GENERATE(true, false);
+    CAPTURE(known);
+    ElegooCC2Status status;
+    if (known)
+        status.apply_full(result_of(PRINT_1002));
+    status.miss_delta(machine_status(1, 0));
+    status.miss_delta(machine_status(2, 2075));
+    json full                     = job_status(2, 2075, "job-b");
+    full["print_status"]["state"] = "printing";
+    status.apply_full(full);
+    REQUIRE(status.job_running());
+    CHECK(status.job_confirmed() == known); // of no known job, the end may be of job-b
+}
+
+TEST_CASE("A print goes on through a delta gap that shows no end of it", "[ElegooCC2Status]")
+{
+    const json missed = GENERATE(json{{"heater_bed", {{"temperature", 35}}}}, delta_sub(1045), machine_status(2, 2502));
+    CAPTURE(missed.dump());
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    const auto run = status.run_serial();
+    status.miss_delta(missed);
+    status.apply_full(result_of(PRINT_1002));
+    CHECK(status.run_serial() == run);
     CHECK(status.job_confirmed());
 }
 
@@ -2415,6 +2446,7 @@ TEST_CASE("A print seen only while a gap was repaired is over once the printer i
         {{job_status(2, 2502, "job-b")}, false},
         {{delta_sub(2075)}, false}, // its name was lost: the idle status gives it
         {{delta_sub(2075), finished}, false},
+        {{finished, preparing, named_b}, false},                    // the end is of the job before
         {{prints_b, {{"machine_status", {{"status", 3}}}}}, false}, // a filament load from the panel
         // job-b is only announced, and nothing of it was seen to run.
         {{named_b}, true},
@@ -2474,6 +2506,120 @@ TEST_CASE("A print that ended while a gap was repaired shows as ended like the o
     CHECK_FALSE(status.job_confirmed());
 }
 
+// Table row W29.
+TEST_CASE("A job that began in a delta gap takes commands only while its own run goes on", "[ElegooCC2Status]")
+{
+    const json complete = {{"print_status", {{"state", "complete"}}}}, named_b = {{"print_status", {{"uuid", "job-b"}}}};
+    const json ends = GENERATE_COPY(machine_status(2, 2077), machine_status(1, 0), job_status(1, 0, ""), machine_status(14, 0), complete);
+    // The last two are half a machine status, as the printer reports only what changed.
+    const json prints  = GENERATE(machine_status(2, 2075), machine_status(2, 2502), json({{"machine_status", {{"status", 2}}}}),
+                                  delta_sub(2075));
+    const json cleared = {{"print_status", {{"uuid", ""}}}};
+    // The order of what was missed, then whether job-b takes commands when the full status shows it printing, and when that
+    // one is idle and the next run comes under its uuid.
+    const auto [missed, printing, next_run] = GENERATE_COPY(table<std::vector<json>, bool, bool>({
+        {{}, true, true},
+        {{ends}, true, true},
+        {{cleared}, true, true}, // the printer clears the uuid after an end
+        {{prints}, true, false}, // idle: it may have been job-b, its name lost
+        {{prints, ends}, true, false},
+        {{ends, prints}, true, false},
+        {{prints, ends, prints}, true, false},
+        {{ends, prints, ends}, false, false}, // the second end may be job-b's
+        {{ends, named_b}, true, true},
+        {{prints, ends, named_b}, true, true},
+        {{ends, prints, named_b}, true, false},
+        {{named_b, ends}, false, false},
+        {{named_b, ends, prints}, false, false},
+        {{ends, prints, named_b, ends}, false, false},
+    }));
+    CAPTURE(json(missed).dump());
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    for (const json& delta : missed)
+        status.miss_delta(delta);
+    if (GENERATE(true, false)) {
+        json full                     = job_status(2, 2075, "job-b");
+        full["print_status"]["state"] = "printing";
+        status.apply_full(full);
+        REQUIRE(status.job_running());
+        CHECK(status.job_confirmed() == printing);
+        status.apply_full(full); // repeats it
+        CHECK(status.job_confirmed() == printing);
+        status.apply_delta(1, machine_status(2, 2077));
+        CHECK_FALSE(status.job_confirmed());
+        status.apply_delta(2, machine_status(2, 1045)); // still under the uuid of job-b
+        CHECK_FALSE(status.job_confirmed());
+    } else {
+        status.apply_full(job_status(1, 0, "job-b"));
+        REQUIRE_FALSE(status.job_running());
+        status.apply_delta(1, machine_status(2, 1045));
+        REQUIRE(status.job_running());
+        CHECK(status.job_confirmed() == next_run);
+    }
+}
+
+// Table row W30.
+TEST_CASE("An end missed in a delta gap closes the job that can have ended", "[ElegooCC2Status]")
+{
+    // The printer before the gap: not read yet, idle, running a print whose uuid has not come, busy with a filament load
+    // that interrupted a print, one that has reported half of a failure, or complete over the last phase of a print.
+    enum { Unknown, Idle, Nameless, Interrupted, Failed, Complete };
+    const json ended  = GENERATE(machine_status(2, 2077), machine_status(14, 0), delta_sub(2504));
+    const json idle   = GENERATE(machine_status(1, 0), job_status(1, 0, "")); // the uuid may stay into the next run
+    const json prints = machine_status(2, 2075), upload = machine_status(11, 3000);
+    const json named_b = {{"print_status", {{"uuid", "job-b"}}}}, named_c = {{"print_status", {{"uuid", "job-c"}}}};
+    // As in row W29: whether job-b, which the full status names, takes commands.
+    const auto [before, missed, printing, next_run] = GENERATE_COPY(table<int, std::vector<json>, bool, bool>({
+        {Unknown, {ended, prints}, false, false},
+        {Unknown, {named_c, ended}, true, true},
+        {Idle, {idle}, true, true}, // the end of a file transfer, no job's
+        {Idle, {upload, idle}, true, true},
+        {Idle, {idle, prints}, true, false},
+        {Idle, {ended}, false, false}, // of a job whose beginning was lost
+        {Idle, {upload, ended}, false, false},
+        {Idle, {named_c, ended}, true, true},
+        {Idle, {named_c, prints}, true, true},
+        {Nameless, {named_b}, true, false},
+        {Nameless, {prints}, true, false},
+        {Nameless, {ended}, false, false},
+        {Nameless, {ended, named_b}, true, true},
+        {Interrupted, {ended}, true, true},
+        {Failed, {delta_sub(2504)}, true, true}, // its other half
+        {Failed, {delta_sub(0)}, true, true},
+        {Complete, {idle}, true, true},
+        {Complete, {ended}, false, false}, // "complete" comes last
+    }));
+    CAPTURE(before, json(missed).dump());
+    ElegooCC2Status status;
+    int id = 0;
+    if (before == Idle)
+        status.apply_full(result_of(IDLE_1002));
+    if (before != Unknown && before != Idle)
+        status.apply_full(result_of(PRINT_1002));
+    if (before == Nameless)
+        for (const json& delta : {ended, idle, machine_status(2, 1045)})
+            status.apply_delta(++id, delta);
+    if (before == Interrupted)
+        status.apply_delta(++id, machine_status(3, 1150));
+    if (before == Failed)
+        status.apply_delta(++id, {{"machine_status", {{"status", 14}}}});
+    if (before == Complete)
+        status.apply_delta(++id, {{"print_status", {{"state", "complete"}}}});
+    for (const json& delta : missed)
+        status.miss_delta(delta);
+    if (GENERATE(true, false)) {
+        status.apply_full(job_status(2, 2075, "job-b"));
+        REQUIRE(status.job_running());
+        CHECK(status.job_confirmed() == printing);
+    } else {
+        status.apply_full(job_status(1, 0, "job-b"));
+        status.apply_delta(++id, machine_status(2, 1045));
+        REQUIRE(status.job_running());
+        CHECK(status.job_confirmed() == next_run);
+    }
+}
+
 // Table row W31.
 TEST_CASE("A full status that still says complete does not end the print that began since", "[ElegooCC2Status]")
 {
@@ -2482,7 +2628,8 @@ TEST_CASE("A full status that still says complete does not end the print that be
         {{{"machine_status", {{"status", 2}}}}, {{"print_status", {{"uuid", "job-b"}}}}},
         {job_status(2, 1045, "job-b")},
     }));
-    CAPTURE(json(start).dump());
+    const bool gap                = GENERATE(true, false);
+    CAPTURE(json(start).dump(), gap);
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002));
     std::vector<json> deltas;
@@ -2492,7 +2639,10 @@ TEST_CASE("A full status that still says complete does not end the print that be
     json full = result_of(PRINT_1002);
     int id    = 0;
     for (const json& delta : deltas) {
-        status.apply_delta(++id, delta);
+        if (gap)
+            status.miss_delta(delta);
+        else
+            status.apply_delta(++id, delta);
         full.merge_patch(delta);
     }
     REQUIRE(full.at("print_status").at("state") == "complete");
@@ -2501,6 +2651,48 @@ TEST_CASE("A full status that still says complete does not end the print that be
         CHECK(status.gcode_state() == GcodeState::Running);
         CHECK(status.job_confirmed());
     }
+}
+
+TEST_CASE("Missed deltas with none lost between them allow no more than the same deltas in order", "[ElegooCC2Status]")
+{
+    const auto named = [](const char* uuid) { return json{{"print_status", {{"uuid", uuid}}}}; };
+    const auto state = [](const char* value) { return json{{"print_status", {{"state", value}}}}; };
+    json paused = job_status(2, 2502, "job-a"), finished = job_status(1, 0, "");
+    paused["print_status"]["state"]   = "paused";
+    finished["print_status"]["state"] = "complete";
+    const json before = GENERATE_COPY(result_of(PRINT_1002), result_of(IDLE_1002), job_status(2, 2077, "job-a"), paused, finished);
+    const std::vector<json> reports = {{{"machine_status", {{"status", 2}}}}, delta_sub(1405), delta_sub(2075), delta_sub(2502), delta_sub(2077),
+                                       delta_sub(2504), machine_status(1, 0), named("job-b"), named(""), state("printing"), state("complete")};
+    std::vector<std::string> looser;
+    const auto compare = [&](const ElegooCC2Status& gap, const ElegooCC2Status& order, const json& missed) {
+        if ((gap.job_confirmed() && !order.job_confirmed()) || (gap.resumable() && !order.resumable()) ||
+            (gap.start_allowed() && !order.start_allowed()))
+            looser.push_back(missed.dump());
+    };
+    for (const json& first : reports)
+        for (const json& second : reports) {
+            ElegooCC2Status gap, order;
+            gap.apply_full(before);
+            order.apply_full(before);
+            json full = before, missed = json::array();
+            for (const json& delta : {first, second}) {
+                const json last = full;
+                full.merge_patch(delta);
+                if (full == last)
+                    continue; // the printer reports changes
+                gap.miss_delta(delta);
+                order.apply_delta(static_cast<int>(missed.size()) + 1, delta);
+                missed.push_back(delta);
+            }
+            gap.apply_full(full);
+            order.apply_full(full);
+            compare(gap, order, missed);
+            gap.apply_delta(1, machine_status(2, 1045)); // the next run
+            order.apply_delta(static_cast<int>(missed.size()) + 1, machine_status(2, 1045));
+            compare(gap, order, missed);
+        }
+    CAPTURE(looser.empty() ? "" : looser.front());
+    CHECK(looser.size() == 0);
 }
 
 // Table row W28.
@@ -2557,6 +2749,20 @@ TEST_CASE("A full status that repeats the complete of a print keeps it finished"
     status.apply_full(full);
     CHECK(status.gcode_state() == GcodeState::Finish);
     status.apply_delta(2, machine_status(1, 0));
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    CHECK(status.start_allowed());
+}
+
+TEST_CASE("A print seen only in a delta gap is finished when the idle printer says complete", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    for (const Frame& frame : END_OF_PRINT)
+        apply_frame(status, frame.text);
+    status.miss_delta(job_status(2, 2075, "job-b"));
+    json full                     = job_status(1, 0, "job-b");
+    full["print_status"]["state"] = "complete"; // as of the print before
+    status.apply_full(full);
     CHECK(status.gcode_state() == GcodeState::Finish);
     CHECK(status.start_allowed());
 }
@@ -2701,6 +2907,26 @@ TEST_CASE("A pause of the job before does not allow a resume of the job named ov
     CHECK_FALSE(status.resumable());
     status.apply_delta(by_delta ? 4 : 3, delta_sub(2502)); // job-b's own
     CHECK(status.resumable());
+}
+
+TEST_CASE("A pause found after a delta gap can be resumed when a missed delta showed another phase before it", "[ElegooCC2Status]")
+{
+    // Without one, the full status may repeat the pause of the job before.
+    const auto [missed, resumable] = GENERATE(table<std::vector<json>, bool>({
+        {{delta_sub(1405)}, true},
+        {{machine_status(1, 0), machine_status(2, 2075), delta_sub(2502)}, true},
+        {{{{"machine_status", {{"status", 2}}}}}, false},
+        {{{{"print_status", {{"uuid", "job-b"}}}}}, false},
+    }));
+    CAPTURE(json(missed).dump());
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2502));
+    for (const json& delta : missed)
+        status.miss_delta(delta);
+    status.apply_full(job_status(2, 2502, "job-b"));
+    REQUIRE(status.job_confirmed());
+    CHECK(status.resumable() == resumable);
 }
 
 TEST_CASE("A pause reported before the run's uuid can be resumed once the uuid arrives", "[ElegooCC2Status]")

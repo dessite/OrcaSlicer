@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace Slic3r {
 
@@ -205,10 +206,11 @@ bool active_phase(int sub_status)
 
 void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
 {
-    // A full status has no canvas_info: the CANVAS info stays as the last CANVAS read and the deltas left it. A full
-    // status without a sub status keeps the last one a frame reported.
+    // A full status has no canvas_info: the CANVAS info stays as the last CANVAS read and the merged deltas left it. A
+    // full status without a sub status keeps the last one a frame reported.
     const json full                   = result_1002.is_object() ? result_1002 : json::object();
     json canvas                       = m_status.contains("canvas_info") ? m_status.at("canvas_info") : json();
+    follow_missed(full);
     const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
     const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
     const bool same_job                  = job_uuid() == string_at(full, {"print_status", "uuid"});
@@ -222,18 +224,8 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     // Only what the full status itself says: the kept values belong to what came before it.
     // A new job only for a uuid it names: a cleared or missing one may still be the activity's frame.
     const std::string full_uuid = string_at(full, {"print_status", "uuid"});
-    // A print seen in the missed deltas, whose uuid none of them named, is the one the full status names.
-    if (m_missed.printed && m_missed.uuid.empty())
-        m_missed.uuid = full_uuid;
-    if (m_missed.ended) {
-        const std::string& known = m_missed.uuid.empty() ? m_job_uuid : m_missed.uuid;
-        m_run_uuid = m_over_uuid = known.empty() ? full_uuid : known; // of the last run, though it was never seen
-        if (job_running())
-            end_run();
-    }
     track_inherited_sub_status(full, full_uuid.empty() || same_job, last_status, last_sub);
     track_job(full, &replaced);
-    m_missed = {};
     track_filament_change(full, now);
 }
 
@@ -249,34 +241,73 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
     }
     if (!result_6000.is_object())
         return delta;
-    const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
-    const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
-    merge(m_status, result_6000);
-    track_inherited_sub_status(result_6000, std::nullopt, last_status, last_sub);
-    track_job(result_6000, nullptr);
+    follow(result_6000);
     track_filament_change(result_6000, now);
     return delta;
 }
 
 void ElegooCC2Status::miss_delta(const json& result_6000)
 {
-    if (const std::string uuid = string_at(result_6000, {"print_status", "uuid"}); !uuid.empty()) {
-        if (m_missed.ended) // what was seen so far was of the job before
-            m_missed.printed = m_missed.ended = false;
-        m_missed.uuid = uuid;
+    if (result_6000.is_object())
+        m_missed.push_back(result_6000);
+}
+
+void ElegooCC2Status::follow(const json& delta)
+{
+    const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
+    const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
+    merge(m_status, delta);
+    track_inherited_sub_status(delta, std::nullopt, last_status, last_sub);
+    track_job(delta, nullptr);
+}
+
+void ElegooCC2Status::follow_missed(const json& full)
+{
+    if (m_missed.empty())
+        return;
+    const auto uuid_of          = [](const json& frame) { return string_at(frame, {"print_status", "uuid"}); };
+    const std::string full_uuid = uuid_of(full);
+    const int full_status       = int_at(full, {"machine_status", "status"}).value_or(-1);
+    const int sub_before        = sub_status_of(m_status);
+    const auto name_job         = [&] {
+        if (!full_uuid.empty() && full_uuid != m_job_uuid)
+            follow({{"print_status", {{"uuid", full_uuid}}}});
+    };
+    // From here on no delta names a job, so the one that named the job of the full status may be lost.
+    const auto unnamed = std::find_if(m_missed.rbegin(), m_missed.rend(), [&](const json& delta) { return !uuid_of(delta).empty(); }).base();
+    bool reported = false; // a machine status, by the deltas so far
+    for (auto delta = m_missed.begin(); delta != m_missed.end(); ++delta) {
+        const auto status = int_at(*delta, {"machine_status", "status"}), sub = int_at(*delta, {"machine_status", "sub_status"});
+        const bool end_code = status == 14 || end_sub_status(sub.value_or(-1));
+        const bool ends     = status == 1 || reports_end(*delta, nullptr);
+        const bool known    = !m_run_uuid.empty() && m_run_uuid != m_over_uuid; // the job of the last run, which may go on
+        const bool nameless = !known && job_running();
+        // An end of no known job: the first report of the printer, or a code that is no part of the end of the job before.
+        const bool part   = (raw_status() == 2 || raw_status() == 14) && !m_phase_ended;
+        const bool unseen = !known && !m_job_unstarted && (raw_status() == -1 ? ends : end_code && !part);
+        if (delta >= unnamed && (nameless || unseen))
+            name_job();
+        // Half a machine status, the other half lost: a status alone over an end, or a phase alone over Idle or a failure, is
+        // of the next print.
+        if (status == 2 && !sub && end_sub_status(sub_status_of(m_status)))
+            (*delta)["machine_status"]["sub_status"] = 0;
+        if (!status && sub && active_phase(*sub) && (raw_status() == 1 || raw_status() == 14))
+            (*delta)["machine_status"]["status"] = 2;
+        // A job named before any machine status was reported has not begun: the phase is of the job before.
+        if (!reported && !nameless && !uuid_of(*delta).empty())
+            m_phase_ended = true;
+        reported = reported || status || sub;
+        follow(*delta);
+        if (ends && !m_job_uuid.empty())
+            m_run_uuid = m_over_uuid = m_job_uuid; // though its run may never have been seen
+        // When the full status shows no print, a phase may have been of its job, not of the one that ran before.
+        if (unnamed == m_missed.begin() && (status || sub) && job_running() && full_status != 2)
+            name_job();
     }
-    const auto status = int_at(result_6000, {"machine_status", "status"}), sub = int_at(result_6000, {"machine_status", "sub_status"});
-    if (status)
-        m_missed.status = status;
-    // A sub status alone is of the status before it: the same one is a step of a print or of an activity outside it.
-    const int current   = m_missed.status.value_or(raw_status());
-    const bool print_on = current == 2 || current == 15;
-    const bool outside  = current == 0 || current == 11 || current == 12 || activity_code(current);
-    const bool prints   = print_on ? (status || sub) && !end_sub_status(sub.value_or(-1)) :
-                                     !outside && sub && active_phase(*sub);
-    m_missed.printed |= prints;
-    if (reports_end(result_6000, nullptr) || status == 1)
-        m_missed.ended = true;
+    // An end code that the status before the gap showed may be that one still.
+    if (end_sub_status(sub_before) && sub_before == sub_status_of(full))
+        merge(m_status, {{"machine_status", {{"sub_status", sub_before}}}});
+    m_missed.clear();
 }
 
 void ElegooCC2Status::end_run()
@@ -333,7 +364,7 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     if (reports_end(frame, replaced))
         m_job_unstarted = false;
     else if (new_job)
-        m_job_unstarted = !(m_missed.printed && m_missed.uuid == frame_uuid);
+        m_job_unstarted = !job_running();
     // "complete" ends a job without another status, so the phase in the status is the ended job's until the printer
     // reports one again, or a status other than Idle. What a full status repeats next to "complete" it does not report.
     const std::optional<int> frame_status = int_at(frame, {"machine_status", "status"});
@@ -381,8 +412,6 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     // A job is over once it finished or failed, or the printer is idle. One interrupted by something outside a print (an
     // activity, a file transfer) may go on as the same job.
     if (!job_running()) {
-        if (m_missed.printed && !m_missed.uuid.empty())
-            m_run_uuid = m_missed.uuid; // a run seen only in the missed deltas is the last one
         const GcodeState state = gcode_state();
         const bool over        = state == GcodeState::Finish || state == GcodeState::Failed;
         if (over && !m_job_unstarted && !job_uuid().empty())

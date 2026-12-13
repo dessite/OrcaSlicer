@@ -276,15 +276,20 @@ composing (12) interrupt it, whatever sub status is left over, and the print tha
 run of the same job. The printer may keep the uuid of a job that is over into the next run. That run is not
 confirmed: its job is known only once its own uuid arrives. A full status that repeats the old uuid does not
 confirm it; a delta that names it does. A run whose uuid the printer clears is not confirmed until it is named
-again. An end reported in a delta that is not merged, because a gap is being repaired, still counts: the next
-full status would not show it. A job is over also when only its end was seen, not its run, and stays so while the
-printer is idle. A print seen only in such deltas is over as well once the printer is idle. When a gap loses every
-trace of a job, its name, its print and its end, an idle status that names it looks like the announcement of a new
-job, and a later run under that uuid counts as confirmed. An end (2077, 2503, 2504) that stays in the status after
-another job is named, or under a status that returns to printing, begins no run: the next job's first phase does.
-The same holds for a phase or a pause left in the status by a job that ended with "complete" alone. The printer says
-"complete" for up to a second into the next print, so a full status that repeats it next to a phase reported since
-ends nothing.
+again. A job is over also when only its end was seen, not its run, and stays so while the printer is idle. An end
+(2077, 2503, 2504) that stays in the status after another job is named, or under a status that returns to printing,
+begins no run: the next job's first phase does. The same holds for a phase or a pause left in the status by a job that
+ended with "complete" alone. The printer says "complete" for up to a second into the next print, so a full status
+that repeats it next to a phase reported since ends nothing.
+
+The full status that repairs a gap in the deltas does not say which jobs ran and ended in the gap, nor in which order.
+The deltas received until it comes are therefore kept and followed in their order before it is taken, and so are those
+received before the first full status of a connection. An end among them is that of the job that ran until then, so a
+job that began after it is confirmed until its own end. The deltas that were lost leave some of it open, the uuid first
+of all. When only the full status names a job, an end that belongs to no known job counts as that job's, and so does a
+print seen in the gap once the printer is idle. A job in such doubt is over, and a run under its uuid is not confirmed
+until a delta names it. When a gap loses every trace of a job, its name, its print and its end, an idle status that
+names it looks like the announcement of a new job, and a later run under that uuid counts as confirmed.
 
 The deltas and the answers come on different topics, so an answer may be older than a delta received before it.
 What the printer answers to a request sent after the delta is newer. A full status requested before a delta that
