@@ -1397,13 +1397,15 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                     bool force_leveling)
     {
         ElegooCC2Session::Guard guard{gen, uuid, Clock::now() + timings.rpc_start, true};
-        if (plan.use_canvas)
-            guard.slots_unchanged = [&](const ElegooCC2Status& status) {
-                const auto canvas = status.canvas_result();
-                std::vector<CanvasUnit> slots;
-                return dialog && parse_canvas_info(canvas, slots) == Error::None && ElegooCC2Start::connected_canvas_is_zero(canvas) &&
-                       ElegooCC2Start::slots_unchanged(plan, *dialog, slots);
-            };
+        guard.slots_unchanged = [&](const ElegooCC2Status& status) {
+            const auto canvas = status.canvas_result();
+            std::vector<CanvasUnit> slots;
+            const Error read = parse_canvas_info(canvas, slots);
+            if (!plan.use_canvas)
+                return read == Error::NoCanvas;
+            return dialog && read == Error::None && ElegooCC2Start::connected_canvas_is_zero(canvas) &&
+                   ElegooCC2Start::slots_unchanged(plan, *dialog, slots);
+        };
         try {
             static_cast<void>(
                 live.rpc(1020, ElegooCC2Start::start_params(name, params, plan, force_leveling), timings.rpc_start, guard).get());

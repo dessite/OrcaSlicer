@@ -81,7 +81,8 @@ public:
         // A print start: an idle printer reports no job, so the job must equal job_uuid even when both are empty, and the
         // printer must also allow a start.
         bool start = false;
-        // Evaluated synchronously under the session mutex before queuing a mapped start.
+        // Evaluated synchronously under the session mutex before queuing a start: whether the slots are still those
+        // the start was planned for.
         std::function<bool(const ElegooCC2Status&)> slots_unchanged{};
     };
 
@@ -101,7 +102,8 @@ public:
     // Returns the matching reply's result. A device refusal fails the future with PrinterError, a malformed reply with
     // BadReply, no answer before the deadline with Timeout, a guard whose job or generation no longer holds with Stale,
     // and shutdown or disconnect with a plain std::runtime_error. A guarded call is also Stale while the session repairs a
-    // gap in the deltas. With a guard its deadline replaces the timeout. A
+    // gap in the deltas, and a start fails with SlotsChanged while it reads the CANVAS after one. With a guard its
+    // deadline replaces the timeout. A CANVAS answer (2005) has the CANVAS info of later deltas merged in. A
     // request that was never handed to the connection fails with Stale, Expired (a Timeout) or NotSent (a
     // std::runtime_error); every other failure may follow a request the printer received. The connection writes no
     // request whose deadline has passed, so one that timed out behind a stalled write is not sent later.

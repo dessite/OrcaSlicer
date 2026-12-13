@@ -68,7 +68,8 @@ struct Connection
         std::string uuid;
         std::uint64_t run = 0; // the status's run when the call was sent
         // The answer may be older than the deltas that came since the call was sent.
-        bool overtaken = false; // 1002: one changed the job
+        bool overtaken = false;          // 1002: one changed the job
+        json canvas    = json::object(); // 2005: their CANVAS info
     };
 
     Connection(Agent::SystemInfo system_info, const std::string& client_id, ElegooCC2Timings t)
@@ -161,9 +162,14 @@ struct Connection
     // the delta arrived is newer than the delta.
     void overtake_calls(const json& delta)
     {
-        if (changes_job(delta))
-            for (auto& entry : calls)
-                entry.second.overtaken = true;
+        const bool job    = changes_job(delta);
+        const auto canvas = delta.find("canvas_info");
+        for (auto& [id, call] : calls) {
+            if (call.method == 1002)
+                call.overtaken |= job;
+            else if (call.method == 2005 && canvas != delta.end() && canvas->is_object())
+                call.canvas.update(*canvas);
+        }
     }
 
     void request_full()
@@ -172,6 +178,11 @@ struct Connection
             awaiting_full = true;
             request(1002, {}, due(), Purpose::FullStatus);
         }
+    }
+
+    bool reading_canvas() const
+    {
+        return std::any_of(calls.begin(), calls.end(), [](const auto& entry) { return entry.second.purpose == Purpose::Canvas; });
     }
 
     // A run that prints without a known tray reads the CANVAS once, unless a read was sent during the run: without it
@@ -228,6 +239,7 @@ struct Connection
     // Apply the response before waking the caller so its snapshot already includes the answer.
     void complete(Call call, const json* result, std::exception_ptr error, Events& events)
     {
+        json merged;
         if (call.method == 1002) {
             const bool valid = !error && result->contains("machine_status") &&
                                Agent::integer<int>(result->at("machine_status"), "status");
@@ -265,8 +277,12 @@ struct Connection
             if (!error) {
                 std::vector<Agent::CanvasUnit> units;
                 const auto parsed = Agent::parse_canvas_info(*result, units);
-                if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas)
-                    canvas = *result;
+                if (parsed == Agent::Error::None || parsed == Agent::Error::NoCanvas) {
+                    merged = *result;
+                    merged["canvas_info"].update(call.canvas); // the deltas since the read are newer
+                    result = &merged;
+                    canvas = merged;
+                }
             }
             if (call.purpose == Purpose::JobCanvas) {
                 // Only while the run it was sent for still needs its tray; otherwise it changes nothing.
@@ -627,7 +643,8 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
                          method == 1023 ? link->status.resumable() :
                                           link->status.job_confirmed())))
         promise.set_exception(std::make_exception_ptr(Stale()));
-    else if (guard && guard->slots_unchanged && !guard->slots_unchanged(link->status))
+    // Until the session's own CANVAS read answers, the slots may miss a change: one in the deltas a gap lost.
+    else if (guard && guard->start && (link->reading_canvas() || (guard->slots_unchanged && !guard->slots_unchanged(link->status))))
         promise.set_exception(std::make_exception_ptr(SlotsChanged()));
     else
         link->request(method, params, guard ? guard->deadline : Clock::now() + timeout, Connection::Purpose::Caller, std::move(promise));

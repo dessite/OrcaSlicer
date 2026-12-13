@@ -305,7 +305,9 @@ print neither opens nor stays open during an activity. `start_allowed()` refuses
 
 **CANVAS during a print.** The CANVAS info lives in the merged status: the 2005 read at connect, then the
 deltas, which carry `canvas_info.active_tray_id` and, with a change of trays, the whole `canvas_list`. A full
-status has no `canvas_info`, so it keeps the last one, and a resync after a gap reads 2005 once more. A delta
+status has no `canvas_info`, so it keeps the last one, and a resync after a gap reads 2005 once more; no start is
+sent until that read ends, since the lost deltas may have changed a slot. The CANVAS info of deltas received while a
+2005 read waits is newer than its answer and replaces the same fields in it, for the model and for the caller. A delta
 with the list refreshes the slots through the same path as a 2005 answer, without another read; one that
 arrives during the connect reads is in the first list the slots show, and a failed connect read does not
 erase it. The slots show only CANVAS info with a list. A full status without a sub status keeps the last one
@@ -378,8 +380,9 @@ A Print then waits for status 11 to clear and, before every start (1020), reads 
 again and compares the mapped trays with the colours the print dialog mapped from; the trays must hold a
 known type and the first connected module must be CANVAS 0, the one a start names. Where the session
 queues 1020, its guard requires the generation, the job (an idle printer's empty job included) and
-`start_allowed()` under the state mutex. A mapped start also checks the used slots against the merged CANVAS
-status there, so a slot change received after the last read asks the user to remap. A start that never reached
+`start_allowed()` under the state mutex. It also checks the merged CANVAS status there: the used slots of a mapped
+start are unchanged, and a start without a slot map still finds no connected CANVAS. Otherwise the user is asked to
+remap. A start that never reached
 the connection is a refusal. A start that did, without an answer, is never written again: the job polls the status for a new job of its file
 and otherwise reports that the start is unconfirmed. Error 1026 (no bed mesh) allows exactly one more
 start with forced leveling.

@@ -4006,3 +4006,54 @@ TEST_CASE("Send refuses a status that contradicts itself about a job", "[ElegooC
     CHECK(rig.printer->puts == 0);
     rig.finish();
 }
+
+TEST_CASE("A CANVAS connected after the last read stops a start without a slot map",
+          "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer         = idle_printer();
+    const auto connected = printer->canvas.at("canvas_info");
+    printer->canvas      = {{"error_code", 0}, {"canvas_info", {{"canvas_list", nlohmann::json::array({{{"connected", 0}}})}}}};
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.printer->locked([&](FakePrinter& p) {
+        p.delta_after_canvas = nlohmann::json{{"canvas_info", connected}, {"heater_bed", {{"temperature", 59}}}};
+        return 0;
+    });
+
+    auto params         = print_params(project(dir.path()));
+    params.task_use_ams = false;
+    params.ams_mapping  = "[-1]";
+    const auto reads    = rig.printer->count(2005);
+    bool applied        = false;
+    const auto run      = run_job(*rig.agent, params, true, [&] {
+        if (rig.printer->count(2005) > reads && !applied)
+            applied = rig.pump([&] { return bed_shown(rig, 59); });
+        return false;
+    });
+    REQUIRE(applied);
+    CHECK(starts(*rig.printer).empty());
+    CHECK(run.errors() == std::vector<std::string>{remap});
+    rig.finish();
+}
+
+TEST_CASE("A CANVAS answer older than a slot change the session received does not allow the start",
+          "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    // The mapped tray 0 turns white; the 2005 answer that follows the delta still shows it black.
+    rig.printer->locked([](FakePrinter& p) {
+        auto white = p.canvas.at("canvas_info");
+        white["canvas_list"][0]["tray_list"][0]["filament_color"] = "#FFFFFF";
+        p.delta_on_canvas = nlohmann::json{{"canvas_info", white}};
+        return 0;
+    });
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    REQUIRE(rig.printer->locked([](FakePrinter& p) { return !p.delta_on_canvas.has_value(); }));
+    CHECK(starts(*rig.printer).empty());
+    CHECK(run.errors() == std::vector<std::string>{remap});
+    rig.finish();
+}

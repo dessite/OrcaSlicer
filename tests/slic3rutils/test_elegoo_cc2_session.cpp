@@ -1419,7 +1419,43 @@ TEST_CASE("A repair whose answers are all older than the printer's changes ends 
     p.finish();
 }
 
+TEST_CASE("A start waits for the CANVAS read that follows a delta gap", "[ElegooCC2Session]")
+{
+    Options o;
+    o.drop_later_canvas = true;
+    auto t              = timings();
+    t.rpc_default       = 5s;
+    Printer p(o, 1, t);
+    REQUIRE(p.connected());
+    (void) p.call(9017).get(); // the lost delta may have changed the slots
+    REQUIRE(until([&] { return p.seen->canvas_reads == 2; }));
+    REQUIRE(p.session->synced_status().has_value());
+    REQUIRE(p.session->synced_status()->start_allowed());
+    Session::Guard guard{p.session->generation(), "", Clock::now() + 5s};
+    guard.start  = true;
+    auto command = p.session->rpc(9000, json::object(), 5s, guard);
+    REQUIRE(command.wait_for(0ms) == std::future_status::ready);
+    CHECK_THROWS_AS(command.get(), Session::SlotsChanged);
+    p.finish();
+}
+
 // Table row A7.
+TEST_CASE("A CANVAS answer older than a delta shows the list of the delta", "[ElegooCC2Session]")
+{
+    Options o;
+    o.canvas_tray               = 2;
+    o.later_canvas_tray         = 2;
+    o.tray_before_second_canvas = true; // the delta reports tray 1, then the answer still says tray 2
+    Printer p(o);
+    REQUIRE(p.connected());
+    const json answer = p.call(2005).get();
+    CHECK(answer.at("canvas_info").at("active_tray_id") == 1);
+    CHECK(answer.at("canvas_info").at("canvas_list") == connected_canvas(1));
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "1");
+    CHECK(p.session->status_snapshot().canvas_result().at("canvas_info") == answer.at("canvas_info"));
+    p.finish();
+}
+
 TEST_CASE("A full status reply older than a delta keeps the job the delta started", "[ElegooCC2Session]")
 {
     Options o;
