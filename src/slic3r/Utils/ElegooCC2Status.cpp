@@ -323,8 +323,9 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     else if (new_job)
         m_job_unstarted = true;
     // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
-    // do not change what the finished print shows. A job that never ran has not finished. During an activity, and after it until the next run or job, a full
-    // status still says "complete" of the print before, which the activity superseded.
+    // do not change what the finished print shows. A job that never ran has not finished. During an activity, and
+    // after it until the next run or job, a full status still says "complete" of the print before, which the activity
+    // superseded.
     if (activity(m_status))
         m_complete_superseded = true;
     if (!activity(m_status) && !m_job_unstarted &&

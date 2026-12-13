@@ -245,7 +245,9 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                                    {"print_status", {{"uuid", "jobOld"}}}}}});
                     if (options.short_session_reply && seen->full_reads == 1)
                         publish(peer, client + "api_response",
-                                {{"id", 1}, {"method", 2005}, {"result", {{"error_code", 0}, {"canvas_info", {{"canvas_list", json::array()}}}}}});
+                                {{"id", 1},
+                                 {"method", 2005},
+                                 {"result", {{"error_code", 0}, {"canvas_info", {{"canvas_list", json::array()}}}}}});
                     if (seen->full_reads > 1 && seen->full_reads - 1 <= options.job_before_later_full) {
                         seen->job_b_began = true;
                         delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
@@ -311,7 +313,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         break;
                     }
                     {
-                        int tray = seen->canvas_reads > 1 && seen->canvas_reads != options.late_canvas ? options.later_canvas_tray : options.canvas_tray;
+                        const bool later = seen->canvas_reads > 1 && seen->canvas_reads != options.late_canvas;
+                        int tray         = later ? options.later_canvas_tray : options.canvas_tray;
                         if (options.new_job_before_canvas && seen->canvas_reads > options.new_job_before_canvas)
                             tray = -1;
                         result["canvas_info"] = {{"active_tray_id", tray}, {"canvas_list", json::array({{{"connected", 0}}})}};
@@ -420,7 +423,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     break;
                 }
                 const json reply{{"id", req.at("id")}, {"method", method == 9007 ? 9999 : method}, {"result", result}};
-                if ((method == 1002 && seen->full_reads == options.late_full) || (method == 2005 && seen->canvas_reads == options.late_canvas)) {
+                if ((method == 1002 && seen->full_reads == options.late_full) ||
+                    (method == 2005 && seen->canvas_reads == options.late_canvas)) {
                     if (!options.gap_before_late) {
                         late_replies[method] = reply;
                         continue;

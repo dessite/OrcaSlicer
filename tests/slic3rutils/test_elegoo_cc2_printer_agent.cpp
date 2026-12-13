@@ -1283,11 +1283,14 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     });
                     if (delta)
                         publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", *delta}});
-                    if (const auto canvas = printer->locked([](FakePrinter& p) { return std::exchange(p.canvas_after_late_answer, std::nullopt); })) {
-                        late_canvas_answer = {{"id", request.at("id")}, {"method", method},
-                                              {"result", printer->locked([&](FakePrinter& p) { return std::exchange(p.canvas, *canvas); })}};
+                    if (const auto canvas = printer->locked(
+                            [](FakePrinter& p) { return std::exchange(p.canvas_after_late_answer, std::nullopt); })) {
+                        const auto old_canvas = printer->locked([&](FakePrinter& p) { return std::exchange(p.canvas, *canvas); });
+                        late_canvas_answer    = {{"id", request.at("id")}, {"method", method}, {"result", old_canvas}};
                         for (const int skipped : {0, 1})
-                            publish(root + "api_status", {{"method", 6000}, {"id", delta_id += 1 + skipped}, {"result", {{"heater_bed", {{"temperature", 58}}}}}});
+                            publish(root + "api_status", {{"method", 6000},
+                                                          {"id", delta_id += 1 + skipped},
+                                                          {"result", {{"heater_bed", {{"temperature", 58}}}}}});
                         continue;
                     }
                     result = printer->refuse_canvas ? nlohmann::json{{"error_code", 1}} : printer->locked([](FakePrinter& p) { return p.canvas; });

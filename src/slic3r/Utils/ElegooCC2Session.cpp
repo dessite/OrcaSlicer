@@ -650,8 +650,10 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
         promise.set_exception(std::make_exception_ptr(Expired()));
     // While a gap in the deltas is repaired the model may miss a change of job, so nothing guarded is sent.
     else if (guard && (link->awaiting_full || guard->generation != m_state->generation || link->status.job_uuid() != guard->job_uuid ||
-                       !(guard->start ? link->status.start_allowed() :
-                                        !guard->job_uuid.empty() && (method == 1023 ? link->status.resumable() : link->status.job_confirmed()))))
+                       !(guard->start             ? link->status.start_allowed() :
+                         guard->job_uuid.empty() ? false :
+                         method == 1023          ? link->status.resumable() :
+                                                   link->status.job_confirmed())))
         promise.set_exception(std::make_exception_ptr(Stale()));
     // Until the session's own CANVAS read answers, the slots may miss a change: one in the deltas a gap lost.
     else if (guard && guard->start && (link->reading_canvas() || (guard->slots_unchanged && !guard->slots_unchanged(link->status))))
