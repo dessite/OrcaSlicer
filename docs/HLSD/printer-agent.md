@@ -277,7 +277,8 @@ run of the same job. The printer may keep the uuid of a job that is over into th
 confirmed: its job is known only once its own uuid arrives. A full status that repeats the old uuid does not
 confirm it; a delta that names it does. A run whose uuid the printer clears is not confirmed until it is named
 again. An end reported in a delta that is not merged, because a gap is being repaired, still counts: the next
-full status would not show it.
+full status would not show it. A job is over also when only its end was seen, not its run, and stays so while the
+printer is idle.
 
 The deltas and the answers come on different topics, so an answer may be older than a delta received before it.
 What the printer answers to a request sent after the delta is newer. A full status requested before a delta that

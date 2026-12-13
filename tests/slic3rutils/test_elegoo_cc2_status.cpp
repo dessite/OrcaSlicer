@@ -2319,6 +2319,32 @@ TEST_CASE("The delta that reveals a gap can be the end of the job", "[ElegooCC2S
     CHECK_FALSE(status.job_confirmed());
 }
 
+// Table row W22.
+TEST_CASE("The uuid of a job that ended confirms no run after the printer was idle", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    const json idle = job_status(1, 0, "job-b");
+    const bool gap  = GENERATE(true, false); // job-b began and ended while a gap was repaired, or ended without a run
+    CAPTURE(gap);
+    if (gap) {
+        status.miss_delta({{"print_status", {{"uuid", "job-b"}}}});
+        status.miss_delta(machine_status(2, 2504));
+    } else {
+        status.apply_delta(1, machine_status(2, 2077));
+        status.apply_delta(2, job_status(2, 2504, "job-b"));
+        status.apply_delta(3, machine_status(1, 0));
+    }
+    status.apply_full(idle);
+    status.apply_full(idle);
+    status.apply_delta(4, machine_status(2, 1045)); // the next run, still under the uuid of job-b
+    REQUIRE(status.job_running());
+    REQUIRE(status.job_uuid() == "job-b");
+    CHECK_FALSE(status.job_confirmed());
+    status.apply_delta(5, {{"print_status", {{"uuid", "job-c"}}}});
+    CHECK(status.job_confirmed());
+}
+
 TEST_CASE("A run without a uuid has no confirmed job until it is named", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

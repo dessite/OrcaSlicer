@@ -223,7 +223,7 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     const std::string full_uuid = string_at(full, {"print_status", "uuid"});
     if (m_missed_end) {
         const std::string& known = m_missed_uuid.empty() ? m_job_uuid : m_missed_uuid;
-        m_over_uuid              = known.empty() ? full_uuid : known;
+        m_run_uuid = m_over_uuid = known.empty() ? full_uuid : known; // of the last run, though it was never seen
         if (job_running())
             end_run();
     }
@@ -362,7 +362,7 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
         const GcodeState state = gcode_state();
         const bool over        = state == GcodeState::Finish || state == GcodeState::Failed;
         if (over && !m_job_unstarted && !job_uuid().empty())
-            m_over_uuid = job_uuid();
+            m_run_uuid = m_over_uuid = job_uuid(); // the job's run may never have been seen
         else if ((over || raw_status() == 1) && !m_run_uuid.empty())
             m_over_uuid = m_run_uuid;
     }

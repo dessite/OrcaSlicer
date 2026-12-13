@@ -120,7 +120,8 @@ private:
     enum class JobState { None, Started, Printing, Paused, Ended };
     JobState m_job_state = JobState::None;
     // The uuid the run belongs to, from the merged status when it began; "" until a uuid comes (the printer clears
-    // the uuid at the end of a print), and the first one names the run. Any other uuid is a new job.
+    // the uuid at the end of a print), and the first one names the run. Any other uuid is a new job. Between runs, the
+    // uuid of the last job that ended, also of one whose run only its end showed.
     std::string m_run_uuid;
     std::uint64_t m_run_serial = 0; // counts the runs
     // The uuid of the last job known to be over. The printer may keep it into the next run, which is not that job; a
