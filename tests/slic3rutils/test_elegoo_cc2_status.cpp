@@ -2477,15 +2477,16 @@ TEST_CASE("A print that ended while a gap was repaired shows as ended like the o
 // Table row W28.
 TEST_CASE("A phase left by a job that is complete opens no run for the job named over it", "[ElegooCC2Status]")
 {
-    const int sub_status = GENERATE(2075, 1045, 2502);
-    const bool by_delta  = GENERATE(true, false);
-    CAPTURE(sub_status, by_delta);
+    // 15: recovering from a power loss.
+    const auto [code, sub_status] = GENERATE(table<int, int>({{2, 2075}, {2, 1045}, {2, 2502}, {15, 0}}));
+    const bool by_delta           = GENERATE(true, false);
+    CAPTURE(code, sub_status, by_delta);
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002));
-    status.apply_delta(1, machine_status(2, sub_status));
+    status.apply_delta(1, machine_status(code, sub_status));
     status.apply_delta(2, {{"print_status", {{"state", "complete"}}}});
     const auto run = status.run_serial();
-    json named                     = job_status(2, sub_status, "job-b");
+    json named                     = job_status(code, sub_status, "job-b");
     named["print_status"]["state"] = "complete";
     for (int i = 0; i < 2; ++i) {
         if (by_delta)
@@ -2500,6 +2501,21 @@ TEST_CASE("A phase left by a job that is complete opens no run for the job named
     status.apply_delta(by_delta ? 5 : 3, machine_status(2, 2075)); // job-b's own, "complete" still in the status
     CHECK(status.job_confirmed());
     CHECK(status.run_serial() == run + 1);
+}
+
+TEST_CASE("A print that is complete over its pause takes no more commands", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2502));
+    REQUIRE(status.resumable());
+    status.apply_delta(2, {{"print_status", {{"state", "complete"}}}});
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    CHECK_FALSE(status.job_confirmed());
+    CHECK_FALSE(status.resumable());
+    status.apply_delta(3, machine_status(2, GENERATE(1045, 2502))); // the next run keeps the uuid
+    REQUIRE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
 }
 
 TEST_CASE("A full status that shows another phase or state begins the run of the job named after a complete one", "[ElegooCC2Status]")

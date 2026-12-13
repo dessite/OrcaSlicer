@@ -515,7 +515,7 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
         return GcodeState::Failed;
     // Initialization (0), FileSending (11) and video composing (12) are no print, whatever pause or phase is left over.
     const bool outside_print = status == 0 || status == 11 || status == 12;
-    if (status == 15 || (!outside_print && sub_status != m_inherited_sub_status && paused_sub_status(sub_status)))
+    if (status == 15 || (!outside_print && !m_phase_ended && sub_status != m_inherited_sub_status && paused_sub_status(sub_status)))
         return GcodeState::Pause;
     if (m_finished_job && (uuid.empty() || uuid == m_finished_job->uuid))
         return GcodeState::Finish;
