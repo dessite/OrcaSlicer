@@ -266,8 +266,8 @@ so FINISH is latched from the end-of-print frames until the next job, with the f
 `start_allowed()` is a whitelist: Idle without a job or with a superseded job ID, Finish, or a stopped print. Every other
 state, including a printer still filing an upload (status 11), refuses a start. The status must also be
 `consistent()`: the job's uuid is a string, empty only where neither the status nor the state speaks of a print, and an idle
-printer does not say that it prints or is paused. The end of the job before (2504, 2077, "complete") allows no
-start once the printer names another job, until that job runs or reports its own end. A job's file name counts only
+printer does not say that it prints or is paused. The end of the job before (2503, 2504, 2077,
+status 14, "complete") neither allows a start nor shows as FINISH once the printer names another job, until that job runs or reports its own end. A job's file name counts only
 once a frame reports it for the current run, even when the previous run kept the same job ID.
 
 A job ends when the printer reports its end or is idle; initialization (0), a file transfer (11) and video
@@ -275,7 +275,8 @@ composing (12) interrupt it, whatever sub status is left over, and the print tha
 run of the same job. The printer may keep the uuid of a job that is over into the next run. That run is not
 confirmed: its job is known only once its own uuid arrives. A full status that repeats the old uuid does not
 confirm it; a delta that names it does. A run whose uuid the printer clears is not confirmed until it is named
-again.
+again. An end reported in a delta that is not merged, because a gap is being repaired, still counts: the next
+full status would not show it.
 
 The deltas and the answers come on different topics, so an answer may be older than a delta received before it.
 What the printer answers to a request sent after the delta is newer. A full status requested before a delta that

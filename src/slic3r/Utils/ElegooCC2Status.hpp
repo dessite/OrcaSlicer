@@ -26,6 +26,9 @@ public:
     void apply_full(const nlohmann::json& result_1002, Clock::time_point now = Clock::now());
     // Merges a delta: objects recursively, arrays and exception_status replaced whole.
     Delta apply_delta(int id, const nlohmann::json& result_6000, Clock::time_point now = Clock::now());
+    // A delta that cannot be merged, because an earlier one was lost or no full status came yet: the next full status
+    // replaces it, except that it does not say that a job ended in between. apply_delta does this for a Gap or Reset.
+    void miss_delta(const nlohmann::json& result_6000);
     // The canvas_info of a CANVAS read (2005) sent during run `run`; anything but an object, for a read that failed,
     // withdraws the slots. An active run keeps its last displayed tray while it refreshes it. A read sent before
     // a new job began says nothing of that job's tray.
@@ -81,6 +84,7 @@ private:
     // frame (a delta or a full status) carries: values only inherited in the merged status may be stale.
     // replaced: the merged status a full status took the place of; null for a delta.
     void track_job(const nlohmann::json& frame, const nlohmann::json* replaced);
+    void end_run();
     // Opens, advances and closes the filament change window from the fields the incoming frame carries.
     void track_filament_change(const nlohmann::json& frame, Clock::time_point now);
     // Keeps m_inherited_sub_status from a frame and the status and sub status before it: a delta (full_same_job
@@ -123,6 +127,10 @@ private:
     std::string m_over_uuid;
     // m_job_uuid was named outside a run and without its own end: the end in the status is the job before's.
     bool m_job_unstarted = false;
+    // From the deltas missed since the last full status: the last uuid one named, and whether a later one, or the same,
+    // said that the job ended.
+    std::string m_missed_uuid;
+    bool m_missed_end = false;
     // The sub status an activity outside a print began over, or the one it ended over, until a frame reports one.
     std::optional<int> m_inherited_sub_status;
 

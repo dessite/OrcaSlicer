@@ -2169,6 +2169,7 @@ TEST_CASE("The end of the job before does not allow a start while another job is
     repeated["print_status"]["uuid"] = "job-b";
     status.apply_full(repeated);
     CHECK_FALSE(status.start_allowed());
+    CHECK(status.gcode_state() != GcodeState::Finish); // job-b never ran
 
     SECTION("Until the named job reports its own end")
     {
@@ -2188,6 +2189,7 @@ TEST_CASE("The end of the job before does not allow a start while another job is
     {
         status.apply_delta(2, {{"print_status", {{"uuid", ""}}}});
         CHECK(status.start_allowed());
+        CHECK(status.gcode_state() != GcodeState::Finish);
     }
 }
 
@@ -2230,12 +2232,16 @@ TEST_CASE("A run that begins under the uuid of a finished print has no confirmed
 
 TEST_CASE("A print the connection already found finished does not confirm the next run", "[ElegooCC2Status]")
 {
+    // Complete, stopped, stopping or failed, and an emergency stop; Idle or not.
+    const auto [code, sub_status, state] = GENERATE(table<int, int, std::string>(
+        {{1, 0, "complete"}, {2, 2077, "printing"}, {1, 2504, ""}, {1, 2503, ""}, {2, 2503, "printing"}, {14, 0, "printing"}}));
+    CAPTURE(code, sub_status, state);
     ElegooCC2Status status;
-    json full                    = result_of(PRINT_1002);
-    full["machine_status"]       = {{"status", 1}, {"sub_status", 0}};
-    full["print_status"]["state"] = "complete";
+    json full                     = result_of(PRINT_1002);
+    full["machine_status"]        = {{"status", code}, {"sub_status", sub_status}};
+    full["print_status"]["state"] = state;
     status.apply_full(full);
-    REQUIRE(status.gcode_state() == GcodeState::Finish);
+    REQUIRE_FALSE(status.job_running());
     status.apply_delta(1, {{"machine_status", {{"status", 2}, {"sub_status", 1045}}}});
     REQUIRE(status.job_running());
     CHECK_FALSE(status.job_confirmed());
@@ -2257,6 +2263,50 @@ TEST_CASE("A run whose uuid the printer cleared has no confirmed job until it is
 }
 
 // Table row W15.
+TEST_CASE("An end in a delta the status could not take closes the job it was of", "[ElegooCC2Status]")
+{
+    const json finished = machine_status(2, 2077), named_b = {{"print_status", {{"uuid", "job-b"}}}};
+    const auto [missed, uuid, confirmed] = GENERATE_COPY(table<std::vector<json>, std::string, bool>({
+        {{finished}, PRINT_UUID, false},
+        {{machine_status(2, 2504)}, PRINT_UUID, false},
+        {{machine_status(2, 2503)}, PRINT_UUID, false},
+        {{machine_status(14, 0)}, PRINT_UUID, false},
+        {{machine_status(1, 0)}, PRINT_UUID, false},
+        {{{{"print_status", {{"state", "complete"}}}}}, PRINT_UUID, false},
+        {{machine_status(2, 2502), delta_sub(2075)}, PRINT_UUID, true}, // no end
+        {{finished, named_b}, "job-b", true},                          // the end of the job before
+        {{named_b, finished}, "job-b", false},
+    }));
+    CAPTURE(json(missed).dump(), uuid);
+    const bool known = GENERATE(true, false); // whether a full status came before the deltas
+    CAPTURE(known);
+    ElegooCC2Status status;
+    if (known)
+        status.apply_full(result_of(PRINT_1002));
+    for (const json& delta : missed)
+        status.miss_delta(delta);
+    status.apply_full(job_status(2, 1045, uuid)); // the next run
+    REQUIRE(status.job_running());
+    CHECK(status.job_confirmed() == confirmed);
+    // It concerns that full status alone: the run's own uuid confirms it, and later full statuses repeat that one.
+    status.apply_delta(1, {{"print_status", {{"uuid", "job-c"}}}});
+    CHECK(status.job_confirmed());
+    status.apply_full(job_status(2, 1045, "job-c"));
+    CHECK(status.job_confirmed());
+}
+
+TEST_CASE("The delta that reveals a gap can be the end of the job", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, delta_sub(2075));
+    const auto run = status.run_serial();
+    REQUIRE(status.apply_delta(3, machine_status(2, 2077)) == ElegooCC2Status::Delta::Gap);
+    status.apply_full(job_status(2, 1045, PRINT_UUID));
+    CHECK(status.run_serial() == run + 1);
+    CHECK_FALSE(status.job_confirmed());
+}
+
 TEST_CASE("A run without a uuid has no confirmed job until it is named", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

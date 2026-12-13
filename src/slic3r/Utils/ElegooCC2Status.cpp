@@ -159,6 +159,17 @@ bool activity(const json& status) { return activity_code(int_at(status, {"machin
 bool failed_sub_status(int sub_status) { return sub_status == 2503 || sub_status == 2504; }
 bool paused_sub_status(int sub_status) { return sub_status == 2501 || sub_status == 2502 || sub_status == 2505; }
 
+// Whether a frame says that a job finished, failed or was stopped. A full status that repeats what the status it replaced
+// said does not.
+bool reports_end(const json& frame, const json* replaced)
+{
+    const auto status = int_at(frame, {"machine_status", "status"}), sub = int_at(frame, {"machine_status", "sub_status"});
+    return (sub && (*sub == 2077 || failed_sub_status(*sub)) && !(replaced && sub_status_of(*replaced) == *sub)) ||
+           (status == 14 && !(replaced && int_at(*replaced, {"machine_status", "status"}) == 14)) ||
+           (string_at(frame, {"print_status", "state"}) == "complete" &&
+            !(replaced && string_at(*replaced, {"print_status", "state"}) == "complete"));
+}
+
 // Orca's stage (get_stage_string) for an activity outside a print, nullopt where no Bambu stage fits (PID calibration,
 // firmware update, an unknown status or step).
 std::optional<int> activity_stage(int status, int sub_status)
@@ -210,6 +221,14 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     // Only what the full status itself says: the kept values belong to what came before it.
     // A new job only for a uuid it names: a cleared or missing one may still be the activity's frame.
     const std::string full_uuid = string_at(full, {"print_status", "uuid"});
+    if (m_missed_end) {
+        const std::string& known = m_missed_uuid.empty() ? m_job_uuid : m_missed_uuid;
+        m_over_uuid              = known.empty() ? full_uuid : known;
+        if (job_running())
+            end_run();
+    }
+    m_missed_uuid.clear();
+    m_missed_end = false;
     track_inherited_sub_status(full, full_uuid.empty() || same_job, last_status, last_sub);
     track_job(full, &replaced);
     track_filament_change(full, now);
@@ -221,8 +240,10 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
     const Delta delta = next ? Delta::Applied : id > *m_last_delta_id ? Delta::Gap : Delta::Reset;
     m_last_delta_id   = id;
     // A delta out of order does not add up to the printer's status; the full status the caller asks for replaces it.
-    if (delta != Delta::Applied)
+    if (delta != Delta::Applied) {
+        miss_delta(result_6000);
         return delta;
+    }
     if (!result_6000.is_object())
         return delta;
     const std::optional<int> last_status = int_at(m_status, {"machine_status", "status"});
@@ -232,6 +253,23 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
     track_job(result_6000, nullptr);
     track_filament_change(result_6000, now);
     return delta;
+}
+
+void ElegooCC2Status::miss_delta(const json& result_6000)
+{
+    if (const std::string uuid = string_at(result_6000, {"print_status", "uuid"}); !uuid.empty()) {
+        m_missed_uuid = uuid;
+        m_missed_end  = false;
+    }
+    if (reports_end(result_6000, nullptr) || int_at(result_6000, {"machine_status", "status"}) == 1)
+        m_missed_end = true;
+}
+
+void ElegooCC2Status::end_run()
+{
+    m_job_state = JobState::Ended;
+    m_last_tray.reset();
+    m_running_stage.reset();
 }
 
 void ElegooCC2Status::track_job(const json& frame, const json* replaced)
@@ -276,24 +314,20 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     const bool status_change           = int_at(frame, {"machine_status", "status"}) || frame_sub;
     if (status_change && ((raw_status() == 2 && sub_status != 2077) || activity(m_status)))
         m_finished_job.reset();
-    // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
-    // do not change what the finished print shows. During an activity, and after it until the next run or job, a full
-    // status still says "complete" of the print before, which the activity superseded.
-    if (activity(m_status))
-        m_complete_superseded = true;
-    if (!activity(m_status) &&
-        (frame_sub == 2077 || (!m_complete_superseded && string_at(frame, {"print_status", "state"}) == "complete")))
-        m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
-
-    // Whether the frame reports an end, which is then the current job's. A full status that repeats the end already in
-    // the status reports none: next to a uuid it names for the first time, that end is the job before's.
-    const bool ended = ((frame_sub == 2077 || frame_sub == 2504) && !(replaced && sub_status_of(*replaced) == *frame_sub)) ||
-                       (string_at(frame, {"print_status", "state"}) == "complete" &&
-                        !(replaced && string_at(*replaced, {"print_status", "state"}) == "complete"));
-    if (ended)
+    // An end the frame reports is the current job's. Next to a uuid named for the first time, an end it only repeats is
+    // the job before's.
+    if (reports_end(frame, replaced))
         m_job_unstarted = false;
     else if (new_job)
         m_job_unstarted = true;
+    // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
+    // do not change what the finished print shows. A job that never ran has not finished. During an activity, and after it until the next run or job, a full
+    // status still says "complete" of the print before, which the activity superseded.
+    if (activity(m_status))
+        m_complete_superseded = true;
+    if (!activity(m_status) && !m_job_unstarted &&
+        (frame_sub == 2077 || (!m_complete_superseded && string_at(frame, {"print_status", "state"}) == "complete")))
+        m_finished_job = FinishedJob{m_job_uuid, m_job_name, m_job_layers};
 
     // The run, from the merged state. An activity outside a print, with its own stages (push_status), a pause or a
     // failure reported during one included, ends it like Idle, FINISH and FAILED.
@@ -314,9 +348,7 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
         else if (m_job_state != JobState::Printing)
             m_job_state = JobState::Started; // preparing, or resumed until the next 2075
     } else if (!no_run) {
-        m_job_state = JobState::Ended;
-        m_last_tray.reset();
-        m_running_stage.reset();
+        end_run();
     }
     // A job is over once it finished or failed, or the printer is idle. One interrupted by something outside a print (an
     // activity, a file transfer) may go on as the same job.

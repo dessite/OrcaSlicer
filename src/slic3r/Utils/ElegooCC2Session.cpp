@@ -199,8 +199,10 @@ struct Connection
             overtake_calls(frame);
             // A delta may overtake the full reply on the other MQTT topic. Leave the counter
             // at the gap so the next delta can detect a change missing from that full status.
-            if (!full_received || awaiting_full)
+            if (!full_received || awaiting_full) {
+                status.miss_delta(frame);
                 return;
+            }
             if (status.apply_delta(*delta_id, frame) != ElegooCC2Status::Delta::Applied) {
                 request_full();
                 return;

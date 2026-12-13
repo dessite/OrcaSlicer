@@ -1440,6 +1440,30 @@ TEST_CASE("A CANVAS change received while a delta gap is repaired has the full s
     p.finish();
 }
 
+TEST_CASE("A print that ended while a delta gap is repaired does not confirm the run that follows", "[ElegooCC2Session]")
+{
+    Options o;
+    o.print_at_connect  = true;
+    o.resync_uuid       = "jobA"; // kept by the printer while the next run prepares
+    o.resync_sub_status = 1045;
+    Printer p(o);
+    REQUIRE(p.connected());
+    const auto run = p.session->status_snapshot().run_serial();
+    (void) p.call(9024).get();
+    REQUIRE(until([&] { return p.session->synced_status().has_value(); }));
+    REQUIRE(p.session->status_snapshot().job_running());
+    CHECK(p.session->status_snapshot().run_serial() == run + 1);
+
+    const auto stop = [&](const std::string& job) {
+        return p.session->rpc(9010, json::object(), 1s, Session::Guard{p.session->generation(), job, Clock::now() + 1s});
+    };
+    CHECK_THROWS_AS(stop("jobA").get(), Session::Stale);
+    (void) p.call(9025).get();
+    REQUIRE(until([&] { return p.session->synced_status().has_value() && p.session->status_snapshot().job_uuid() == "jobB"; }));
+    CHECK_NOTHROW(stop("jobB").get());
+    p.finish();
+}
+
 TEST_CASE("A repair goes on past overtaken answers on the same connection", "[ElegooCC2Session]")
 {
     Options o;
