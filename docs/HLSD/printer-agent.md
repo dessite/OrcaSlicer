@@ -364,15 +364,20 @@ too, reads the CANVAS once, at its end.
 **Commands.** Pause, resume and stop become 1021, 1023 and 1022. Those methods name no job, so the printer
 would apply a late one to whatever it runs by then; the agent therefore opts in to `binds_job_commands()` (see
 Shared opt-ins) and sends a command only for the job its envelope names. An envelope without a `job_id`, or with
-one that is empty or not a string, is refused: the agent never fills in the job that happens to run. The session
-sends a command only while its generation and that job are still the printer's and the job's run lasts (preparing,
-printing or paused) and is confirmed (see Status), checked under the state mutex where the request is queued: the printer still names
-a job after its run ended, finished, failed or followed by an activity outside a print, and a command for
-it is refused like one for another job. A resume also needs a completed pause (2502 or 2505) that the job reported itself: not one
-still under way (2501), nor one left from the job before, nor the recovery from a power loss (status 15). A command's deadline holds in the transport too:
-a request still queued then is dropped, and one only partly written ends the connection, so a command reported as
-unanswered does not leave later. Bytes the operating system has already taken cannot be recalled. The same command for the same job is not sent again while it waits for an
-answer.
+one that is empty or not a string, is refused: the agent never fills in the job that happens to run. The merged
+status drives what the GUI shows, but it can miss a lost delta, so it alone allows no command. Before the session
+queues one, it reads a full status (1002) within the command's deadline, and that answer by itself must show the
+command's job running: status 2, the job's uuid, a run that is preparing, printing or paused, and a state that does
+not contradict it. A resume needs a completed pause (2502 or 2505), not one still under way (2501). An answer
+overtaken by a delta that changes the job is read again, so nothing newer is known where the command is queued,
+under the state mutex. The merged status must confirm the job's run as well (see Status), before the read and with
+its answer: the printer may keep the uuid of a finished job into the next run, and a pause may be left from the job
+before. Nor is a command sent for an earlier generation, or while a gap is repaired. A refused command is reported
+like one for another job. So is any command while the printer recovers from a power loss (status 15), or in the
+first second of a print, while the full status still says "complete" of the one before. A command's deadline holds
+in the transport too: a request still queued then is dropped, and one only partly written ends the connection, so a
+command reported as unanswered does not leave later. Bytes the operating system has already taken cannot be
+recalled. The same command for the same job is not sent again while it waits for an answer.
 The command is not awaited on the GUI thread; a refusal, a malformed answer or no answer becomes a
 notification the agent raises itself through `GUI_App::push_notification`, since the Bambu command path
 has no channel back for a command that was accepted and then failed. Every other command envelope

@@ -54,6 +54,26 @@ bool changes_job(const json& delta)
     return has("machine_status", {"status", "sub_status"}) || has("print_status", {"uuid", "state", "filename"});
 }
 
+// A pause (1021), stop (1022) or resume (1023) that waits for the full status that decides it.
+struct JobCommand
+{
+    int method;
+    json params;
+    std::string job; // the uuid of the job it is for
+};
+
+// Whether a status lets the command go to its job: the job's own run goes on, and for a resume it has paused.
+bool allows(const ElegooCC2Status& status, int method, const std::string& job)
+{ return status.job_uuid() == job && (method == 1023 ? status.resumable() : status.job_confirmed()); }
+
+// The same of a full status by itself, whatever the deltas said before it: the printer prints the job (status 2).
+bool shows(const json& full, const JobCommand& command)
+{
+    ElegooCC2Status shown;
+    shown.apply_full(full);
+    return shown.raw_status() == 2 && shown.consistent() && allows(shown, command.method, command.job);
+}
+
 // All protocol state belongs to one connection. The session mutex serializes it with RPC callers
 // and shutdown. Only the worker drives the transport and delivers callbacks, always outside that mutex.
 struct Connection
@@ -71,6 +91,7 @@ struct Connection
         // session has learned since it was sent.
         bool overtaken = false;
         json canvas    = json::object(); // 2005: the CANVAS info of the deltas received since it was sent
+        std::optional<JobCommand> command; // 1002: the job command its answer decides; the promise is the command's
     };
 
     Connection(Agent::SystemInfo system_info, const std::string& client_id, ElegooCC2Timings t)
@@ -109,7 +130,8 @@ struct Connection
         transport.stop();
         for (auto& entry : calls)
             if (entry.second.promise)
-                entry.second.promise->set_exception(failure("Printer disconnected"));
+                entry.second.promise->set_exception(entry.second.command ? std::make_exception_ptr(ElegooCC2Session::NotSent()) :
+                                                                           failure("Printer disconnected"));
         calls.clear();
         status.clear();
     }
@@ -127,7 +149,8 @@ struct Connection
                  Clock::time_point deadline,
                  Purpose purpose,
                  std::optional<std::promise<json>> promise = {},
-                 std::string uuid                          = {})
+                 std::string uuid                          = {},
+                 std::optional<JobCommand> command         = {})
     {
         if (closed) {
             if (promise)
@@ -140,6 +163,7 @@ struct Connection
         static std::atomic<std::uint64_t> last_id{1};
         const auto id = ++last_id;
         auto it = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid), status.run_serial()}).first;
+        it->second.command = std::move(command);
         json message  = {{"id", id}, {"method", method}};
         if (!params.empty())
             message["params"] = params;
@@ -256,7 +280,7 @@ struct Connection
         // that follows a gap, brings the tray, and a later job has a read of its own.
         if (!error && call.overtaken) {
             if (call.purpose != Purpose::JobCanvas)
-                request(call.method, {}, call.deadline, call.purpose, std::move(call.promise));
+                request(call.method, {}, call.deadline, call.purpose, std::move(call.promise), {}, std::move(call.command));
             return;
         }
         json merged;
@@ -336,6 +360,15 @@ struct Connection
             events.canvas    = status.canvas_result();
             events.status    = status.push_status();
             next_heartbeat   = Clock::now() + timings.heartbeat;
+        }
+        if (call.command) {
+            // Nothing the session received since it asked for this full status changes the job, or it would be overtaken. What
+            // the model knows still counts: the printer may name a job that is over until the next one has its own uuid.
+            const JobCommand& command = *call.command;
+            if (!error && shows(*result, command) && allows(status, command.method, command.job))
+                return request(command.method, command.params, call.deadline, Purpose::Caller, std::move(call.promise));
+            error = Clock::now() < call.deadline ? std::make_exception_ptr(ElegooCC2Session::Stale()) :
+                                                   std::make_exception_ptr(ElegooCC2Session::Expired());
         }
         if (call.promise) {
             if (error)
@@ -659,15 +692,18 @@ std::future<json> ElegooCC2Session::rpc(int method, json params, std::chrono::mi
     else if (guard && Clock::now() >= guard->deadline)
         promise.set_exception(std::make_exception_ptr(Expired()));
     // While a gap in the deltas is repaired the model may miss a change of job, so nothing guarded is sent.
-    else if (guard && (link->awaiting_full || guard->generation != m_state->generation || link->status.job_uuid() != guard->job_uuid ||
-                       !(guard->start             ? link->status.start_allowed() :
-                         guard->job_uuid.empty() ? false :
-                         method == 1023          ? link->status.resumable() :
-                                                   link->status.job_confirmed())))
+    else if (guard && (link->awaiting_full || guard->generation != m_state->generation ||
+                       !(guard->start ? link->status.job_uuid() == guard->job_uuid && link->status.start_allowed() :
+                                        allows(link->status, method, guard->job_uuid))))
         promise.set_exception(std::make_exception_ptr(Stale()));
     // Until the session's own CANVAS read answers, the slots may miss a change: one in the deltas a gap lost.
     else if (guard && guard->start && (link->reading_canvas() || (guard->slots_unchanged && !guard->slots_unchanged(link->status))))
         promise.set_exception(std::make_exception_ptr(SlotsChanged()));
+    // A start follows a full status its caller has read. For a job command the session reads one now, as the deltas since
+    // the last one may be lost.
+    else if (guard && !guard->start)
+        link->request(1002, {}, guard->deadline, Connection::Purpose::Caller, std::move(promise), {},
+                      JobCommand{method, std::move(params), guard->job_uuid});
     else
         link->request(method, params, guard ? guard->deadline : Clock::now() + timeout, Connection::Purpose::Caller, std::move(promise));
     return future;

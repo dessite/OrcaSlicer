@@ -91,6 +91,8 @@ struct Options
     bool late_fails          = false; // that reply is an error code
     bool short_session_reply     = false; // the first full status reply follows one to the CANVAS request of a short session
     bool old_reply_on_reconnect  = false; // the second connection first gets the first one's full status reply, showing jobOld
+    json first_job, later_job;            // when set, what the first full status and every later one say of the job (job_report)
+    json delta_before_second_full;        // when set, a delta just before the second full status reply
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
     int later_canvas_tray = -1;
@@ -109,6 +111,7 @@ struct Observations
     std::vector<std::string> passwords;
     std::vector<std::string> filters;
     std::vector<json> layer_params;
+    std::vector<json> job_commands; // the method and the params of every pause, stop and resume
     std::atomic<unsigned> canvases{0}, null_canvases{0};
     std::vector<json> canvas_results;
     std::atomic<unsigned> storage_reads{0}, release_storage{0};
@@ -127,6 +130,12 @@ struct Observations
     {
         std::lock_guard<std::mutex> lock(mutex);
         return statuses;
+    }
+
+    std::vector<json> commands()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return job_commands;
     }
 
     std::vector<std::string> events_for(std::uint64_t generation)
@@ -161,6 +170,10 @@ std::string tray_now(const json& status)
     const json& print = status.at("print");
     return print.contains("ams") ? print.at("ams").value("tray_now", std::string()) : std::string();
 }
+
+// The fields of a full status that tell the job. A null sub status is none.
+json job_report(int status, const json& sub_status, const std::string& uuid, const std::string& state)
+{ return {{"machine_status", {{"status", status}, {"sub_status", sub_status}}}, {"print_status", {{"uuid", uuid}, {"state", state}}}}; }
 
 void publish(Broker::Session& peer, const std::string& topic, const json& value)
 { peer.send(Slic3r::Mqtt::encode_publish(topic, value.dump())); }
@@ -254,6 +267,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         seen->job_b_began = true;
                         delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
                     }
+                    if (seen->full_reads == 2 && !options.delta_before_second_full.is_null())
+                        delta(++delta_id, options.delta_before_second_full);
                     if (!options.answer_full || (options.hold_resync && seen->full_reads > 1))
                         continue;
                     result["heater_bed"] = {{"temperature", 34}};
@@ -280,6 +295,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     }
                     if (options.delta_after_resync && seen->full_reads > 1)
                         result["heater_bed"]["temperature"] = seen->full_reads == 2 ? 35 : 42;
+                    if (const json& job = seen->full_reads == 1 ? options.first_job : options.later_job; !job.is_null())
+                        result.update(job);
                     break;
                 }
                 case 1048:
@@ -327,6 +344,13 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     seen->layer_params.push_back(req.at("params"));
                     ++seen->layer_reads;
                     result["layer"] = 37;
+                    break;
+                }
+                case 1021: // pause, stop and resume
+                case 1022:
+                case 1023: {
+                    std::lock_guard<std::mutex> lock(seen->mutex);
+                    seen->job_commands.push_back({{"method", method}, {"params", req.value("params", json::object())}});
                     break;
                 }
                 case 9000: ++seen->unanswered; continue;
@@ -834,7 +858,9 @@ TEST_CASE("A full status answer without a valid status fails the caller's read a
 
 TEST_CASE("A guarded call is sent only while its generation, job and deadline hold", "[ElegooCC2Session]")
 {
-    Printer p;
+    Options o;
+    o.later_job = job_report(2, 2075, "job1", "printing");
+    Printer p(o);
     REQUIRE(p.connected());
     (void) p.call(9005).get(); // the printer reports job1
     REQUIRE(until([&] { return p.session->status_snapshot().job_uuid() == "job1"; }));
@@ -866,6 +892,112 @@ TEST_CASE("A guarded call is sent only while its generation, job and deadline ho
     auto bounded = guarded({gen, "job1", Clock::now() + 100ms});
     REQUIRE(bounded.wait_for(600ms) == std::future_status::ready);
     CHECK_THROWS_AS(bounded.get(), Session::Timeout);
+    p.finish();
+}
+
+TEST_CASE("A job command is sent only when a full status read for it shows its job running", "[ElegooCC2Session]")
+{
+    // What the printer reports by then. The session has seen no delta of it, so its own status allows each command.
+    const auto [method, status, sub_status, uuid, state, sent] = GENERATE(table<int, int, json, std::string, std::string, bool>({
+        {1021, 2, 2075, "jobA", "printing", true},
+        {1022, 2, 0, "jobA", "", true},            // just begun
+        {1022, 2, 1045, "jobA", "printing", true}, // heating
+        {1022, 2, 2502, "jobA", "paused", true},
+        {1023, 2, 2502, "jobA", "paused", true},
+        {1023, 2, 2505, "jobA", "paused", true},
+        {1021, 2, 2075, "jobB", "printing", false}, // another job
+        {1022, 2, 2075, "jobB", "printing", false},
+        {1023, 2, 2502, "jobB", "paused", false},
+        {1021, 1, 0, "", "complete", false}, // idle
+        {1022, 1, 0, "", "complete", false},
+        {1023, 1, 0, "", "complete", false},
+        {1022, 1, 0, "jobA", "", false},
+        {1022, 1, 2075, "jobA", "", false}, // idle over the print's last phase
+        {1022, 2, 2077, "jobA", "printing", false},
+        {1022, 2, 2504, "jobA", "", false}, // stopped
+        {1022, 14, 0, "jobA", "", false},
+        {1022, 3, 1150, "jobA", "", false},          // a filament load from the panel
+        {1022, 15, 0, "jobA", "paused", false},      // recovering from a power loss
+        {1022, 2, 2075, "jobA", "complete", false},  // over, or just begun and still with the state of the print before
+        {1022, 2, 2075, "jobA", "cancelled", false}, // a state no printer was seen to report
+        {1023, 2, 2075, "jobA", "printing", false},  // nothing to resume
+        {1023, 2, 2501, "jobA", "paused", false},    // still pausing
+        {1023, 2, json(), "jobA", "paused", false},  // the session's own status keeps 2502
+    }));
+    CAPTURE(method, status, sub_status.dump(), uuid, state);
+    Options o;
+    o.first_job = job_report(2, 2502, "jobA", "paused");
+    o.later_job = job_report(status, sub_status, uuid, state);
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(p.session->status_snapshot().resumable());
+    auto command = p.session->rpc(method, json::object(), 1s, Session::Guard{p.session->generation(), "jobA", Clock::now() + 1s});
+    if (sent)
+        CHECK_NOTHROW(command.get());
+    else
+        CHECK_THROWS_AS(command.get(), Session::Stale);
+    CHECK(p.seen->full_reads == 2);
+    std::vector<json> arrived;
+    if (sent)
+        arrived.push_back({{"method", method}, {"params", json::object()}});
+    CHECK(p.seen->commands() == arrived);
+    CHECK(p.session->status_snapshot().job_uuid() == uuid); // the answer counts for the status as well
+    p.finish();
+}
+
+TEST_CASE("A delta that overtakes a job command's full status has it read again", "[ElegooCC2Session]")
+{
+    // The delta, and what the printer reports after it.
+    const auto [delta, now, sent] = GENERATE(table<json, json, bool>({
+        {{{"machine_status", {{"sub_status", 1045}}}}, job_report(2, 1045, "jobA", "printing"), true}, // jobA goes on
+        {{{"print_status", {{"uuid", "jobB"}}}}, job_report(2, 2075, "jobB", "printing"), false},
+        // jobA ends, and the next run still comes under its uuid.
+        {{{"machine_status", {{"sub_status", 2077}}}}, job_report(2, 1045, "jobA", ""), false},
+    }));
+    CAPTURE(delta.dump());
+    Options o;
+    o.first_job                = job_report(2, 2075, "jobA", "printing");
+    o.delta_before_second_full = delta;
+    o.later_job                = now;
+    Printer p(o);
+    REQUIRE(p.connected());
+    const json params = {{"key", "value"}};
+    auto command      = p.session->rpc(1022, params, 1s, Session::Guard{p.session->generation(), "jobA", Clock::now() + 1s});
+    if (sent)
+        CHECK_NOTHROW(command.get());
+    else
+        CHECK_THROWS_AS(command.get(), Session::Stale);
+    CHECK(p.seen->full_reads == 3);
+    std::vector<json> arrived;
+    if (sent)
+        arrived.push_back({{"method", 1022}, {"params", params}});
+    CHECK(p.seen->commands() == arrived);
+    p.finish();
+}
+
+TEST_CASE("A job command whose full status has no usable answer is not sent", "[ElegooCC2Session]")
+{
+    enum { NoAnswer, Malformed, Disconnect };
+    const int reply = GENERATE(NoAnswer, Malformed, Disconnect);
+    CAPTURE(reply);
+    Options o;
+    o.first_job            = job_report(2, 2075, "jobA", "printing");
+    o.hold_resync          = reply != Malformed;
+    o.malformed_later_full = reply == Malformed;
+    Printer p(o);
+    REQUIRE(p.connected());
+    auto command = p.session->rpc(1022, json::object(), 5s, Session::Guard{p.session->generation(), "jobA", Clock::now() + 150ms});
+    REQUIRE(until([&] { return p.seen->full_reads == 2; }));
+    if (reply == Disconnect)
+        p.session->shutdown();
+    REQUIRE(command.wait_for(1s) == std::future_status::ready);
+    if (reply == NoAnswer)
+        CHECK_THROWS_AS(command.get(), Session::Expired);
+    if (reply == Malformed)
+        CHECK_THROWS_AS(command.get(), Session::Stale);
+    if (reply == Disconnect)
+        CHECK_THROWS_AS(command.get(), Session::NotSent);
+    CHECK(p.seen->commands().empty());
     p.finish();
 }
 

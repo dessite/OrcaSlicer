@@ -1109,9 +1109,11 @@ struct FakePrinter
         return static_cast<unsigned>(std::count(methods.begin(), methods.end(), method));
     }
 
+    // A change on the printer: it goes out as a delta, and a full status says it too.
     void push_delta(nlohmann::json result)
     {
         std::lock_guard<std::mutex> lock(mutex);
+        full.merge_patch(result);
         outbox.push_back(std::move(result));
     }
 
@@ -2205,8 +2207,12 @@ TEST_CASE("A full status that names a new job preparing after an activity runs t
     const auto queued         = rig.gui->size();
     rig.printer->hold_full    = false;
     REQUIRE(until([&] { return rig.gui->size() > queued; }));
+    rig.settle();
+    CHECK(rig.messages.back().at("print").at("job_id") == "job-B");
+    CHECK(rig.messages.back().at("print").at("gcode_state") == "RUNNING");
 
-    // A stop for job-A is refused; job-B runs, so a stop for it is sent.
+    // Once the printer reports job-B in print, a stop for it is sent and one for job-A is refused.
+    rig.printer->locked([](FakePrinter& p) { return p.full["machine_status"]["status"] = 2; });
     CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-A"}}}}) == BAMBU_NETWORK_SUCCESS);
     CHECK(rig.pump([&] { return rig.notes.size() == 1; }));
     CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}, {"job_id", "job-B"}}}}) == BAMBU_NETWORK_SUCCESS);
@@ -3712,6 +3718,7 @@ TEST_CASE("A printer that files the upload while it arrives does not stop the up
         if (chunk == 0) {
             p->push_delta(filing);
             *held = until([&] { return released->load(); });
+            p->locked([](FakePrinter& f) { return f.full = idle; }); // filed
         }
         return std::nullopt;
     };
@@ -3927,7 +3934,9 @@ TEST_CASE("A stop confirmed for a print that ended does not stop the next print"
     rig.hidden_delta({{"machine_status", {{"sub_status", 2077}}}});
     rig.hidden_delta({{"print_status", {{"uuid", ""}, {"filename", ""}}}});
     rig.hidden_delta({{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"print_status", {{"state", "complete"}}}});
-    rig.hidden_delta(printer_status(2, 2075, "job-B", "b.gcode"));
+    auto job_b                     = printer_status(2, 2075, "job-B", "b.gcode");
+    job_b["print_status"]["state"] = "printing";
+    rig.hidden_delta(job_b);
     rig.settle();
     REQUIRE(rig.messages.back().at("print").at("job_id") == "job-B");
 
@@ -4013,6 +4022,27 @@ TEST_CASE("A resume is sent only to a paused print", "[ElegooCC2PrinterAgent]")
     rig.send(rig.job_command("resume"));
     rig.settle();
     CHECK(printer->count(1023) == 0);
+    rig.finish();
+}
+
+TEST_CASE("A job command is refused when the printer has moved on unseen", "[ElegooCC2PrinterAgent]")
+{
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    const auto now            = GENERATE(idle_status(), printer_status(2, 2075, "job-B", "b.gcode"));
+    CAPTURE(command, now.dump());
+    auto printer  = std::make_shared<FakePrinter>();
+    printer->full = printer_status(2, 2502, "job-A", "a.gcode"); // paused, so each of the three would be sent
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    printer->locked([&](FakePrinter& p) { return p.full = now; }); // the deltas that said so were lost
+    rig.send(rig.job_command(command));
+    CHECK(rig.pump([&] { return !rig.notes.empty(); }));
+    rig.settle();
+    CHECK(printer->count(1021) + printer->count(1022) + printer->count(1023) == 0);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == "The printer did not " + command + " the print.");
     rig.finish();
 }
 

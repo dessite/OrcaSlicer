@@ -900,7 +900,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     }
 
     // GUI thread. Sends pause (1021), resume (1023) or stop (1022) for the job the GUI named, without waiting for the
-    // answer; the session sends it only while that job and generation are still the printer's, so one for no job never.
+    // answer; the session sends it only when a full status it reads for it shows that job running, so one for no job never.
     void job_command(const std::shared_ptr<ElegooCC2Session>& live,
                      std::uint64_t id,
                      std::uint64_t gen,
@@ -927,8 +927,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             const auto keep_key = std::move(in_flight);
             enum class Notice { None, Refused, Late } notice = Notice::None;
             try {
-                // The session checks the deadline, job and generation where it queues the request; the deadline also
-                // ends the call, so the timeout argument is not used.
+                // The session checks the job and the generation and reads the full status before it queues the request, all
+                // within the deadline, which also ends the call, so the timeout argument is not used.
                 const ElegooCC2Session::Guard guard{gen, job, deadline};
                 static_cast<void>(live->rpc(method, nlohmann::json::object(), timings_rpc, guard).get());
             } catch (const ElegooCC2Session::Stale&) {

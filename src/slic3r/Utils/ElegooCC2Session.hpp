@@ -72,7 +72,8 @@ public:
 
     // What must still hold when a request is queued: the generation, the printer's current job, confirmed and running
     // (preparing, printing or paused; for a resume paused only), and the command's deadline, which then also ends the
-    // call.
+    // call. Except for a start, the session first reads a full status (1002) within that deadline, and queues the request
+    // only if the answer by itself shows the printer printing that job too.
     struct Guard
     {
         std::uint64_t generation = 0;
