@@ -266,7 +266,8 @@ so FINISH is latched from the end-of-print frames until the next job, with the f
 `start_allowed()` is a whitelist: Idle without a job or with a superseded job ID, Finish, or a stopped print. Every other
 state, including a printer still filing an upload (status 11), refuses a start. The status must also be
 `consistent()`: the job's uuid is a string, empty only where neither the status nor the state speaks of a print, and an idle
-printer does not say that it prints or is paused. The end of the job before (2503, 2504, 2077,
+printer does not say that it prints or is paused. A state other than the ones seen on a printer ("", "printing",
+"paused", "complete") confirms nothing, nor does "complete" from a printer that still prints. The end of the job before (2503, 2504, 2077,
 status 14, "complete") neither allows a start nor shows as FINISH once the printer names another job, until that job runs or reports its own end. A job's file name counts only
 once a frame reports it for the current run, even when the previous run kept the same job ID.
 

@@ -47,7 +47,8 @@ public:
     // while the printer recovers from a power loss (status 15).
     bool resumable() const;
     // The job fields are well formed and agree with the status: the uuid is a string, empty only where the status and
-    // state speak of no print, and an idle printer does not say that it prints or is paused.
+    // state speak of no print, the state is one the printer is known to report, an idle printer does not say that it
+    // prints or is paused, and a printer that prints does not say complete before the print's end.
     bool consistent() const;
     // The run prints and does not know its tray: one CANVAS read tells it.
     bool needs_job_tray() const { return m_job_state == JobState::Printing && !m_last_tray; }

@@ -2116,6 +2116,7 @@ TEST_CASE("A start needs a well-formed uuid field and a state that agrees with I
         {R"({"uuid":"","state":7})", false},
         {R"({"uuid":"","state":"printing"})", false},
         {R"({"uuid":"","state":"paused"})", false},
+        {R"({"uuid":"","state":"unknown"})", false},
     }));
     CAPTURE(print_status);
     ElegooCC2Status status;
@@ -2136,6 +2137,17 @@ TEST_CASE("A printing status whose state has not followed yet is consistent", "[
     status.apply_delta(1, {{"machine_status", {{"status", 2}}}});
     status.apply_delta(2, {{"print_status", {{"uuid", "job-a"}, {"filename", "a.gcode"}}}});
     CHECK(status.consistent());
+}
+
+TEST_CASE("A job that runs and is complete at once is inconsistent", "[ElegooCC2Status]")
+{
+    const auto [sub_status, consistent] = GENERATE(table<int, bool>({{2075, false}, {1045, false}, {2502, false}, {2077, true}}));
+    CAPTURE(sub_status);
+    json full                     = job_status(2, sub_status, "job-a");
+    full["print_status"]["state"] = "complete";
+    ElegooCC2Status status;
+    status.apply_full(full);
+    CHECK(status.consistent() == consistent);
 }
 
 TEST_CASE("A printing status without a uuid is inconsistent and an activity without one is not", "[ElegooCC2Status]")

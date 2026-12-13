@@ -512,13 +512,19 @@ bool ElegooCC2Status::consistent() const
 {
     const json* uuid  = find(m_status, {"print_status", "uuid"});
     const json* state = find(m_status, {"print_status", "state"});
-    if (!uuid || !uuid->is_string() || (state && !state->is_string()))
+    if (!uuid || !uuid->is_string())
         return false;
     const int status    = raw_status();
     const bool printing = state && (*state == "printing" || *state == "paused");
-    if (printing && (status == 1 || job_uuid().empty()))
+    const bool complete = state && *state == "complete";
+    // The states seen on a printer; the one after a stop has not been recorded. Any other one confirms nothing.
+    if (state && !printing && !complete && *state != "")
         return false;
-    return !job_uuid().empty() || (status != 2 && status != 15);
+    const bool print_on = status == 2 || status == 15;
+    const int sub       = sub_status_of(m_status);
+    if ((printing && (status == 1 || job_uuid().empty())) || (complete && print_on && sub != 2077 && !failed_sub_status(sub)))
+        return false;
+    return !job_uuid().empty() || !print_on;
 }
 
 bool ElegooCC2Status::start_allowed() const

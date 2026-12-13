@@ -4015,18 +4015,36 @@ TEST_CASE("A resume is sent only to a paused print", "[ElegooCC2PrinterAgent]")
 
 TEST_CASE("Send refuses a status that contradicts itself about a job", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
-    // Idle, but printing: our file without a job, or another file.
-    const bool other_file = GENERATE(false, true);
-    CAPTURE(other_file);
+    // Idle, but printing: our file without a job, or another file. Idle with a state this code does not know. Printing
+    // another file that is complete.
+    const std::string full = GENERATE(as<std::string>{},
+        R"({"machine_status":{"status":1},"print_status":{"state":"printing","filename":"Cube.gcode"}})",
+        R"({"machine_status":{"status":1},"print_status":{"uuid":"job-A","state":"printing","filename":"other.gcode"}})",
+        R"({"machine_status":{"status":1,"sub_status":0},"print_status":{"uuid":"","state":"unknown"}})",
+        R"({"machine_status":{"status":2,"sub_status":2075},"print_status":{"uuid":"job-A","state":"complete","filename":"other.gcode"}})");
+    CAPTURE(full);
     ScopedTemporaryDir dir("cc2-print");
     auto printer  = std::make_shared<FakePrinter>();
-    printer->full = {{"machine_status", {{"status", 1}}}, {"print_status", {{"state", "printing"}, {"filename", upload_name}}}};
-    if (other_file)
-        printer->full["print_status"].update({{"uuid", "job-A"}, {"filename", "other.gcode"}});
+    printer->full = nlohmann::json::parse(full);
     AgentRig rig(printer);
     REQUIRE(dialog_ready(rig));
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
     CHECK(run.result != BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.printer->puts == 0);
+    rig.finish();
+}
+
+TEST_CASE("A Print is refused while the printer's idle status says a state it cannot have", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const std::string state = GENERATE(as<std::string>{}, "unknown", "printing", "paused");
+    CAPTURE(state);
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer                           = idle_printer();
+    printer->full["print_status"]["state"] = state;
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == std::vector<std::string>{printing});
     CHECK(rig.printer->puts == 0);
     rig.finish();
 }
