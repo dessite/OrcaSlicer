@@ -2389,6 +2389,20 @@ TEST_CASE("An end left under an activity opens no run when the status alone retu
     CHECK(status.run_serial() == run + 1);
 }
 
+// Table row W24.
+TEST_CASE("A filament change of a job that ended in a gap does not show in the next job", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status = printing_on_tray_2();
+    status.apply_delta(1, delta_sub(2075), at(0));
+    const auto run = status.run_serial();
+    status.apply_delta(2, delta_tray(-1), at(1));
+    REQUIRE(stage_of(status, at(1)) == 4);
+    REQUIRE(status.apply_delta(4, machine_status(2, 2077), at(2)) == ElegooCC2Status::Delta::Gap);
+    status.apply_full(job_status(2, 2075, "job-b"), at(3));
+    CHECK(status.run_serial() == run + 1);
+    CHECK(stage_of(status, at(3)) == 0);
+}
+
 TEST_CASE("A run without a uuid has no confirmed job until it is named", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

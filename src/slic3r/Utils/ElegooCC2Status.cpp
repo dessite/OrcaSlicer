@@ -271,6 +271,7 @@ void ElegooCC2Status::end_run()
     m_job_state = JobState::Ended;
     m_last_tray.reset();
     m_running_stage.reset();
+    m_filament_change.reset();
 }
 
 void ElegooCC2Status::track_job(const json& frame, const json* replaced)
@@ -295,10 +296,7 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
                 m_paused_uuid = frame_uuid;
             m_run_uuid = frame_uuid;
         } else {
-            m_job_state = JobState::None;
-            m_last_tray.reset();
-            m_running_stage.reset();
-            m_filament_change.reset();
+            end_run();
         }
     }
     // A name belongs to the current job only when a frame carries it while that job is current, never
