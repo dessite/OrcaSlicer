@@ -290,6 +290,8 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     const bool in_run = job_running();
     if (in_run && !frame_uuid.empty() && frame_uuid != m_run_uuid) {
         if (m_run_uuid.empty()) {
+            if (m_paused_uuid == m_run_uuid)
+                m_paused_uuid = frame_uuid;
             m_run_uuid = frame_uuid;
         } else {
             m_job_state = JobState::None;
@@ -350,6 +352,9 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     } else if (!no_run) {
         end_run();
     }
+    // A full status that repeats the pause of the status it replaced may repeat the job before's.
+    if (job_running() && (frame_sub == 2502 || frame_sub == 2505) && !(replaced && sub_status_of(*replaced) == *frame_sub))
+        m_paused_uuid = m_run_uuid;
     // A job is over once it finished or failed, or the printer is idle. One interrupted by something outside a print (an
     // activity, a file transfer) may go on as the same job.
     if (!job_running()) {
@@ -499,7 +504,8 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
 bool ElegooCC2Status::resumable() const
 {
     const int sub_status = sub_status_of(m_status);
-    return m_job_state == JobState::Paused && job_confirmed() && raw_status() != 15 && (sub_status == 2502 || sub_status == 2505);
+    return m_job_state == JobState::Paused && job_confirmed() && m_paused_uuid == m_run_uuid && raw_status() != 15 &&
+           (sub_status == 2502 || sub_status == 2505);
 }
 
 bool ElegooCC2Status::consistent() const

@@ -43,8 +43,8 @@ public:
     // The status names the run's job, by a uuid that is the run's own and not one a finished run left. Job commands
     // need it.
     bool job_confirmed() const { return job_running() && !m_run_uuid.empty() && m_run_uuid != m_over_uuid && job_uuid() == m_run_uuid; }
-    // The confirmed job has paused, for a user or an exception: not while it is still pausing (2501), and not while the
-    // printer recovers from a power loss (status 15).
+    // The confirmed job reported its own pause, for a user or an exception: not while it is still pausing (2501), and not
+    // while the printer recovers from a power loss (status 15).
     bool resumable() const;
     // The job fields are well formed and agree with the status: the uuid is a string, empty only where the status and
     // state speak of no print, and an idle printer does not say that it prints or is paused.
@@ -127,6 +127,7 @@ private:
     std::string m_over_uuid;
     // m_job_uuid was named outside a run and without its own end: the end in the status is the job before's.
     bool m_job_unstarted = false;
+    std::optional<std::string> m_paused_uuid; // m_run_uuid of the run that last reported a pause (2502 or 2505) of its own
     // From the deltas missed since the last full status: the last uuid one named, and whether a later one, or the same,
     // said that the job ended.
     std::string m_missed_uuid;

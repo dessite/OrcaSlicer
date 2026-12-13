@@ -352,8 +352,8 @@ one that is empty or not a string, is refused: the agent never fills in the job 
 sends a command only while its generation and that job are still the printer's and the job's run lasts (preparing,
 printing or paused) and is confirmed (see Status), checked under the state mutex where the request is queued: the printer still names
 a job after its run ended, finished, failed or followed by an activity outside a print, and a command for
-it is refused like one for another job. A resume also needs a completed pause (2502 or 2505): not one
-still under way (2501), nor the recovery from a power loss (status 15). A command's deadline holds in the transport too:
+it is refused like one for another job. A resume also needs a completed pause (2502 or 2505) that the job reported itself: not one
+still under way (2501), nor one left from the job before, nor the recovery from a power loss (status 15). A command's deadline holds in the transport too:
 a request still queued then is dropped, and one only partly written ends the connection, so a command reported as
 unanswered does not leave later. Bytes the operating system has already taken cannot be recalled. The same command for the same job is not sent again while it waits for an
 answer.

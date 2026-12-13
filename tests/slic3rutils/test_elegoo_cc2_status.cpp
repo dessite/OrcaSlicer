@@ -2387,3 +2387,45 @@ TEST_CASE("A pause under the uuid of a finished print cannot be resumed", "[Eleg
     CHECK_FALSE(status.resumable());
 }
 
+TEST_CASE("A pause of the job before does not allow a resume of the job named over it", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2502));
+    REQUIRE(status.resumable());
+    status.apply_delta(2, {{"heater_bed", {{"temperature", 60}}}});
+    const bool by_delta = GENERATE(true, false);
+    CAPTURE(by_delta);
+    if (by_delta)
+        status.apply_delta(3, {{"print_status", {{"uuid", "job-b"}}}});
+    else
+        status.apply_full(job_status(2, 2502, "job-b"));
+    REQUIRE(status.job_confirmed());
+    CHECK_FALSE(status.resumable());
+    status.apply_full(job_status(2, 2502, "job-b")); // repeats the pause
+    CHECK_FALSE(status.resumable());
+    status.apply_delta(by_delta ? 4 : 3, delta_sub(2502)); // job-b's own
+    CHECK(status.resumable());
+}
+
+TEST_CASE("A pause reported before the run's uuid can be resumed once the uuid arrives", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, machine_status(2, 2075));
+    status.apply_delta(2, machine_status(2, 2502));
+    CHECK_FALSE(status.resumable());
+    status.apply_delta(3, {{"print_status", {{"uuid", "job-b"}}}});
+    CHECK(status.resumable());
+}
+
+TEST_CASE("A pause interrupted outside printing can be resumed when it shows again", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2502));
+    status.apply_delta(2, {{"machine_status", {{"status", 11}}}});
+    REQUIRE_FALSE(status.resumable());
+    status.apply_delta(3, {{"machine_status", {{"status", 2}}}}); // the status alone, over the pause
+    CHECK(status.resumable());
+}
