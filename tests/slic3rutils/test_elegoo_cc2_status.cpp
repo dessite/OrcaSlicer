@@ -1355,6 +1355,21 @@ TEST_CASE("A CANVAS read after a gap in the same job shows the change the gap hi
     CHECK(stage_of(status, at(2.5)) == 4);
 }
 
+// Table row C2, with a missed delta.
+TEST_CASE("A missed delta that names the printing job again leaves its run and its filament change", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status = printing_on_tray_2();
+    status.apply_delta(1, delta_sub(2075), at(0));
+    status.apply_delta(2, delta_tray(-1), at(1));
+    REQUIRE(stage_of(status, at(1)) == 4);
+    const auto run = status.run_serial();
+    status.miss_delta({{"print_status", {{"uuid", PRINT_UUID}, {"current_layer", 5}}}});
+    status.apply_full(result_of(PRINT_1002), at(2));
+    CHECK(status.run_serial() == run);
+    CHECK_FALSE(status.needs_job_tray());
+    CHECK(stage_of(status, at(2)) == 4);
+}
+
 // Table rows C6, C7.
 TEST_CASE("A full status without a sub status keeps a pause or a failure only for the same job", "[ElegooCC2Status]")
 {

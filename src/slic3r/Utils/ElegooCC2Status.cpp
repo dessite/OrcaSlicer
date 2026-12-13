@@ -293,8 +293,8 @@ void ElegooCC2Status::follow_missed(const json& full)
             (*delta)["machine_status"]["sub_status"] = 0;
         if (!status && sub && active_phase(*sub) && (raw_status() == 1 || raw_status() == 14))
             (*delta)["machine_status"]["status"] = 2;
-        // A job named before any machine status was reported has not begun: the phase is of the job before.
-        if (!reported && !nameless && !uuid_of(*delta).empty())
+        // A new job named before any machine status was reported has not begun: the phase is of the job before.
+        if (const std::string uuid = uuid_of(*delta); !reported && !nameless && !uuid.empty() && uuid != m_job_uuid)
             m_phase_ended = true;
         reported = reported || status || sub;
         follow(*delta);
