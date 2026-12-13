@@ -222,16 +222,18 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     // Only what the full status itself says: the kept values belong to what came before it.
     // A new job only for a uuid it names: a cleared or missing one may still be the activity's frame.
     const std::string full_uuid = string_at(full, {"print_status", "uuid"});
-    if (m_missed_end) {
-        const std::string& known = m_missed_uuid.empty() ? m_job_uuid : m_missed_uuid;
+    // A print seen in the missed deltas, whose uuid none of them named, is the one the full status names.
+    if (m_missed.printed && m_missed.uuid.empty())
+        m_missed.uuid = full_uuid;
+    if (m_missed.ended) {
+        const std::string& known = m_missed.uuid.empty() ? m_job_uuid : m_missed.uuid;
         m_run_uuid = m_over_uuid = known.empty() ? full_uuid : known; // of the last run, though it was never seen
         if (job_running())
             end_run();
     }
-    m_missed_uuid.clear();
-    m_missed_end = false;
     track_inherited_sub_status(full, full_uuid.empty() || same_job, last_status, last_sub);
     track_job(full, &replaced);
+    m_missed = {};
     track_filament_change(full, now);
 }
 
@@ -259,11 +261,22 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
 void ElegooCC2Status::miss_delta(const json& result_6000)
 {
     if (const std::string uuid = string_at(result_6000, {"print_status", "uuid"}); !uuid.empty()) {
-        m_missed_uuid = uuid;
-        m_missed_end  = false;
+        if (m_missed.ended) // what was seen so far was of the job before
+            m_missed.printed = m_missed.ended = false;
+        m_missed.uuid = uuid;
     }
-    if (reports_end(result_6000, nullptr) || int_at(result_6000, {"machine_status", "status"}) == 1)
-        m_missed_end = true;
+    const auto status = int_at(result_6000, {"machine_status", "status"}), sub = int_at(result_6000, {"machine_status", "sub_status"});
+    if (status)
+        m_missed.status = status;
+    // A sub status alone is of the status before it: the same one is a step of a print or of an activity outside it.
+    const int current   = m_missed.status.value_or(raw_status());
+    const bool print_on = current == 2 || current == 15;
+    const bool outside  = current == 0 || current == 11 || current == 12 || activity_code(current);
+    const bool prints   = print_on ? (status || sub) && !end_sub_status(sub.value_or(-1)) :
+                                     !outside && sub && active_phase(*sub);
+    m_missed.printed |= prints;
+    if (reports_end(result_6000, nullptr) || status == 1)
+        m_missed.ended = true;
 }
 
 void ElegooCC2Status::end_run()
@@ -320,7 +333,7 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     if (reports_end(frame, replaced))
         m_job_unstarted = false;
     else if (new_job)
-        m_job_unstarted = true;
+        m_job_unstarted = !(m_missed.printed && m_missed.uuid == frame_uuid);
     // The current job, or the last one once the printer has cleared it, as it is now: later reads of the job
     // do not change what the finished print shows. A job that never ran has not finished. During an activity, and
     // after it until the next run or job, a full status still says "complete" of the print before, which the activity
@@ -358,6 +371,8 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     // A job is over once it finished or failed, or the printer is idle. One interrupted by something outside a print (an
     // activity, a file transfer) may go on as the same job.
     if (!job_running()) {
+        if (m_missed.printed && !m_missed.uuid.empty())
+            m_run_uuid = m_missed.uuid; // a run seen only in the missed deltas is the last one
         const GcodeState state = gcode_state();
         const bool over        = state == GcodeState::Finish || state == GcodeState::Failed;
         if (over && !m_job_unstarted && !job_uuid().empty())

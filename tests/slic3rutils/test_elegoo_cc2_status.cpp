@@ -2403,6 +2403,77 @@ TEST_CASE("A filament change of a job that ended in a gap does not show in the n
     CHECK(stage_of(status, at(3)) == 0);
 }
 
+// Table row W27.
+TEST_CASE("A print seen only while a gap was repaired is over once the printer is idle", "[ElegooCC2Status]")
+{
+    const json named_b = {{"print_status", {{"uuid", "job-b"}}}}, prints_b = job_status(2, 2075, "job-b");
+    const json finished = machine_status(2, 2077), preparing = machine_status(2, 1045);
+    const auto [missed, confirmed] = GENERATE_COPY(table<std::vector<json>, bool>({
+        {{prints_b}, false},
+        {{named_b, preparing}, false},
+        {{preparing, named_b}, false},
+        {{job_status(2, 2502, "job-b")}, false},
+        {{delta_sub(2075)}, false}, // its name was lost: the idle status gives it
+        {{delta_sub(2075), finished}, false},
+        {{prints_b, {{"machine_status", {{"status", 3}}}}}, false}, // a filament load from the panel
+        // job-b is only announced, and nothing of it was seen to run.
+        {{named_b}, true},
+        {{finished}, true},
+        {{delta_sub(2075), finished, named_b}, true},
+        {{{{"machine_status", {{"status", 3}}}}, delta_sub(1045), named_b}, true}, // steps of a filament load
+        {{finished, {{"machine_status", {{"status", 3}}}}, delta_sub(1045), machine_status(1, 0), named_b}, true},
+    }));
+    CAPTURE(json(missed).dump(), confirmed);
+    // What the full status repairing the gap shows, which the status before the gap may have shown of the job before.
+    const int sub_status = GENERATE(0, 2504);
+    CAPTURE(sub_status);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    if (sub_status == 2504)
+        status.apply_delta(1, machine_status(2, 2504));
+    for (const json& delta : missed)
+        status.miss_delta(delta);
+    for (int i = 0; i < 2; ++i)
+        status.apply_full(job_status(1, sub_status, "job-b"));
+    REQUIRE_FALSE(status.job_running());
+    status.apply_delta(2, machine_status(2, 1045)); // the next run
+    REQUIRE(status.job_running());
+    CHECK(status.job_confirmed() == confirmed);
+    status.apply_delta(3, {{"print_status", {{"uuid", "job-c"}}}});
+    CHECK(status.job_confirmed());
+}
+
+TEST_CASE("A print seen while a gap was repaired and then interrupted is over once the printer is idle", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.miss_delta(job_status(2, 2075, "job-b"));
+    status.apply_full(job_status(3, 1150, "job-b")); // a filament load from the panel
+    REQUIRE_FALSE(status.job_running());
+    status.apply_delta(1, machine_status(1, 0));
+    status.apply_delta(2, machine_status(2, 1045));
+    REQUIRE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
+}
+
+TEST_CASE("A print that ended while a gap was repaired shows as ended like the one before it", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2077));
+    status.miss_delta(job_status(2, 2075, "job-b"));
+    if (GENERATE(true, false)) {
+        status.apply_full(job_status(2, 2077, "job-c")); // named after the end of job-b
+        CHECK(status.gcode_state() != GcodeState::Finish);
+        return;
+    }
+    status.apply_full(job_status(2, 2077, "job-b"));
+    CHECK(status.gcode_state() == GcodeState::Finish);
+    status.apply_delta(2, machine_status(2, 1045));
+    REQUIRE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
+}
+
 TEST_CASE("A run without a uuid has no confirmed job until it is named", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

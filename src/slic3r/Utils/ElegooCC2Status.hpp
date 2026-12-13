@@ -27,7 +27,8 @@ public:
     // Merges a delta: objects recursively, arrays and exception_status replaced whole.
     Delta apply_delta(int id, const nlohmann::json& result_6000, Clock::time_point now = Clock::now());
     // A delta that cannot be merged, because an earlier one was lost or no full status came yet: the next full status
-    // replaces it, except that it does not say that a job ended in between. apply_delta does this for a Gap or Reset.
+    // replaces it, except that it does not say that a job ran or ended in between. apply_delta does this for a Gap or
+    // Reset.
     void miss_delta(const nlohmann::json& result_6000);
     // The canvas_info of a CANVAS read (2005) sent during run `run`; anything but an object, for a read that failed,
     // withdraws the slots. An active run keeps its last displayed tray while it refreshes it. A read sent before
@@ -130,10 +131,15 @@ private:
     // m_job_uuid was named outside a run and without its own end: the end in the status is the job before's.
     bool m_job_unstarted = false;
     std::optional<std::string> m_paused_uuid; // m_run_uuid of the run that last reported a pause (2502 or 2505) of its own
-    // From the deltas missed since the last full status: the last uuid one named, and whether a later one, or the same,
-    // said that the job ended.
-    std::string m_missed_uuid;
-    bool m_missed_end = false;
+    // From the deltas missed since the last full status.
+    struct Missed
+    {
+        std::string uuid;          // the last one named
+        bool printed = false;      // that job was seen to print, or a job was while none was named
+        bool ended   = false;      // and a later delta, or the same, said that it ended
+        std::optional<int> status; // the last machine status reported
+    };
+    Missed m_missed;
     // The sub status an activity outside a print began over, or the one it ended over, until a frame reports one.
     std::optional<int> m_inherited_sub_status;
 
