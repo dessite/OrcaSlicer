@@ -2071,3 +2071,145 @@ TEST_CASE("A new run that reports its state before its uuid names no file of the
     status.apply_delta(5, {{"print_status", {{"filename", "b.gcode"}}}});
     CHECK(status.job_filename() == "b.gcode");
 }
+
+TEST_CASE("A status outside printing reported alone over 2075 ends the run", "[ElegooCC2Status]")
+{
+    const int code = GENERATE(0, 11, 12);
+    CAPTURE(code);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    REQUIRE(status.job_running());
+    status.apply_delta(1, {{"machine_status", {{"status", code}}}});
+    CHECK_FALSE(status.job_running());
+}
+
+// Table rows W7, W8.
+// Table rows W1-W4.
+TEST_CASE("A run that begins under the uuid of a finished print has no confirmed job", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    REQUIRE(status.job_confirmed());
+    if (GENERATE(true, false))
+        status.apply_delta(1, machine_status(2, 2077)); // finished; the printer keeps the uuid
+    else
+        status.apply_delta(1, machine_status(2, 2504)); // stopped
+    CHECK_FALSE(status.job_confirmed());
+    status.apply_delta(2, machine_status(2, 1045));
+    REQUIRE(status.job_running());
+    REQUIRE(status.job_uuid() == PRINT_UUID);
+    CHECK_FALSE(status.job_confirmed());
+
+    SECTION("A full status repeats the kept uuid")
+    {
+        json full                           = result_of(PRINT_1002);
+        full["machine_status"]["sub_status"] = 1045;
+        status.apply_full(full);
+        CHECK_FALSE(status.job_confirmed());
+        status.apply_delta(3, delta_sub(2075));
+        CHECK_FALSE(status.job_confirmed());
+    }
+    SECTION("The run's own uuid confirms it")
+    {
+        status.apply_delta(3, {{"print_status", {{"uuid", "job-b"}}}});
+        CHECK(status.job_confirmed());
+    }
+    SECTION("A delta that names the same uuid again confirms it")
+    {
+        status.apply_delta(3, {{"print_status", {{"uuid", PRINT_UUID}}}});
+        CHECK(status.job_confirmed());
+    }
+}
+
+TEST_CASE("A print the connection already found finished does not confirm the next run", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    json full                    = result_of(PRINT_1002);
+    full["machine_status"]       = {{"status", 1}, {"sub_status", 0}};
+    full["print_status"]["state"] = "complete";
+    status.apply_full(full);
+    REQUIRE(status.gcode_state() == GcodeState::Finish);
+    status.apply_delta(1, {{"machine_status", {{"status", 2}, {"sub_status", 1045}}}});
+    REQUIRE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
+}
+
+TEST_CASE("A run without a uuid has no confirmed job until it is named", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    for (const Frame& frame : END_OF_PRINT)
+        apply_frame(status, frame.text); // the printer clears the uuid
+    status.apply_delta(63175, machine_status(2, 2075));
+    REQUIRE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
+    status.apply_delta(63176, {{"print_status", {{"uuid", "job-b"}}}});
+    CHECK(status.job_confirmed());
+}
+
+TEST_CASE("A uuid announced while idle confirms the run that follows", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    for (const Frame& frame : END_OF_PRINT)
+        apply_frame(status, frame.text);
+    status.apply_delta(63175, {{"print_status", {{"uuid", "job-b"}}}});
+    status.apply_delta(63176, machine_status(2, 1045));
+    CHECK(status.job_confirmed());
+}
+
+// Table rows W5, W6.
+TEST_CASE("A print interrupted outside printing is confirmed again when it goes on", "[ElegooCC2Status]")
+{
+    // Nothing said that it finished: a file transfer, or a filament load from the panel while it is paused.
+    const int interruption = GENERATE(0, 11, 12, 3);
+    const int sub_status   = GENERATE(2075, 2502);
+    CAPTURE(interruption, sub_status);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, sub_status));
+    const auto run = status.run_serial();
+    REQUIRE(status.job_confirmed());
+
+    status.apply_delta(2, {{"machine_status", {{"status", interruption}}}});
+    CHECK_FALSE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
+    CHECK_FALSE(status.start_allowed());
+
+    status.apply_delta(3, machine_status(2, sub_status));
+    CHECK(status.run_serial() == run + 1);
+    CHECK(status.job_confirmed());
+}
+
+// Table row W9.
+TEST_CASE("Only a print that has paused can be resumed", "[ElegooCC2Status]")
+{
+    const auto [code, sub_status, resumable] = GENERATE(table<int, int, bool>({
+        {2, 2502, true},
+        {2, 2505, true},
+        {2, 2501, false},  // pausing
+        {2, 2075, false},  // printing
+        {2, 2401, false},  // resuming
+        {2, 2503, false},  // stopping
+        {15, 0, false},    // recovering from a power loss
+        {15, 2502, false},
+        {14, 2502, false}, // emergency stop
+        {11, 2502, false}, // file transfer
+        {3, 2502, false},  // filament loading
+    }));
+    CAPTURE(code, sub_status);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(code, sub_status));
+    CHECK(status.resumable() == resumable);
+}
+
+TEST_CASE("A pause under the uuid of a finished print cannot be resumed", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2077));
+    status.apply_delta(2, machine_status(2, 2502));
+    REQUIRE(status.gcode_state() == GcodeState::Pause);
+    CHECK_FALSE(status.resumable());
+}

@@ -105,6 +105,7 @@ struct Observations
     std::atomic<unsigned> large_requests{0}; // method 9022
     std::atomic<bool> release_reads{false};  // ends the pause in reading that method 9021 begins
     std::atomic<std::int64_t> first_full_id{-1};
+    std::atomic<bool> job_b_began{false}; // method 9020
 
     std::string failure()
     {
@@ -241,6 +242,7 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     if (options.malformed_later_full && seen->full_reads > 1)
                         break;
                     result["machine_status"] = {{"status", 1}, {"sub_status", 0}};
+                    result["print_status"]   = {{"uuid", ""}}; // always there, empty without a job
                     if (options.print_at_connect && seen->full_reads == 1) {
                         result["machine_status"] = {{"status", 2}, {"sub_status", 2075}};
                         result["print_status"]   = {{"uuid", "jobA"}};
@@ -251,6 +253,10 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         result["machine_status"] = {{"status", 2}, {"sub_status", options.resync_sub_status}};
                     if (options.resync_without_sub_status && seen->full_reads > 1)
                         result["machine_status"] = {{"status", 2}};
+                    if (seen->job_b_began && seen->full_reads > 2) { // the read after the one jobB's delta overtook
+                        result["machine_status"] = {{"status", 2}, {"sub_status", 2075}};
+                        result["print_status"]   = {{"uuid", "jobB"}};
+                    }
                     if (options.delta_after_resync && seen->full_reads > 1)
                         result["heater_bed"]["temperature"] = seen->full_reads == 2 ? 35 : 42;
                     break;
@@ -369,6 +375,13 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     delta_id += 2;
                     delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
                     delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
+                    seen->job_b_began = true;
+                    break;
+                case 9023: // A delta, a gap, then a CANVAS change before the full status that repairs the gap is answered.
+                    delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
+                    delta_id += 2;
+                    delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
+                    delta(++delta_id, {{"canvas_info", {{"active_tray_id", 1}}}});
                     break;
                 case 9021: // The printer stops reading, as on a stalled link.
                     until([&] { return seen->release_reads.load(); }, 20s);
@@ -1349,6 +1362,7 @@ TEST_CASE("A failed caller or resync CANVAS read leaves the current run its own 
     p.finish();
 }
 
+// Table row A7.
 TEST_CASE("A reply of the connection before a reconnect answers no request of the new one",
           "[ElegooCC2Session]")
 {

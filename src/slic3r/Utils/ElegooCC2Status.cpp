@@ -211,7 +211,7 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
     // A new job only for a uuid it names: a cleared or missing one may still be the activity's frame.
     const std::string full_uuid = string_at(full, {"print_status", "uuid"});
     track_inherited_sub_status(full, full_uuid.empty() || same_job, last_status, last_sub);
-    track_job(full);
+    track_job(full, false);
     track_filament_change(full, now);
 }
 
@@ -229,12 +229,12 @@ ElegooCC2Status::Delta ElegooCC2Status::apply_delta(int id, const json& result_6
     const std::optional<int> last_sub    = int_at(m_status, {"machine_status", "sub_status"});
     merge(m_status, result_6000);
     track_inherited_sub_status(result_6000, std::nullopt, last_status, last_sub);
-    track_job(result_6000);
+    track_job(result_6000, true);
     track_filament_change(result_6000, now);
     return delta;
 }
 
-void ElegooCC2Status::track_job(const json& frame)
+void ElegooCC2Status::track_job(const json& frame, bool delta)
 {
     // A new job: the frame names a uuid other than the current one.
     const std::string frame_uuid = string_at(frame, {"print_status", "uuid"});
@@ -245,6 +245,8 @@ void ElegooCC2Status::track_job(const json& frame)
         m_finished_job.reset();
         m_complete_superseded = false;
     }
+    if (delta && !frame_uuid.empty() && frame_uuid == m_over_uuid)
+        m_over_uuid.clear();
     // A uuid during a run names it when it had none, and is a new job, whose end was not seen, when it had another.
     const bool in_run = job_running();
     if (in_run && !frame_uuid.empty() && frame_uuid != m_run_uuid) {
@@ -303,6 +305,16 @@ void ElegooCC2Status::track_job(const json& frame)
         m_job_state = JobState::Ended;
         m_last_tray.reset();
         m_running_stage.reset();
+    }
+    // A job is over once it finished or failed, or the printer is idle. One interrupted by something outside a print (an
+    // activity, a file transfer) may go on as the same job.
+    if (!job_running()) {
+        const GcodeState state = gcode_state();
+        const bool over        = state == GcodeState::Finish || state == GcodeState::Failed;
+        if (over && !job_uuid().empty())
+            m_over_uuid = job_uuid();
+        else if ((over || raw_status() == 1) && !m_run_uuid.empty())
+            m_over_uuid = m_run_uuid;
     }
     // Once the run prints, a nozzle wait (1045) is a pulse of under a second around a temperature change, as 1066 ends
     // one: it keeps the stage.
@@ -427,16 +439,23 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
         return GcodeState::Running;
     if (status == 14 || (sub_status != m_inherited_sub_status && failed_sub_status(sub_status)))
         return GcodeState::Failed;
-    if (status == 15 || (sub_status != m_inherited_sub_status && paused_sub_status(sub_status)))
+    // Initialization (0), FileSending (11) and video composing (12) are no print, whatever pause or phase is left over.
+    const bool outside_print = status == 0 || status == 11 || status == 12;
+    if (status == 15 || (!outside_print && sub_status != m_inherited_sub_status && paused_sub_status(sub_status)))
         return GcodeState::Pause;
     if (m_finished_job && (uuid.empty() || uuid == m_finished_job->uuid))
         return GcodeState::Finish;
     // A phase the end of an activity left over is the activity's step, not a job's.
-    if (status == 2 || (!uuid.empty() && active_phase(sub_status) && sub_status != m_inherited_sub_status))
+    if (status == 2 || (!outside_print && !uuid.empty() && active_phase(sub_status) && sub_status != m_inherited_sub_status))
         return GcodeState::Running;
-    // Idle (1), and also initialization (0), FileSending (11), video composing (12) and a missing status:
-    // start_allowed() tells them apart.
+    // Idle (1), and also the statuses outside a print and a missing one: start_allowed() tells them apart.
     return GcodeState::Idle;
+}
+
+bool ElegooCC2Status::resumable() const
+{
+    const int sub_status = sub_status_of(m_status);
+    return m_job_state == JobState::Paused && job_confirmed() && raw_status() != 15 && (sub_status == 2502 || sub_status == 2505);
 }
 
 bool ElegooCC2Status::start_allowed() const

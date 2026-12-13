@@ -1607,7 +1607,9 @@ TEST_CASE("A failed pause shows one notification", "[ElegooCC2PrinterAgent]")
 
 TEST_CASE("Resume and stop send 1023 and 1022", "[ElegooCC2PrinterAgent]")
 {
-    AgentRig rig;
+    auto printer                                  = std::make_shared<FakePrinter>();
+    printer->full["machine_status"]["sub_status"] = GENERATE(2502, 2505); // paused, by a user or an exception
+    AgentRig rig(printer);
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
 
@@ -2304,6 +2306,7 @@ TEST_CASE("A malformed answer to a job command shows the command's own message",
     CAPTURE(command, missing_code);
     auto printer                = std::make_shared<FakePrinter>();
     printer->job_command_result = missing_code ? nlohmann::json::object() : nlohmann::json{{"error_code", "0"}};
+    printer->full["machine_status"]["sub_status"] = 2502; // paused, so each of the three is sent
     AgentRig rig(printer);
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
@@ -2315,6 +2318,7 @@ TEST_CASE("A malformed answer to a job command shows the command's own message",
     const std::map<std::string, std::string> expected = {{"pause", "The printer did not pause the print."},
                                                          {"resume", "The printer did not resume the print."},
                                                          {"stop", "The printer did not stop the print."}};
+    CHECK(printer->count(1021) + printer->count(1022) + printer->count(1023) == 1);
     REQUIRE(rig.notes.size() == 1);
     CHECK(rig.notes[0].second == expected.at(command));
     rig.finish();
@@ -3942,3 +3946,45 @@ TEST_CASE("A job command without a valid job id is refused", "[ElegooCC2PrinterA
 
 TEST_CASE("The CC2 agent binds job commands to the job shown", "[ElegooCC2PrinterAgent]")
 { CHECK(ElegooCC2PrinterAgent("").binds_job_commands()); }
+
+namespace {
+nlohmann::json stop_for(const nlohmann::json& job_id) { return {{"print", {{"command", "stop"}, {"param", ""}, {"job_id", job_id}}}}; }
+} // namespace
+
+TEST_CASE("A stop for a finished print is not sent to the next run before its uuid arrives",
+          "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    // job-A ends and the printer keeps its uuid; the next run prepares before it names its own.
+    rig.hidden_delta({{"machine_status", {{"status", 2}, {"sub_status", 2077}}}});
+    rig.settle();
+    REQUIRE(rig.messages.back().at("print").at("gcode_state") == "FINISH");
+    rig.hidden_delta({{"machine_status", {{"status", 2}, {"sub_status", 1045}}}});
+    rig.settle();
+    REQUIRE(rig.messages.back().at("print").at("gcode_state") == "RUNNING");
+
+    rig.send(stop_for("job-A"));
+    rig.settle();
+    CHECK(rig.printer->count(1022) == 0);
+    rig.finish();
+}
+
+TEST_CASE("A resume is sent only to a paused print", "[ElegooCC2PrinterAgent]")
+{
+    // Printing; still pausing (2501); recovering from a power loss (15).
+    const auto [status, sub_status] = GENERATE(table<int, int>({{2, 2075}, {2, 2501}, {15, 0}}));
+    CAPTURE(status, sub_status);
+    auto printer  = std::make_shared<FakePrinter>();
+    printer->full = printer_status(status, sub_status, "job-A", "a.gcode");
+    AgentRig rig(printer);
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.settle();
+    rig.send(rig.job_command("resume"));
+    rig.settle();
+    CHECK(printer->count(1023) == 0);
+    rig.finish();
+}

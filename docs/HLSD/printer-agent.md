@@ -246,8 +246,9 @@ installation id, the same across runs (random only when the id has fewer), and t
 session with the flag off. The printer drops a client whose id connects again, so the CANVAS read for
 the print dialog goes through this session instead of a short one. A connection is announced only after the full status (1002), the CANVAS (2005) and the storage (1048)
 reads settle. Each connection has a generation; queued GUI callbacks and guarded commands check it when
-they run, so work from an earlier connection or a different printer at the same address is dropped. MQTT
-keepalive pings and an application `PING` every ten seconds keep the registration alive; no `PONG` for
+they run, so work from an earlier connection or a different printer at the same address is dropped. Request ids never repeat within
+the process: the reply topic outlives a connection, and an answer to an earlier one must match no request of
+the new one. MQTT keepalive pings and an application `PING` every ten seconds keep the registration alive; no `PONG` for
 65 s reconnects. The flag is read only on the GUI thread, and a ten-second check closes the session once it is
 off. Each failed session attempt logs its cause and the next retry delay, or that retries have ended. The printer holds a few
 registrations, each until about a minute after its client's last request. A registration refused with `too many clients` is not reported to the GUI as a failure, which would deselect the
@@ -264,7 +265,15 @@ replaced whole; a gap in the delta ids requests a new full status) and renders t
 so FINISH is latched from the end-of-print frames until the next job, with the finished job's name.
 `start_allowed()` is a whitelist: Idle without a job or with a superseded job ID, Finish, or a stopped print. Every other
 state, including a printer still filing an upload (status 11), refuses a start. A job's file name counts only
-once a frame reports it for the current run, even when the previous run kept the same job ID. While a gap in the deltas is
+once a frame reports it for the current run, even when the previous run kept the same job ID.
+
+A job ends when the printer reports its end or is idle; initialization (0), a file transfer (11) and video composing
+(12) interrupt it, whatever sub status is left over, and the print that goes on after one is a new run of the same
+job. The printer may keep the uuid of a job that is over into the next run. That run is not confirmed: its job is
+known only once its own uuid arrives. A full status that repeats the old uuid does not confirm it; a delta that
+names it does.
+
+While a gap in the deltas is
 being repaired the model may miss a change of job, so no guarded command is sent and no Print or Send decides on the status until the full
 status arrives; the Device tab keeps showing the last status meanwhile. A full status answer without a
 valid `machine_status.status` fails the read that asked for it.
@@ -330,9 +339,12 @@ would apply a late one to whatever it runs by then; the agent therefore opts in 
 Shared opt-ins) and sends a command only for the job its envelope names. An envelope without a `job_id`, or with
 one that is empty or not a string, is refused: the agent never fills in the job that happens to run. The session
 sends a command only while its generation and that job are still the printer's and the job's run lasts (preparing,
-printing or paused), checked under the state mutex where the request is queued: the printer still names
+printing or paused) and is confirmed (see Status), checked under the state mutex where the request is queued: the printer still names
 a job after its run ended, finished, failed or followed by an activity outside a print, and a command for
-it is refused like one for another job. The same command for the same job is not sent again while it waits for an
+it is refused like one for another job. A resume also needs a completed pause (2502 or 2505): not one
+still under way (2501), nor the recovery from a power loss (status 15). A command's deadline holds in the transport too:
+a request still queued then is dropped, and one only partly written ends the connection, so a command reported as
+unanswered does not leave later. Bytes the operating system has already taken cannot be recalled. The same command for the same job is not sent again while it waits for an
 answer.
 The command is not awaited on the GUI thread; a refusal, a malformed answer or no answer becomes a
 notification the agent raises itself through `GUI_App::push_notification`, since the Bambu command path
