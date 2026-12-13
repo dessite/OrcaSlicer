@@ -345,7 +345,8 @@ one at the end of a manual filament change and a caller's read that are answered
 refresh the slots, but give that run no tray and open or close no window. The run's own read is dropped entirely,
 slots included, when it is answered after another run began, after a delta reported the tray, or with a failure,
 and it is not repeated. If a caller or resync fails to read the CANVAS during a run, the slots lose their
-readiness and the run can request its tray again. The last reported tray stays visible while it waits.
+readiness and the run can request its tray again, unless a read sent later has already succeeded. The last
+reported tray stays visible while it waits.
 The end of a manual filament change reads the CANVAS only within the run that reported it;
 its nozzle heating (1045, 1066) is one of its steps, so a load or unload, from the printer's panel outside a print
 too, reads the CANVAS once, at its end.

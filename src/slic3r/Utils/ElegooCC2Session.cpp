@@ -95,6 +95,7 @@ struct Connection
     bool received_pong     = false;
     int initial_reads      = 0;
     std::optional<std::uint64_t> changing_filament; // the status's run a manual load or unload (1150-1166) was reported in
+    std::uint64_t last_canvas = 0;                  // the latest CANVAS read whose slots the model took
     std::optional<std::uint64_t> canvas_run;        // the status's run when the latest CANVAS read was sent
     std::string layer_uuid;
     std::string failure_code = "transport_closed";
@@ -301,12 +302,14 @@ struct Connection
             // A job's read counts only while the run it was sent for still needs its tray; otherwise it changes nothing.
             const bool job_read = call.purpose == Purpose::JobCanvas;
             const bool applied  = !canvas.is_null() && (!job_read || status.apply_job_canvas(canvas.at("canvas_info"), call.run));
-            if (applied)
+            if (applied) {
                 overtake(2005, id);
+                last_canvas = id;
+            }
             if (job_read) {
                 if (applied)
                     events.canvas = std::move(canvas);
-            } else {
+            } else if (applied || id > last_canvas) { // a failed read withdraws no slots that a later one brought
                 // A failed initial read leaves what the deltas brought since the connection began, which is newer.
                 if (!canvas.is_null() || call.purpose != Purpose::InitialCanvas)
                     status.apply_canvas(canvas.is_null() ? canvas : canvas.at("canvas_info"), call.run);

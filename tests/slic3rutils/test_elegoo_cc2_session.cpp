@@ -88,6 +88,7 @@ struct Options
     unsigned late_full = 0, late_canvas = 0;
     bool gap_before_late = false; // that reply comes in its turn instead, right after a delta that reveals a gap
     bool new_job_before_late = false; // jobC prepares (2/1045) just before that reply
+    bool late_fails          = false; // that reply is an error code
     bool short_session_reply     = false; // the first full status reply follows one to the CANVAS request of a short session
     bool old_reply_on_reconnect  = false; // the second connection first gets the first one's full status reply, showing jobOld
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
@@ -428,6 +429,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     (method == 2005 && seen->canvas_reads == options.late_canvas)) {
                     if (!options.gap_before_late) {
                         late_replies[method] = reply;
+                        if (options.late_fails)
+                            late_replies[method]["result"] = {{"error_code", 1}};
                         continue;
                     }
                     delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
@@ -1280,6 +1283,34 @@ TEST_CASE("A job's CANVAS read that is ignored has no earlier read repeated", "[
     CHECK_NOTHROW(read.get());
     REQUIRE(until([&] { return p.seen->canvas_reads >= 4; })); // jobC's own read
     CHECK_FALSE(until([&] { return p.seen->canvas_reads > 4; }, 5 * timings().heartbeat));
+    p.finish();
+}
+
+// Table row W26.
+TEST_CASE("A CANVAS read that fails after a later one succeeded keeps the later one's slots", "[ElegooCC2Session]")
+{
+    Options o;
+    o.late_canvas       = 2;
+    o.late_fails        = true;
+    o.canvas_tray       = 2;
+    o.later_canvas_tray = 1;
+    const bool own      = GENERATE(true, false); // the read that fails is the one after a gap, or a caller's
+    CAPTURE(own);
+    Printer p(o);
+    REQUIRE(p.connected());
+    std::future<json> failing;
+    if (own)
+        (void) p.call(9017).get();
+    else
+        failing = p.call(2005);
+    REQUIRE(until([&] { return p.seen->canvas_reads == 2; }));
+    (void) p.call(2005).get();
+    if (!own)
+        CHECK_THROWS_AS(failing.get(), Session::PrinterError);
+    (void) p.call(9010).get(); // the late answer has been handled
+    CHECK(p.session->status_snapshot().canvas_result().is_object());
+    CHECK(tray_now(p.session->status_snapshot().push_status()) == "1");
+    CHECK(p.seen->null_canvases == 0);
     p.finish();
 }
 
