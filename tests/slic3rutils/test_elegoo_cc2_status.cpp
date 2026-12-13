@@ -2699,12 +2699,39 @@ TEST_CASE("A print that ended while a gap was repaired shows as ended like the o
     CHECK_FALSE(status.job_confirmed());
 }
 
+// Table row W33.
+TEST_CASE("A print whose name was lost in a gap has ended when the full status repeats the end before it", "[ElegooCC2Status]")
+{
+    const auto [before, missed, full, shown] = GENERATE(table<json, json, json, GcodeState>({
+        {machine_status(2, 2077), machine_status(2, 2075), job_status(2, 2077, "job-b"), GcodeState::Finish},
+        {machine_status(2, 2503), machine_status(2, 2075), job_status(2, 2503, "job-b"), GcodeState::Failed},
+        {machine_status(2, 2504), machine_status(2, 2075), job_status(2, 2504, "job-b"), GcodeState::Failed},
+        {machine_status(14, 0), machine_status(2, 2075), job_status(14, 0, "job-b"), GcodeState::Failed},
+        {machine_status(14, 0), delta_sub(1045), job_status(14, 1045, "job-b"), GcodeState::Failed}, // the status 2 was lost too
+    }));
+    CAPTURE(missed.dump(), full.dump());
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, before);
+    status.miss_delta(missed);
+    status.apply_full(full);
+    CHECK(status.gcode_state() == shown);
+    CHECK_FALSE(status.job_running());
+    if (GENERATE(true, false))
+        status.apply_delta(2, machine_status(1, 0));
+    status.apply_full(job_status(2, 1045, "job-b")); // the next run, still under that uuid
+    REQUIRE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
+}
+
 // Table row W29.
 TEST_CASE("A job that began in a delta gap takes commands only while its own run goes on", "[ElegooCC2Status]")
 {
-    const json complete = {{"print_status", {{"state", "complete"}}}}, named_b = {{"print_status", {{"uuid", "job-b"}}}};
-    const json ends = GENERATE_COPY(machine_status(2, 2077), machine_status(1, 0), job_status(1, 0, ""), machine_status(14, 0), complete,
-                                    json({{"machine_status", {{"status", 1}}}}));
+    const json complete = {{"print_status", {{"state", "complete"}}}};
+    const json named_b = {{"print_status", {{"uuid", "job-b"}}}}, named_c = {{"print_status", {{"uuid", "job-c"}}}};
+    const json ends    = GENERATE_COPY(machine_status(2, 2077), machine_status(1, 0), job_status(1, 0, ""), machine_status(14, 0), complete,
+                                       json({{"machine_status", {{"status", 1}}}}));
+    const json named_a = GENERATE(json({{"print_status", {{"uuid", PRINT_UUID}}}}), job_status(2, 2075, PRINT_UUID));
     // The last two are half a machine status, as the printer reports only what changed.
     const json prints  = GENERATE(machine_status(2, 2075), machine_status(2, 2502), json({{"machine_status", {{"status", 2}}}}),
                                   delta_sub(2075));
@@ -2726,6 +2753,13 @@ TEST_CASE("A job that began in a delta gap takes commands only while its own run
         {{named_b, ends}, false, false},
         {{named_b, ends, prints}, false, false},
         {{ends, prints, named_b, ends}, false, false},
+        // A delta that names the job before again, or one that has ended since, tells nothing of job-b.
+        {{named_a}, true, true},
+        {{named_a, prints}, true, false},
+        {{named_a, ends}, true, true},
+        {{named_a, ends, prints}, true, false},
+        {{named_a, ends, prints, ends}, false, false},
+        {{named_c, ends, prints}, true, false},
     }));
     CAPTURE(json(missed).dump());
     ElegooCC2Status status;

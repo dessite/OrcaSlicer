@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -270,14 +271,17 @@ void ElegooCC2Status::follow_missed(const json& full)
     const std::string full_uuid = uuid_of(full);
     const int full_status       = int_at(full, {"machine_status", "status"}).value_or(-1);
     const int full_sub          = sub_status_of(full);
+    const bool full_prints      = full_status == 2 && !end_sub_status(full_sub);
     const int sub_before        = sub_status_of(m_status);
     const auto name_job         = [&] {
         if (!full_uuid.empty() && full_uuid != m_job_uuid)
             follow({{"print_status", {{"uuid", full_uuid}}}});
     };
-    // From here on no delta names a job, so the one that named the job of the full status may be lost.
+    // From here on no delta names a job, so the one that named the job of the full status may be lost. The last one may name
+    // the job before the gap again, which tells nothing of another.
     const auto unnamed = std::find_if(m_missed.rbegin(), m_missed.rend(), [&](const json& delta) { return !uuid_of(delta).empty(); }).base();
-    bool reported = false; // a machine status, by the deltas so far
+    const bool no_other = unnamed == m_missed.begin() || uuid_of(*std::prev(unnamed)) == m_job_uuid;
+    bool reported       = false; // a machine status, by the deltas so far
     for (auto delta = m_missed.begin(); delta != m_missed.end(); ++delta) {
         const auto status = int_at(*delta, {"machine_status", "status"}), sub = int_at(*delta, {"machine_status", "sub_status"});
         const bool end_code = status == 14 || end_sub_status(sub.value_or(-1));
@@ -303,8 +307,9 @@ void ElegooCC2Status::follow_missed(const json& full)
         follow(*delta);
         if (ends && !m_job_uuid.empty())
             m_run_uuid = m_over_uuid = m_job_uuid; // though its run may never have been seen
-        // When the full status shows no print, a phase may have been of its job, not of the one that ran before.
-        if (unnamed == m_missed.begin() && (status || sub) && job_running() && full_status != 2)
+        // When the full status shows no print, a phase may have been of its job, not of the one that ran before, unless a
+        // delta named another job, which still runs.
+        if (delta >= unnamed && (no_other || !known_job()) && (status || sub) && job_running() && !full_prints)
             name_job();
     }
     // An end code that the status before the gap showed may be that one still.
