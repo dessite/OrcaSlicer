@@ -1396,6 +1396,67 @@ TEST_CASE("A full status without a sub status keeps a pause or a failure only fo
     }
 }
 
+// Table row C7, with the new job named before the full status.
+TEST_CASE("A job named by a delta takes no pause or failure of the job before from a full status without a sub status", "[ElegooCC2Status]")
+{
+    const int sub_status = GENERATE(2501, 2503);
+    const bool missed    = GENERATE(true, false); // in a delta gap
+    CAPTURE(sub_status, missed);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, sub_status));
+    const json named_b = {{"print_status", {{"uuid", "job-b"}}}};
+    if (missed)
+        status.miss_delta(named_b);
+    else
+        status.apply_delta(2, named_b);
+    const json full = {{"machine_status", {{"status", 2}}}, {"print_status", {{"uuid", "job-b"}}}};
+    for (int i = 0; i < 2; ++i) {
+        status.apply_full(full);
+        CHECK(status.gcode_state() == GcodeState::Running);
+        CHECK(status.job_confirmed());
+    }
+    // One that job-b reports is its own.
+    status.apply_delta(missed ? 2 : 3, delta_sub(sub_status));
+    status.apply_full(full);
+    CHECK(status.gcode_state() == (sub_status == 2501 ? GcodeState::Pause : GcodeState::Failed));
+}
+
+TEST_CASE("A print that is named late keeps its pause through a full status without a sub status", "[ElegooCC2Status]")
+{
+    const bool kept = GENERATE(true, false); // whether the printer still names the job before until then
+    CAPTURE(kept);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, kept ? machine_status(1, 0) : job_status(1, 0, ""));
+    status.apply_delta(2, machine_status(2, 2075));
+    status.apply_delta(3, delta_sub(2501));
+    status.apply_delta(4, {{"print_status", {{"uuid", "job-b"}}}});
+    status.apply_full({{"machine_status", {{"status", 2}}}, {"print_status", {{"uuid", "job-b"}}}});
+    CHECK(status.gcode_state() == GcodeState::Pause);
+    CHECK(status.job_confirmed());
+}
+
+TEST_CASE("A print that was named late and then interrupted does not hold up the next start", "[ElegooCC2Status]")
+{
+    const bool late = GENERATE(true, false);
+    CAPTURE(late);
+    ElegooCC2Status status;
+    status.apply_full(job_status(1, 0, ""));
+    if (late) {
+        status.apply_delta(1, machine_status(2, 1045));
+        status.apply_delta(2, {{"print_status", {{"uuid", "job-b"}}}});
+    } else {
+        status.apply_delta(1, {{"print_status", {{"uuid", "job-b"}}}});
+        status.apply_delta(2, machine_status(2, 1045));
+    }
+    REQUIRE(status.job_confirmed());
+    status.apply_delta(3, {{"machine_status", {{"status", 3}}}}); // a filament load from the panel
+    CHECK_FALSE(status.start_allowed());
+    status.apply_delta(4, machine_status(1, 0));
+    CHECK(status.start_allowed());
+}
+
 // Table row D13.
 TEST_CASE("Trays a job's preparation moves open no filament change", "[ElegooCC2Status]")
 {

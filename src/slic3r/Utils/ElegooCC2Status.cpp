@@ -207,7 +207,7 @@ bool active_phase(int sub_status)
 void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
 {
     // A full status has no canvas_info: the CANVAS info stays as the last CANVAS read and the merged deltas left it. A
-    // full status without a sub status keeps the last one a frame reported.
+    // full status without a sub status keeps the last one a frame reported of the same job.
     const json full                   = result_1002.is_object() ? result_1002 : json::object();
     json canvas                       = m_status.contains("canvas_info") ? m_status.at("canvas_info") : json();
     follow_missed(full);
@@ -219,7 +219,8 @@ void ElegooCC2Status::apply_full(const json& result_1002, Clock::time_point now)
         m_status["canvas_info"] = std::move(canvas);
     // Only within one job: another job's pause or failure is not this one's.
     if (const auto machine = m_status.find("machine_status");
-        same_job && last_sub && machine != m_status.end() && machine->is_object() && !int_at(*machine, {"sub_status"}))
+        same_job && !m_sub_of_last_job && last_sub && machine != m_status.end() && machine->is_object() &&
+        !int_at(*machine, {"sub_status"}))
         (*machine)["sub_status"] = *last_sub;
     // Only what the full status itself says: the kept values belong to what came before it.
     // A new job only for a uuid it names: a cleared or missing one may still be the activity's frame.
@@ -280,7 +281,7 @@ void ElegooCC2Status::follow_missed(const json& full)
         const auto status = int_at(*delta, {"machine_status", "status"}), sub = int_at(*delta, {"machine_status", "sub_status"});
         const bool end_code = status == 14 || end_sub_status(sub.value_or(-1));
         const bool ends     = status == 1 || reports_end(*delta, nullptr);
-        const bool known    = !m_run_uuid.empty() && m_run_uuid != m_over_uuid; // the job of the last run, which may go on
+        const bool known    = known_job();
         const bool nameless = !known && job_running();
         // An end of no known job: the first report of the printer, or a code that is no part of the end of the job before.
         const bool part   = (raw_status() == 2 || raw_status() == 14) && !m_phase_ended;
@@ -333,7 +334,12 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     if (!replaced && !frame_uuid.empty() && frame_uuid == m_over_uuid)
         m_over_uuid.clear();
     // A uuid during a run names it when it had none, and is a new job, whose end was not seen, when it had another.
-    const bool in_run = job_running();
+    const bool in_run                  = job_running();
+    const std::optional<int> frame_sub = int_at(frame, {"machine_status", "sub_status"});
+    if (frame_sub)
+        m_sub_of_last_job = false;
+    else if (new_job)
+        m_sub_of_last_job = !in_run || known_job(); // a run without a job of its own is the new job's
     if (in_run && !frame_uuid.empty() && frame_uuid != m_run_uuid) {
         if (m_run_uuid.empty()) {
             if (m_paused_uuid == m_run_uuid)
@@ -355,8 +361,7 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     // or by a frame changing the status or sub status to running (2 without 2077, which may come in two frames).
     // A field that is not a valid integer counts as missing, so it changes nothing.
     const int sub_status     = sub_status_of(m_status);
-    const std::optional<int> frame_sub = int_at(frame, {"machine_status", "sub_status"});
-    const bool status_change           = int_at(frame, {"machine_status", "status"}) || frame_sub;
+    const bool status_change = int_at(frame, {"machine_status", "status"}) || frame_sub;
     if (status_change && ((raw_status() == 2 && sub_status != 2077) || activity(m_status)))
         m_finished_job.reset();
     // An end the frame reports is the current job's. Next to a uuid named for the first time, an end it only repeats is

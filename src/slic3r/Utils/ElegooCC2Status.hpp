@@ -44,7 +44,7 @@ public:
     bool job_running() const { return m_job_state == JobState::Started || m_job_state == JobState::Printing || m_job_state == JobState::Paused; }
     // The status names the run's job, by a uuid that is the run's own and not one a finished run left. Job commands
     // need it.
-    bool job_confirmed() const { return job_running() && !m_run_uuid.empty() && m_run_uuid != m_over_uuid && job_uuid() == m_run_uuid; }
+    bool job_confirmed() const { return job_running() && known_job() && job_uuid() == m_run_uuid; }
     // The confirmed job reported its own pause, for a user or an exception: not while it is still pausing (2501), and not
     // while the printer recovers from a power loss (status 15).
     bool resumable() const;
@@ -101,6 +101,8 @@ private:
                                     std::optional<int> last_status, std::optional<int> last_sub);
     // Running a job: Running, and not because of an activity outside a print.
     bool printing_run() const;
+    // The job of the last run has a uuid and is not known to be over.
+    bool known_job() const { return !m_run_uuid.empty() && m_run_uuid != m_over_uuid; }
 
     nlohmann::json m_status = nlohmann::json::object(); // the merged 1002 and 6000 results
     std::optional<int> m_last_delta_id;
@@ -136,6 +138,8 @@ private:
     std::string m_over_uuid;
     // m_job_uuid was named outside a run and without its own end: the end in the status is the job before's.
     bool m_job_unstarted = false;
+    // The sub status in the status came before m_job_uuid and is not of its run: a full status that has none does not keep it.
+    bool m_sub_of_last_job = false;
     std::optional<std::string> m_paused_uuid; // m_run_uuid of the run that last reported a pause (2502 or 2505) of its own
     // The phase in the status is that of a job the printer said was complete, or that a missed delta ended or replaced; it
     // has reported none since.
