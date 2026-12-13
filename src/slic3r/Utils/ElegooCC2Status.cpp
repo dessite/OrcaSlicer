@@ -157,6 +157,7 @@ bool activity_code(std::optional<int> code)
 bool activity(const json& status) { return activity_code(int_at(status, {"machine_status", "status"})); }
 
 bool failed_sub_status(int sub_status) { return sub_status == 2503 || sub_status == 2504; }
+bool end_sub_status(int sub_status) { return sub_status == 2077 || failed_sub_status(sub_status); }
 bool paused_sub_status(int sub_status) { return sub_status == 2501 || sub_status == 2502 || sub_status == 2505; }
 
 // Whether a frame says that a job finished, failed or was stopped. A full status that repeats what the status it replaced
@@ -164,7 +165,7 @@ bool paused_sub_status(int sub_status) { return sub_status == 2501 || sub_status
 bool reports_end(const json& frame, const json* replaced)
 {
     const auto status = int_at(frame, {"machine_status", "status"}), sub = int_at(frame, {"machine_status", "sub_status"});
-    return (sub && (*sub == 2077 || failed_sub_status(*sub)) && !(replaced && sub_status_of(*replaced) == *sub)) ||
+    return (sub && end_sub_status(*sub) && !(replaced && sub_status_of(*replaced) == *sub)) ||
            (status == 14 && !(replaced && int_at(*replaced, {"machine_status", "status"}) == 14)) ||
            (string_at(frame, {"print_status", "state"}) == "complete" &&
             !(replaced && string_at(*replaced, {"print_status", "state"}) == "complete"));
@@ -495,8 +496,10 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
         return GcodeState::Pause;
     if (m_finished_job && (uuid.empty() || uuid == m_finished_job->uuid))
         return GcodeState::Finish;
-    // A phase the end of an activity left over is the activity's step, not a job's.
-    if (status == 2 || (!outside_print && !uuid.empty() && active_phase(sub_status) && sub_status != m_inherited_sub_status))
+    // A phase the end of an activity left over is the activity's step, not a job's. An end that is neither a failure nor
+    // a finished print here is the job before's: the job named now, or the next one, has not begun.
+    if ((status == 2 && !end_sub_status(sub_status)) ||
+        (!outside_print && !uuid.empty() && active_phase(sub_status) && sub_status != m_inherited_sub_status))
         return GcodeState::Running;
     // Idle (1), and also the statuses outside a print and a missing one: start_allowed() tells them apart.
     return GcodeState::Idle;
@@ -523,7 +526,7 @@ bool ElegooCC2Status::consistent() const
         return false;
     const bool print_on = status == 2 || status == 15;
     const int sub       = sub_status_of(m_status);
-    if ((printing && (status == 1 || job_uuid().empty())) || (complete && print_on && sub != 2077 && !failed_sub_status(sub)))
+    if ((printing && (status == 1 || job_uuid().empty())) || (complete && print_on && !end_sub_status(sub)))
         return false;
     return !job_uuid().empty() || !print_on;
 }

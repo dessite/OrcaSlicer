@@ -2345,6 +2345,50 @@ TEST_CASE("The uuid of a job that ended confirms no run after the printer was id
     CHECK(status.job_confirmed());
 }
 
+// Table row W23.
+TEST_CASE("The end of the job before opens no run for the job named over it", "[ElegooCC2Status]")
+{
+    const auto [code, sub_status] = GENERATE(table<int, int>({{2, 2077}, {2, 2503}, {2, 2504}, {14, 0}}));
+    CAPTURE(code, sub_status);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    const auto run = status.run_serial();
+    status.apply_delta(1, machine_status(code, sub_status));
+    REQUIRE_FALSE(status.job_running());
+    const bool by_delta = GENERATE(true, false);
+    CAPTURE(by_delta);
+    json named                     = job_status(code, sub_status, "job-b");
+    named["print_status"]["state"] = "printing";
+    for (int i = 0; i < 2; ++i) {
+        if (by_delta)
+            status.apply_delta(2 + i, {{"print_status", {{"uuid", "job-b"}}}});
+        else
+            status.apply_full(named);
+        CHECK_FALSE(status.job_confirmed());
+        CHECK(status.gcode_state() != GcodeState::Finish);
+        CHECK(status.run_serial() == run);
+    }
+    status.apply_full(job_status(2, 1045, "job-b"));
+    CHECK(status.job_confirmed());
+    CHECK(status.run_serial() == run + 1);
+}
+
+TEST_CASE("An end left under an activity opens no run when the status alone returns to printing", "[ElegooCC2Status]")
+{
+    const int sub_status = GENERATE(2077, 2503, 2504);
+    CAPTURE(sub_status);
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    const auto run = status.run_serial();
+    status.apply_delta(1, machine_status(2, sub_status));
+    status.apply_delta(2, {{"machine_status", {{"status", 3}}}}); // a filament load from the panel
+    status.apply_delta(3, {{"machine_status", {{"status", 2}}}});
+    CHECK_FALSE(status.job_running());
+    CHECK(status.run_serial() == run);
+    status.apply_delta(4, delta_sub(1045)); // the next print's own phase
+    CHECK(status.run_serial() == run + 1);
+}
+
 TEST_CASE("A run without a uuid has no confirmed job until it is named", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;

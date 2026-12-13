@@ -278,7 +278,8 @@ confirmed: its job is known only once its own uuid arrives. A full status that r
 confirm it; a delta that names it does. A run whose uuid the printer clears is not confirmed until it is named
 again. An end reported in a delta that is not merged, because a gap is being repaired, still counts: the next
 full status would not show it. A job is over also when only its end was seen, not its run, and stays so while the
-printer is idle.
+printer is idle. An end (2077, 2503, 2504) that stays in the status after another job is named, or under a status
+that returns to printing, begins no run: the next job's first phase does.
 
 The deltas and the answers come on different topics, so an answer may be older than a delta received before it.
 What the printer answers to a request sent after the delta is newer. A full status requested before a delta that
