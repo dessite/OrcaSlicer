@@ -388,7 +388,7 @@ void ElegooCC2Status::track_job(const json& frame, const json* replaced)
     // The run, from the merged state. An activity outside a print, with its own stages (push_status), a pause or a
     // failure reported during one included, ends it like Idle, FINISH and FAILED.
     const bool no_run = m_job_state == JobState::None || m_job_state == JobState::Ended;
-    const bool paused = gcode_state() == GcodeState::Pause && !activity(m_status) && !(no_run && m_phase_ended);
+    const bool paused = gcode_state() == GcodeState::Pause && !activity(m_status);
     if (printing_run() || paused) {
         if (no_run) {
             m_job_unstarted = false;
@@ -544,7 +544,7 @@ ElegooCC2Status::GcodeState ElegooCC2Status::gcode_state() const
         return GcodeState::Failed;
     // Initialization (0), FileSending (11) and video composing (12) are no print, whatever pause or phase is left over.
     const bool outside_print = status == 0 || status == 11 || status == 12;
-    if (status == 15 || (!outside_print && !m_phase_ended && sub_status != m_inherited_sub_status && paused_sub_status(sub_status)))
+    if (!m_phase_ended && (status == 15 || (!outside_print && sub_status != m_inherited_sub_status && paused_sub_status(sub_status))))
         return GcodeState::Pause;
     if (m_finished_job && (uuid.empty() || uuid == m_finished_job->uuid))
         return GcodeState::Finish;

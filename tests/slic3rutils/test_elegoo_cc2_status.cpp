@@ -2739,12 +2739,16 @@ TEST_CASE("A phase left by a job that is complete opens no run for the job named
     CHECK(status.run_serial() == run + 1);
 }
 
+// Table row W32.
 TEST_CASE("A print that is complete over its pause takes no more commands", "[ElegooCC2Status]")
 {
+    const auto [code, sub_status] = GENERATE(table<int, int>({{2, 2502}, {15, 0}})); // 15: recovering from a power loss
+    CAPTURE(code, sub_status);
     ElegooCC2Status status;
     status.apply_full(result_of(PRINT_1002));
-    status.apply_delta(1, machine_status(2, 2502));
-    REQUIRE(status.resumable());
+    status.apply_delta(1, machine_status(code, sub_status));
+    REQUIRE(status.job_confirmed());
+    REQUIRE(status.resumable() == (code == 2));
     status.apply_delta(2, {{"print_status", {{"state", "complete"}}}});
     CHECK(status.gcode_state() == GcodeState::Finish);
     CHECK_FALSE(status.job_confirmed());
