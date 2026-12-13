@@ -246,9 +246,9 @@ installation id, the same across runs (random only when the id has fewer), and t
 session with the flag off. The printer drops a client whose id connects again, so the CANVAS read for
 the print dialog goes through this session instead of a short one. A connection is announced only after the full status (1002), the CANVAS (2005) and the storage (1048)
 reads settle. Each connection has a generation; queued GUI callbacks and guarded commands check it when
-they run, so work from an earlier connection or a different printer at the same address is dropped. Request ids never repeat within
-the process: the reply topic outlives a connection, and an answer to an earlier one must match no request of
-the new one. MQTT keepalive pings and an application `PING` every ten seconds keep the registration alive; no `PONG` for
+they run, so work from an earlier connection or a different printer at the same address is dropped. Its request ids never repeat within
+the process and never are 1, the id of the short session's only request: the reply topic is the same for all of
+them, and an answer to an earlier connection must match no request of the new one. MQTT keepalive pings and an application `PING` every ten seconds keep the registration alive; no `PONG` for
 65 s reconnects. The flag is read only on the GUI thread, and a ten-second check closes the session once it is
 off. Each failed session attempt logs its cause and the next retry delay, or that retries have ended. The printer holds a few
 registrations, each until about a minute after its client's last request. A registration refused with `too many clients` is not reported to the GUI as a failure, which would deselect the

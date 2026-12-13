@@ -134,8 +134,9 @@ struct Connection
             return;
         }
         // Counted across connections: the reply topic stays the same, so an answer the printer still sends for an
-        // earlier connection must match no request of this one.
-        static std::atomic<std::uint64_t> last_id{0};
+        // earlier connection must match no request of this one. 1 is the id of a short session's CANVAS read
+        // (ElegooCC2PrinterAgent::query_canvas).
+        static std::atomic<std::uint64_t> last_id{1};
         const auto id = ++last_id;
         auto it = calls.emplace(id, Call{method, deadline, purpose, std::move(promise), std::move(uuid), status.run_serial()}).first;
         json message  = {{"id", id}, {"method", method}};

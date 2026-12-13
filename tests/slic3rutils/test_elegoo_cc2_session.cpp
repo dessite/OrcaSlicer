@@ -1518,6 +1518,16 @@ TEST_CASE("An answer older than a delta gap or than the answer to a later read c
     p.finish();
 }
 
+TEST_CASE("A late answer to a short session does not end the first read of a lasting one", "[ElegooCC2Session]")
+{
+    Options o;
+    o.short_session_reply = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    CHECK(p.seen->registrations == 1);
+    p.finish();
+}
+
 TEST_CASE("A repair whose answers are all older than the printer's changes ends with the connection", "[ElegooCC2Session]")
 {
     Options o;
