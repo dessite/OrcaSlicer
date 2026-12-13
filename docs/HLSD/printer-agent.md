@@ -270,19 +270,21 @@ printer does not say that it prints or is paused. The end of the job before (250
 start once the printer names another job, until that job runs or reports its own end. A job's file name counts only
 once a frame reports it for the current run, even when the previous run kept the same job ID.
 
-A job ends when the printer reports its end or is idle; initialization (0), a file transfer (11) and video composing
-(12) interrupt it, whatever sub status is left over, and the print that goes on after one is a new run of the same
-job. The printer may keep the uuid of a job that is over into the next run. That run is not confirmed: its job is
-known only once its own uuid arrives. A full status that repeats the old uuid does not confirm it; a delta that
-names it does.
+A job ends when the printer reports its end or is idle; initialization (0), a file transfer (11) and video
+composing (12) interrupt it, whatever sub status is left over, and the print that goes on after one is a new
+run of the same job. The printer may keep the uuid of a job that is over into the next run. That run is not
+confirmed: its job is known only once its own uuid arrives. A full status that repeats the old uuid does not
+confirm it; a delta that names it does. A run whose uuid the printer clears is not confirmed until it is named
+again.
 
 The deltas and the answers come on different topics, so an answer may be older than a delta received before it.
 What the printer answers to a request sent after the delta is newer. A full status requested before a delta that
-changes the job (status, sub status, uuid, state, file name, CANVAS info) therefore does not replace the model, though the caller still gets the answer. While a gap in the deltas is
-being repaired the model may miss a change of job, so no guarded command is sent and no Print or Send decides on the status until a full
-status newer than every such change arrives; the Device tab keeps showing the last status meanwhile. The session asks again for
-an overtaken one, all within the time limit of the first request; past it the session reconnects. A full status answer without a
-valid `machine_status.status` fails the read that asked for it.
+changes the job (status, sub status, uuid, state, file name, CANVAS info) therefore does not replace the
+model, though the caller still gets the answer. While a gap in the deltas is being repaired the model may miss
+a change of job, so no guarded command is sent and no Print or Send decides on the status until a full status
+newer than every such change arrives; the Device tab keeps showing the last status meanwhile. The session asks
+again for an overtaken one, all within the time limit of the first request; past it the session reconnects. A
+full status answer without a valid `machine_status.status` fails the read that asked for it.
 
 **Activities outside a print.** Filament loading (status 3) and unloading (4) from the printer's panel, bed
 leveling (5), PID calibration (6), the resonance test (7), the self-check (8), a firmware update (9), homing (10),

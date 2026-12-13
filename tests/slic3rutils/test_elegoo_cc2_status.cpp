@@ -2241,6 +2241,22 @@ TEST_CASE("A print the connection already found finished does not confirm the ne
     CHECK_FALSE(status.job_confirmed());
 }
 
+TEST_CASE("A run whose uuid the printer cleared has no confirmed job until it is named again", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, machine_status(2, 2502));
+    REQUIRE(status.resumable());
+    status.apply_delta(2, {{"print_status", {{"uuid", ""}}}});
+    REQUIRE(status.job_running());
+    CHECK_FALSE(status.job_confirmed());
+    CHECK_FALSE(status.resumable());
+    status.apply_delta(3, {{"print_status", {{"uuid", PRINT_UUID}}}});
+    CHECK(status.job_confirmed());
+    CHECK(status.resumable());
+}
+
+// Table row W15.
 TEST_CASE("A run without a uuid has no confirmed job until it is named", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;
@@ -2320,3 +2336,4 @@ TEST_CASE("A pause under the uuid of a finished print cannot be resumed", "[Eleg
     REQUIRE(status.gcode_state() == GcodeState::Pause);
     CHECK_FALSE(status.resumable());
 }
+

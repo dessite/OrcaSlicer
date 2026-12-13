@@ -37,8 +37,9 @@ public:
     // A run of a job lasts: preparing, printing or paused. A job the printer still names after its run ended (a finish,
     // a failure, an activity outside a print) has none.
     bool job_running() const { return m_job_state == JobState::Started || m_job_state == JobState::Printing || m_job_state == JobState::Paused; }
-    // The run is known by its own uuid, not by the one a finished run left in the status. Job commands need it.
-    bool job_confirmed() const { return job_running() && !m_run_uuid.empty() && m_run_uuid != m_over_uuid; }
+    // The status names the run's job, by a uuid that is the run's own and not one a finished run left. Job commands
+    // need it.
+    bool job_confirmed() const { return job_running() && !m_run_uuid.empty() && m_run_uuid != m_over_uuid && job_uuid() == m_run_uuid; }
     // The confirmed job has paused, for a user or an exception: not while it is still pausing (2501), and not while the
     // printer recovers from a power loss (status 15).
     bool resumable() const;

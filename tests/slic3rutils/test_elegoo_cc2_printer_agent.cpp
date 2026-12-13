@@ -1082,6 +1082,11 @@ struct FakePrinter
     std::optional<nlohmann::json> full_after_upload, full_after_start;
     // Published as a delta right before the answer to the next storage (1048) or CANVAS (2005) read, once.
     std::optional<nlohmann::json> delta_on_storage, delta_on_canvas;
+    // The same before the answer to the next full status (1002) read.
+    std::optional<nlohmann::json> delta_on_full;
+    // Once: the answer to the next CANVAS read comes only after the answer to the one that follows. Meanwhile the CANVAS
+    // becomes this one, in a delta that is lost.
+    std::optional<nlohmann::json> canvas_after_late_answer;
     // Published once, immediately after the next CANVAS (2005) reply.
     std::optional<nlohmann::json> delta_after_canvas;
     // Replaces the full status at the next CANVAS read, and the CANVAS at the next start, once.
@@ -1178,6 +1183,7 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
             peer.send(Slic3r::Mqtt::encode_publish(to, value.dump()));
         };
         int delta_id = 0;
+        std::optional<nlohmann::json> late_canvas_answer;
         // gap_next_delta skips an id, and the full status read that repairs the gap then waits for hold_full.
         auto next_delta_id = [&] {
             if (printer->gap_next_delta.exchange(false)) {
@@ -1238,6 +1244,8 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                         std::this_thread::sleep_for(late);
                         printer->locked([](FakePrinter& p) { return p.full = idle_status(); });
                     }
+                    if (const auto delta = printer->locked([](FakePrinter& p) { return std::exchange(p.delta_on_full, std::nullopt); }))
+                        publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", *delta}});
                     result.update(printer->locked([](FakePrinter& p) { return p.full; }));
                     if (result.contains("machine_status") && result["machine_status"].value("status", 0) == 11)
                         ++printer->filing_reads;
@@ -1275,6 +1283,13 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     });
                     if (delta)
                         publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", *delta}});
+                    if (const auto canvas = printer->locked([](FakePrinter& p) { return std::exchange(p.canvas_after_late_answer, std::nullopt); })) {
+                        late_canvas_answer = {{"id", request.at("id")}, {"method", method},
+                                              {"result", printer->locked([&](FakePrinter& p) { return std::exchange(p.canvas, *canvas); })}};
+                        for (const int skipped : {0, 1})
+                            publish(root + "api_status", {{"method", 6000}, {"id", delta_id += 1 + skipped}, {"result", {{"heater_bed", {{"temperature", 58}}}}}});
+                        continue;
+                    }
                     result = printer->refuse_canvas ? nlohmann::json{{"error_code", 1}} : printer->locked([](FakePrinter& p) { return p.canvas; });
                     break;
                 }
@@ -1310,6 +1325,8 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     break;
                 }
                 publish(topic + "api_response", {{"id", request.at("id")}, {"method", method}, {"result", result}});
+                if (method == 2005 && late_canvas_answer)
+                    publish(topic + "api_response", *std::exchange(late_canvas_answer, std::nullopt));
                 if (method == 2005)
                     if (const auto after = printer->locked([](FakePrinter& p) { return std::exchange(p.delta_after_canvas, std::nullopt); })) {
                         publish(root + "api_status", {{"method", 6000}, {"id", next_delta_id()}, {"result", *after}});
@@ -3928,11 +3945,18 @@ TEST_CASE("A job command without a valid job id is refused", "[ElegooCC2PrinterA
     const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
     const auto job_id         = GENERATE(std::optional<nlohmann::json>(), std::optional<nlohmann::json>(7),
                                          std::optional<nlohmann::json>(nlohmann::json(nullptr)), std::optional<nlohmann::json>(""));
-    CAPTURE(command, job_id ? job_id->dump() : "missing");
-    AgentRig rig;
+    const bool cleared        = GENERATE(false, true); // the printer clears the uuid while the print goes on
+    CAPTURE(command, job_id ? job_id->dump() : "missing", cleared);
+    auto printer                                  = std::make_shared<FakePrinter>();
+    printer->full["machine_status"]["sub_status"] = 2502; // paused, so each of the three would be sent
+    AgentRig rig(printer);
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
     rig.settle();
+    if (cleared) {
+        rig.hidden_delta({{"print_status", {{"uuid", ""}}}});
+        rig.settle();
+    }
     auto envelope = print_command(command);
     if (job_id)
         envelope["print"]["job_id"] = *job_id;

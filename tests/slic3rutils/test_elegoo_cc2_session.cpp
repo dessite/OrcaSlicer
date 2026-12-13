@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -79,7 +80,14 @@ struct Options
     // n > 0: jobC begins printing from the external spool just before the nth CANVAS reply, so the reads after that
     // one report tray -1.
     unsigned new_job_before_canvas = 0;
-    bool job_before_later_full   = false; // a delta starts jobB just before every full status reply after the first
+    // A delta starts jobB just before each of this many full status replies after the first. A reply after the second
+    // one knows jobB.
+    unsigned job_before_later_full = 0;
+    // The reply to the nth read of the full status or of the CANVAS comes only after the reply to the next one. It shows
+    // what the printer reported at connect: jobA printing, and canvas_tray.
+    unsigned late_full = 0, late_canvas = 0;
+    bool gap_before_late = false; // that reply comes in its turn instead, right after a delta that reveals a gap
+    bool short_session_reply     = false; // the first full status reply follows one to the CANVAS request of a short session
     bool old_reply_on_reconnect  = false; // the second connection first gets the first one's full status reply, showing jobOld
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
@@ -105,7 +113,7 @@ struct Observations
     std::atomic<unsigned> large_requests{0}; // method 9022
     std::atomic<bool> release_reads{false};  // ends the pause in reading that method 9021 begins
     std::atomic<std::int64_t> first_full_id{-1};
-    std::atomic<bool> job_b_began{false}; // method 9020
+    std::atomic<bool> job_b_began{false}; // full statuses after the second one show jobB printing
 
     std::string failure()
     {
@@ -193,6 +201,7 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
         const unsigned registration = ++seen->registrations;
         publish(peer, client + "register_response", {{"error", registration <= options.full_for ? "too many clients" : options.registration}});
         int delta_id = 100;
+        std::map<int, json> late_replies; // by method
         auto delta   = [&](int id, const json& result) {
             publish(peer, root + "api_status", {{"method", 6000}, {"id", id}, {"result", result}});
         };
@@ -222,7 +231,7 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 const int method = req.at("method");
                 json result      = {{"error_code", 0}};
                 switch (method) {
-                case 1002:
+                case 1002: {
                     ++seen->full_reads;
                     if (seen->full_reads == 1)
                         seen->first_full_id = req.at("id").get<std::int64_t>();
@@ -234,8 +243,13 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                                   {{"error_code", 0},
                                    {"machine_status", {{"status", 2}, {"sub_status", 2075}}},
                                    {"print_status", {{"uuid", "jobOld"}}}}}});
-                    if (options.job_before_later_full && seen->full_reads > 1)
+                    if (options.short_session_reply && seen->full_reads == 1)
+                        publish(peer, client + "api_response",
+                                {{"id", 1}, {"method", 2005}, {"result", {{"error_code", 0}, {"canvas_info", {{"canvas_list", json::array()}}}}}});
+                    if (seen->full_reads > 1 && seen->full_reads - 1 <= options.job_before_later_full) {
+                        seen->job_b_began = true;
                         delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
+                    }
                     if (!options.answer_full || (options.hold_resync && seen->full_reads > 1))
                         continue;
                     result["heater_bed"] = {{"temperature", 34}};
@@ -243,10 +257,13 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         break;
                     result["machine_status"] = {{"status", 1}, {"sub_status", 0}};
                     result["print_status"]   = {{"uuid", ""}}; // always there, empty without a job
-                    if (options.print_at_connect && seen->full_reads == 1) {
+                    const bool late = seen->full_reads == options.late_full;
+                    if ((options.print_at_connect && seen->full_reads == 1) || late) {
                         result["machine_status"] = {{"status", 2}, {"sub_status", 2075}};
                         result["print_status"]   = {{"uuid", "jobA"}};
                     }
+                    if (late)
+                        break;
                     if (!options.resync_uuid.empty() && seen->full_reads > 1)
                         result["print_status"] = {{"uuid", options.resync_uuid}};
                     if (options.resync_sub_status >= 0 && seen->full_reads > 1)
@@ -260,6 +277,7 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     if (options.delta_after_resync && seen->full_reads > 1)
                         result["heater_bed"]["temperature"] = seen->full_reads == 2 ? 35 : 42;
                     break;
+                }
                 case 1048:
                     ++seen->storage_reads;
                     if (options.gap_during_initial_reads) {
@@ -293,7 +311,7 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         break;
                     }
                     {
-                        int tray = seen->canvas_reads > 1 ? options.later_canvas_tray : options.canvas_tray;
+                        int tray = seen->canvas_reads > 1 && seen->canvas_reads != options.late_canvas ? options.later_canvas_tray : options.canvas_tray;
                         if (options.new_job_before_canvas && seen->canvas_reads > options.new_job_before_canvas)
                             tray = -1;
                         result["canvas_info"] = {{"active_tray_id", tray}, {"canvas_list", json::array({{{"connected", 0}}})}};
@@ -383,6 +401,16 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
                     delta(++delta_id, {{"canvas_info", {{"active_tray_id", 1}}}});
                     break;
+                case 9024: // A delta, a gap, then the print ends before the full status that repairs the gap is answered.
+                    delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
+                    delta_id += 2;
+                    delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
+                    delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2077}}}});
+                    break;
+                case 9025: // jobB is named, for the full statuses too.
+                    seen->job_b_began = true;
+                    delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
+                    break;
                 case 9021: // The printer stops reading, as on a stalled link.
                     until([&] { return seen->release_reads.load(); }, 20s);
                     continue;
@@ -391,8 +419,19 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     delta(++delta_id, {{"machine_status", {{"status", 11}, {"sub_status", 3000}}}});
                     break;
                 }
-                publish(peer, client + "api_response",
-                        {{"id", req.at("id")}, {"method", method == 9007 ? 9999 : method}, {"result", result}});
+                const json reply{{"id", req.at("id")}, {"method", method == 9007 ? 9999 : method}, {"result", result}};
+                if ((method == 1002 && seen->full_reads == options.late_full) || (method == 2005 && seen->canvas_reads == options.late_canvas)) {
+                    if (!options.gap_before_late) {
+                        late_replies[method] = reply;
+                        continue;
+                    }
+                    delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
+                    delta_id += 2;
+                    delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
+                }
+                publish(peer, client + "api_response", reply);
+                if (const auto late = late_replies.extract(method); !late.empty())
+                    publish(peer, client + "api_response", late.mapped());
                 if (options.delta_after_resync && method == 1002 && seen->full_reads == 2)
                     delta(++delta_id, {{"extruder", {{"temperature", 61}}}});
             }
@@ -1401,18 +1440,35 @@ TEST_CASE("A CANVAS change received while a delta gap is repaired has the full s
     p.finish();
 }
 
+TEST_CASE("A repair goes on past overtaken answers on the same connection", "[ElegooCC2Session]")
+{
+    Options o;
+    o.job_before_later_full = 2;
+    Printer p(o);
+    REQUIRE(p.connected());
+    const auto gen = p.session->generation();
+    (void) p.call(9017).get(); // a gap
+    REQUIRE(until([&] { return p.session->synced_status().has_value(); }));
+    CHECK(p.seen->full_reads == 4); // at connect, two overtaken and the one that counts
+    CHECK(p.session->status_snapshot().job_uuid() == "jobB");
+    CHECK(p.session->generation() == gen);
+    p.finish();
+}
+
 TEST_CASE("A repair whose answers are all older than the printer's changes ends with the connection", "[ElegooCC2Session]")
 {
     Options o;
-    o.job_before_later_full = true; // a change before every later full status
+    o.job_before_later_full = std::numeric_limits<unsigned>::max(); // a change before every later full status
     Printer p(o, 2);
     REQUIRE(p.connected());
+    const auto start = Clock::now();
     (void) p.call(9017).get(); // a gap
     bool confirmed = false;
     CHECK(until([&] {
         confirmed = confirmed || (p.seen->full_reads > 1 && p.session->synced_status().has_value());
         return p.seen->registrations == 2; // the session connected again
     }));
+    CHECK(Clock::now() - start >= timings().rpc_default); // not at the first answer, only when the first read's time was up
     const unsigned reads = p.seen->full_reads;
     REQUIRE(until([&] { return p.seen->full_reads > reads; })); // the fake printer is past the handshake
     CHECK_FALSE(confirmed);
