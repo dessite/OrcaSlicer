@@ -1362,7 +1362,84 @@ TEST_CASE("A failed caller or resync CANVAS read leaves the current run its own 
     p.finish();
 }
 
+TEST_CASE("A change of job received while a delta gap is repaired stops commands for the job before",
+          "[ElegooCC2Session]")
+{
+    const bool start = GENERATE(false, true);
+    CAPTURE(start);
+    Options o;
+    if (!start) {
+        o.print_at_connect  = true;
+        o.resync_uuid       = "jobA";
+        o.resync_sub_status = 2075;
+    }
+    Printer p(o);
+    REQUIRE(p.connected());
+    const auto gen = p.session->generation();
+    // 103 reveals the gap, 104 starts jobB, then comes the full status from before jobB. It does not end the repair:
+    // the session reads the status again, and that answer names jobB. No later delta follows.
+    (void) p.call(9020).get();
+    REQUIRE(until([&] { return p.session->synced_status().has_value(); }));
+    CHECK(p.seen->full_reads == 3);
+    CHECK(p.session->status_snapshot().job_uuid() == "jobB");
+
+    Session::Guard guard{gen, start ? "" : "jobA", Clock::now() + 5s};
+    guard.start  = start;
+    auto command = p.session->rpc(9000, json::object(), 5s, guard);
+    CHECK(command.wait_for(0ms) == std::future_status::ready);
+    CHECK_FALSE(until([&] { return p.seen->unanswered > 0; }, 300ms));
+    p.finish();
+}
+
+TEST_CASE("A CANVAS change received while a delta gap is repaired has the full status read again", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    (void) p.call(9023).get();
+    REQUIRE(until([&] { return p.session->synced_status().has_value(); }));
+    CHECK(p.seen->full_reads == 3);
+    p.finish();
+}
+
+TEST_CASE("A repair whose answers are all older than the printer's changes ends with the connection", "[ElegooCC2Session]")
+{
+    Options o;
+    o.job_before_later_full = true; // a change before every later full status
+    Printer p(o, 2);
+    REQUIRE(p.connected());
+    (void) p.call(9017).get(); // a gap
+    bool confirmed = false;
+    CHECK(until([&] {
+        confirmed = confirmed || (p.seen->full_reads > 1 && p.session->synced_status().has_value());
+        return p.seen->registrations == 2; // the session connected again
+    }));
+    const unsigned reads = p.seen->full_reads;
+    REQUIRE(until([&] { return p.seen->full_reads > reads; })); // the fake printer is past the handshake
+    CHECK_FALSE(confirmed);
+    p.finish();
+}
+
 // Table row A7.
+TEST_CASE("A full status reply older than a delta keeps the job the delta started", "[ElegooCC2Session]")
+{
+    Options o;
+    o.print_at_connect      = true;
+    o.resync_uuid           = "jobA";
+    o.resync_sub_status     = 2075;
+    o.job_before_later_full = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    const auto statuses = p.seen->pushes().size();
+    (void) p.call(1002).get(); // jobB's delta arrives first, then the answer that still names jobA
+    REQUIRE(until([&] {
+        const auto pushes = p.seen->pushes();
+        return std::any_of(pushes.begin() + statuses, pushes.end(),
+                           [](const json& push) { return push.at("print").value("job_id", "") == "jobB"; });
+    }));
+    CHECK(p.session->status_snapshot().job_uuid() == "jobB");
+    p.finish();
+}
+
 TEST_CASE("A reply of the connection before a reconnect answers no request of the new one",
           "[ElegooCC2Session]")
 {

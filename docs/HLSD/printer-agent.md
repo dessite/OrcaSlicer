@@ -276,9 +276,12 @@ job. The printer may keep the uuid of a job that is over into the next run. That
 known only once its own uuid arrives. A full status that repeats the old uuid does not confirm it; a delta that
 names it does.
 
-While a gap in the deltas is
-being repaired the model may miss a change of job, so no guarded command is sent and no Print or Send decides on the status until the full
-status arrives; the Device tab keeps showing the last status meanwhile. A full status answer without a
+The deltas and the answers come on different topics, so an answer may be older than a delta received before it.
+What the printer answers to a request sent after the delta is newer. A full status requested before a delta that
+changes the job (status, sub status, uuid, state, file name, CANVAS info) therefore does not replace the model, though the caller still gets the answer. While a gap in the deltas is
+being repaired the model may miss a change of job, so no guarded command is sent and no Print or Send decides on the status until a full
+status newer than every such change arrives; the Device tab keeps showing the last status meanwhile. The session asks again for
+an overtaken one, all within the time limit of the first request; past it the session reconnects. A full status answer without a
 valid `machine_status.status` fails the read that asked for it.
 
 **Activities outside a print.** Filament loading (status 3) and unloading (4) from the printer's panel, bed

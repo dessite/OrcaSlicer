@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <future>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,6 +43,17 @@ struct Events
     std::optional<json> status;
 };
 
+// Whether a delta changes what a job command or a start depends on.
+bool changes_job(const json& delta)
+{
+    const auto has = [&](const char* object, std::initializer_list<const char*> keys) {
+        const auto it = delta.find(object);
+        return it != delta.end() && std::any_of(keys.begin(), keys.end(), [&](const char* key) { return it->contains(key); });
+    };
+    return has("machine_status", {"status", "sub_status"}) || has("print_status", {"uuid", "state", "filename"}) ||
+           delta.contains("canvas_info");
+}
+
 // All protocol state belongs to one connection. The session mutex serializes it with RPC callers
 // and shutdown. Only the worker drives the transport and delivers callbacks, always outside that mutex.
 struct Connection
@@ -55,6 +67,8 @@ struct Connection
         std::optional<std::promise<json>> promise;
         std::string uuid;
         std::uint64_t run = 0; // the status's run when the call was sent
+        // The answer may be older than the deltas that came since the call was sent.
+        bool overtaken = false; // 1002: one changed the job
     };
 
     Connection(Agent::SystemInfo system_info, const std::string& client_id, ElegooCC2Timings t)
@@ -143,6 +157,15 @@ struct Connection
         }
     }
 
+    // Every delta counts, one the model does not take included: whatever the printer answers to a request sent after
+    // the delta arrived is newer than the delta.
+    void overtake_calls(const json& delta)
+    {
+        if (changes_job(delta))
+            for (auto& entry : calls)
+                entry.second.overtaken = true;
+    }
+
     void request_full()
     {
         if (!awaiting_full) {
@@ -162,6 +185,7 @@ struct Connection
     void status_frame(const json& frame, std::optional<int> delta_id, Events& events)
     {
         if (delta_id) {
+            overtake_calls(frame);
             // A delta may overtake the full reply on the other MQTT topic. Leave the counter
             // at the gap so the next delta can detect a change missing from that full status.
             if (!full_received || awaiting_full)
@@ -205,9 +229,15 @@ struct Connection
     void complete(Call call, const json* result, std::exception_ptr error, Events& events)
     {
         if (call.method == 1002) {
+            const bool valid = !error && result->contains("machine_status") &&
+                               Agent::integer<int>(result->at("machine_status"), "status");
+            // An answer older than a change of the job neither replaces the model nor ends the repair of a gap: the
+            // session reads again, within the time the first read had.
+            if (valid && call.overtaken && call.purpose == Purpose::FullStatus)
+                return request(1002, {}, call.deadline, Purpose::FullStatus);
             if (call.purpose == Purpose::FullStatus)
                 awaiting_full = false;
-            if (!error && result->contains("machine_status") && Agent::integer<int>(result->at("machine_status"), "status")) {
+            if (valid && !call.overtaken) {
                 const bool first  = !full_received;
                 const bool resync = !first && call.purpose == Purpose::FullStatus;
                 // The CANVAS read of a resync also covers a filament change the full status shows over; one it does
@@ -226,7 +256,7 @@ struct Connection
                 }
             } else if (call.purpose == Purpose::FullStatus) {
                 fail("full_status_failed");
-            } else if (!error) {
+            } else if (!error && !valid) {
                 // The cached status was not refreshed, so the caller's read failed.
                 error = std::make_exception_ptr(ElegooCC2Session::BadReply());
             }
