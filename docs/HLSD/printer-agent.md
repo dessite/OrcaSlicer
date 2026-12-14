@@ -269,7 +269,15 @@ state, including a printer still filing an upload (status 11), refuses a start. 
 printer does not say that it prints or is paused. A state other than the ones seen on a printer ("", "printing",
 "paused", "complete") confirms nothing, nor does "complete" from a printer that still prints. The end of the job before (2503, 2504, 2077,
 status 14, "complete") neither allows a start nor shows as FINISH once the printer names another job, until that job runs or reports its own end. A job's file name counts only
-once a frame reports it for the current run, even when the previous run kept the same job ID.
+once a frame reports it for the current run, even when the previous run kept the same job ID. `MachineObject` keeps
+what a message leaves out, so every status says the job's name and ID, empty while there is none: neither a job whose
+name has not arrived nor a new connection shows the job before. Only a failed print whose job the printer has cleared
+leaves the name out, and so keeps it. The remaining minutes are capped where `MachineObject` computes the seconds from
+them as an `int`.
+
+The printer says why it paused only in an exception code, which can come seconds after the pause, and some codes only
+tell the user what to check. Until a code names a cause that a Bambu stage has, the stage is Orca's own "paused"
+(see Shared opt-ins).
 
 A job ends when the printer reports its end or is idle; initialization (0), a file transfer (11) and video
 composing (12) interrupt it, whatever sub status is left over, and the print that goes on after one is a new
@@ -308,9 +316,8 @@ full status answer without a valid `machine_status.status` fails the read that a
 leveling (5), PID calibration (6), the resonance test (7), the self-check (8), a firmware update (9), homing (10),
 extruder loading or unloading (13) and any status this code does not know show as RUNNING with an existing Bambu
 stage where one fits (Filament loading or unloading, Heating nozzle, Auto bed leveling, Vibration compensation,
-Homing toolhead) and none otherwise. They show no job: the status says `orca_outside_print` (below) and leaves out
-progress, time and layer, which the printer still reports for the last print, and an empty file name replaces the one
-`MachineObject` keeps. The first frame of an activity carries the status alone, over the sub status of what came
+Homing toolhead) and Orca's own "busy" otherwise. They show no job: the status says `orca_outside_print` (below) and leaves out
+progress, time and layer, which the printer still reports for the last print. The first frame of an activity carries the status alone, over the sub status of what came
 before, so that sub status is ignored until a delta reports a sub status, the same one included; a full status
 repeating it does not end that. The frame that ends an activity likewise carries status 1 alone, over the
 activity's last step, which a print's preparation also reports (1150-1166 of a load, 1045): until a delta reports a
@@ -386,6 +393,11 @@ notification the agent raises itself through `GUI_App::push_notification`, since
 has no channel back for a command that was accepted and then failed. Every other command envelope
 returns `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
 
+**A preset that points elsewhere.** Emptying or changing the host of the selected preset does not end the session. Until
+the preset points at the connected printer again, or a printer is selected, the session only shows its status: job
+commands are refused with a notice, as Print and Send are, and CANVAS reads, the slots a read of the session's own
+brings, and the camera URL are withheld. The host and port decide this; a changed access code names no other printer.
+
 **Camera.** With the flag on the agent reports `CameraStreamMode::http` and the URL
 `http://<preset host>:8080/?action=stream`, the CC2's fixed MJPEG endpoint, which needs no access code. The
 host is the preset's, never one the printer reports, and method 1042, which returns the same URL on the current
@@ -402,10 +414,22 @@ the transfer it checks on the GUI thread that the selected preset still resolves
 the first byte it reads the status (a Print needs `start_allowed()`, a Send at least a consistent status, and neither
 operation overwrites the file being printed) and the free storage (1048). The PUT goes to the preset's address over a connection
 of its own, so right before the first 1 MiB chunk `GET /system/info` must report the same model and
-serial number as the session; the local checks are repeated after that request. Chunks are not retried.
-A Print then waits for status 11 to clear and, before every start (1020), reads the status and the CANVAS
-again and compares the mapped trays with the colours the print dialog mapped from; the trays must hold a
-known type and the first connected module must be CANVAS 0, the one a start names. Where the session
+serial number as the session; the local checks are repeated after that request. Every later chunk checks whether a job
+of the same file name runs, which another client may have started since, and ends the upload then; nothing else stops
+it, as the printer may report the upload itself. Chunks are not retried.
+
+A Print maps the plate type to a side of the CC2's plate, and one that is not among the six Orca knows is refused
+before the upload. After the upload it waits for status 11 to clear and reads the file's details (1046), whose name and
+size must be those of the file sent. Before every start (1020) it reads the details again, and a file whose name, size or
+stored time has changed is not started. The stored time is by the printer's clock, which may be wrong, so it is
+compared between those reads and not with the time of the upload. A detail the printer leaves out is not compared.
+
+The job also reads the status and the CANVAS again before every start and compares the mapped trays with the ones the
+Print dialog showed. The dialog reads them through `fetch_filament_info_for_print()`, by default the ordinary read; the
+CC2 agent keeps that read for the dialog's job, and no other read replaces it. It counts only for the mapping made from
+it and over the connection it came over: after a reconnect the Print is refused before the upload until the dialog reads
+the slots again. The trays must hold the same, known type and colour, and the first connected module must be CANVAS 0,
+the one a start names. Where the session
 queues 1020, its guard requires the generation, the job (an idle printer's empty job included) and
 `start_allowed()` under the state mutex. It also checks the merged CANVAS status there: the used slots of a mapped
 start are unchanged, and a start without a slot map still finds no connected CANVAS. Otherwise the user is asked to
@@ -444,6 +468,8 @@ in its status messages.
   CC2 agent sends `support_aux_fan` and `support_chamber_fan` both as `true`, since the printer has
   both fans, which gives the popup the part, auxiliary and chamber fan cards before any fan has a
   reading.
+- `reports_speed_percent()`, default `true`. `false` has the speed button name the printer's speed mode
+  (`spd_lvl`), or show a dash while that is unknown, instead of a percent the printer never reported.
 - `camera_autoplay()`, default `false`. `true` has the Device tab start the camera preview by itself
   when it shows and the agent has a camera URL, and a click on the picture stops and restarts it; a
   stop by click lasts until the view is left. Leaving the view, the printer coming back online and the
@@ -469,6 +495,9 @@ in its status messages.
   another printer was selected, also when the first one is selected again and still runs the same job. A command
   given without a job, or while the printer shows none, is not published either, so a caller that does not keep
   the job cannot stop a print by mistake. `false` leaves `shown_job()` empty, and the messages and their timing are those of a Bambu printer.
+- Stages `ORCA_STAGE_BUSY` and `ORCA_STAGE_PAUSED` in `stg` and `stg_cur`, for a printer that says that it is busy or
+  paused but not with what or why. Their numbers are far above Bambu's, and `get_stage_string()` gives them the texts
+  "Busy" and "Printing Pause".
 - `orca_chamber_temp_display` status key, default absent. `true` shows the chamber temperature, which
   otherwise only X1-series printers show. The key is Orca's own because Bambu firmware may send
   `support_chamber_temp_display`, whose meaning must stay unchanged for Bambu printers.
