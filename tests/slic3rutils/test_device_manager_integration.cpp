@@ -40,6 +40,7 @@
 #include "slic3r/Utils/BBLPrinterAgent.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/CloudProvider.hpp"
+#include "slic3r/Utils/ElegooCC2PrinterAgent.hpp"
 #include "slic3r/Utils/ElegooCC2Status.hpp"
 #include <slic3r/Utils/NetworkAgent.hpp>
 #include <slic3r/Utils/NetworkAgentFactory.hpp>
@@ -1170,6 +1171,19 @@ TEST_CASE("The speed of a printer that reports no percent is its mode, or a dash
     const auto [level, text] = GENERATE(table<int, std::string>({{1, "Silent"}, {2, "Standard"}, {3, "Sport"}, {4, "Ludicrous"}, {0, "-"}, {5, "-"}}));
     CAPTURE(level);
     CHECK(label(&agent, level) == text);
+}
+
+TEST_CASE("The speed button offers a choice of speeds only for a printer that reports a percent", "[DeviceManager]")
+{
+    TestPrinterAgent agent("integration-agent");
+    const BBLPrinterAgent bbl;
+    const ElegooCC2PrinterAgent cc2("");
+    CHECK(GUI::StatusPanel::offers_speeds(&agent));
+    CHECK(GUI::StatusPanel::offers_speeds(&bbl));
+    CHECK(GUI::StatusPanel::offers_speeds(nullptr));
+    CHECK_FALSE(GUI::StatusPanel::offers_speeds(&cc2));
+    agent.speed_percent = false;
+    CHECK_FALSE(GUI::StatusPanel::offers_speeds(&agent));
 }
 
 TEST_CASE("The Print dialog's filament read is the ordinary read unless an agent keeps it", "[DeviceManager]")

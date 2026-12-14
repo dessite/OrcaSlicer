@@ -847,6 +847,8 @@ public:
     // The text of the speed button: the percent or, for a printer that reports none
     // (IPrinterAgent::reports_speed_percent), the speed mode, and a dash while that is unknown.
     static wxString speed_label(const IPrinterAgent* agent, DevPrintingSpeedLevel level, int percent);
+    // Whether a click on the speed button opens the choice of speeds: not where the button only shows the mode.
+    static bool offers_speeds(const IPrinterAgent* agent);
 
 public:
     StatusPanel(wxWindow *      parent,
