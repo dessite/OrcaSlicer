@@ -1152,6 +1152,12 @@ TEST_CASE("An extruder without filament or a reported slot clears the path drawn
     CHECK(GUI::StatusPanel::unloaded_path_ams(&agent, "1", "0") == "1");
 }
 
+TEST_CASE("A stage for a printer that names no reason has a text of its own", "[DeviceManager]")
+{
+    CHECK(get_stage_string(ORCA_STAGE_BUSY) == "Busy");
+    CHECK(get_stage_string(ORCA_STAGE_PAUSED) == "Printing Pause");
+}
+
 TEST_CASE("A CC2 busy outside a print after a finished print shows no job values", "[DeviceManager]")
 {
     // parse_json needs the running app for every status push; the flag is read by the same call it makes.

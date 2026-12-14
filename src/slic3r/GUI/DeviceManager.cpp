@@ -300,6 +300,10 @@ wxString Slic3r::get_stage_string(int stage)
         return _L("Thermal Preconditioning for first layer optimization");
     case 65:
         return _L("Calibrating the detection position of nozzle clumping"); // N7
+    case ORCA_STAGE_BUSY:
+        return _L("Busy");
+    case ORCA_STAGE_PAUSED:
+        return _L("Printing Pause");
     default:
         BOOST_LOG_TRIVIAL(info) << "stage = " << stage;
     }

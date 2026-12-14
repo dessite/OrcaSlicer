@@ -141,6 +141,11 @@ enum DevPrintingSpeedLevel
     SPEED_LEVEL_COUNT
 };
 
+// Orca: stages (get_stage_string) that no Bambu printer reports, for an agent whose printer says that it is busy or paused
+// but not with what or why. The numbers are far above Bambu's, so a new one of theirs cannot meet them.
+constexpr int ORCA_STAGE_BUSY   = 10000;
+constexpr int ORCA_STAGE_PAUSED = 10001;
+
 /*Upgrade*/
 enum class DevFirmwareUpgradeState : int
 {

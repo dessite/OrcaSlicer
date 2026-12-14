@@ -1,4 +1,5 @@
 #include "slic3r/Utils/ElegooCC2Status.hpp"
+#include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include "slic3r/GUI/DeviceCore/DevFan.h"
 
 #include <catch2/catch_message.hpp>
@@ -219,8 +220,8 @@ TEST_CASE("Deltas merge nested objects and replace arrays", "[ElegooCC2Status]")
     status.apply_delta(3, exceptions({1202}));
     CHECK(status.push_status().at("print").at("stg_cur") == 6);
     status.apply_delta(4, exceptions({}));
-    // An empty exception_status replaces [1202]: the pause shows "Paused by the user" again.
-    CHECK(status.push_status().at("print").at("stg_cur") == 16);
+    // An empty exception_status replaces [1202]: the pause has no known cause again.
+    CHECK(status.push_status().at("print").at("stg_cur") == ORCA_STAGE_PAUSED);
 }
 
 TEST_CASE("A gap or a reset in the delta counter asks for a full status", "[ElegooCC2Status]")
@@ -906,7 +907,7 @@ TEST_CASE("Mistyped status fields do not throw", "[ElegooCC2Status]")
     json print;
     CHECK_NOTHROW(print = status.push_status().at("print"));
     CHECK(print.at("gcode_state") == "PAUSE");
-    CHECK(print.at("stg_cur") == 16); // a mistyped exception_status counts as no reason: paused by the user
+    CHECK(print.at("stg_cur") == ORCA_STAGE_PAUSED); // a mistyped exception_status counts as no reason
 }
 
 TEST_CASE("A pause reason maps to the existing stage", "[ElegooCC2Status]")
@@ -919,17 +920,17 @@ TEST_CASE("A pause reason maps to the existing stage", "[ElegooCC2Status]")
     CHECK(status.push_status().at("print").at("stg_cur") == 6); // Paused (filament ran out)
 
     status.apply_delta(3, exceptions({9999}));
-    CHECK(stages(status.push_status().at("print")).empty());
+    CHECK(stages(status.push_status().at("print")) == std::vector<int>{ORCA_STAGE_PAUSED});
 
     status.apply_delta(4, exceptions({9999, 1210}));
     json print = status.push_status().at("print");
     CHECK(stages(print) == std::vector<int>{26}); // Pause (AMS offline)
     CHECK(print.at("stg_cur") == 26);
 
-    // An interruption without a known reason has no stage.
+    // An interruption without a known reason is a pause, whatever the one before it was.
     status.apply_delta(5, machine_status(2, 2505));
     status.apply_delta(6, exceptions({}));
-    CHECK(stages(status.push_status().at("print")).empty());
+    CHECK(stages(status.push_status().at("print")) == std::vector<int>{ORCA_STAGE_PAUSED});
 }
 
 TEST_CASE("A running stage the map does not know keeps the previous one", "[ElegooCC2Status]")
@@ -971,7 +972,7 @@ TEST_CASE("The changing-filament window closes on pause and after 120 s", "[Eleg
         REQUIRE(stage_of(status, at(0)) == 4);
         status.apply_delta(2, {{"machine_status", {{"status", 2}, {"sub_status", 2501}}}}, at(3));
         CHECK(status.gcode_state() == GcodeState::Pause);
-        CHECK(stage_of(status, at(3)) == 16); // Paused by the user
+        CHECK(stage_of(status, at(3)) == ORCA_STAGE_PAUSED);
         // The resume does not reopen it.
         status.apply_delta(3, machine_status(2, 2075), at(30));
         CHECK(stage_of(status, at(30)) == 0);
@@ -1273,7 +1274,7 @@ TEST_CASE("A new job after a paused one shows its preparation", "[ElegooCC2Statu
     ElegooCC2Status status  = printing_on_tray_2();
     const std::uint64_t run = status.run_serial();
     status.apply_delta(1, machine_status(2, 2501), at(0));
-    REQUIRE(stage_of(status, at(0)) == 16);
+    REQUIRE(stage_of(status, at(0)) == ORCA_STAGE_PAUSED);
     status.apply_delta(2, job_status(2, 1045, "job2"), at(10));
     CHECK(status.gcode_state() == GcodeState::Running);
     CHECK(stage_of(status, at(10)) == 7);
@@ -1291,7 +1292,7 @@ TEST_CASE("A resumed print heats its nozzle again before it prints", "[ElegooCC2
     ElegooCC2Status status  = printing_on_tray_2();
     const std::uint64_t run = status.run_serial();
     status.apply_delta(1, machine_status(2, 2501), at(0));
-    REQUIRE(stage_of(status, at(0)) == 16);
+    REQUIRE(stage_of(status, at(0)) == ORCA_STAGE_PAUSED);
     status.apply_delta(2, delta_sub(1045), at(10));
     CHECK(stage_of(status, at(10)) == 7); // Heating nozzle
     status.apply_delta(3, delta_sub(2075), at(20));
@@ -1386,7 +1387,7 @@ TEST_CASE("A full status without a sub status keeps a pause or a failure only fo
         status.apply_full(full, at(2));
         CHECK(status.gcode_state() == (sub_status == 2501 ? GcodeState::Pause : GcodeState::Failed));
         if (sub_status == 2501)
-            CHECK(stage_of(status, at(2)) == 16);
+            CHECK(stage_of(status, at(2)) == ORCA_STAGE_PAUSED);
     }
     SECTION("another job")
     {
@@ -1726,13 +1727,13 @@ TEST_CASE("Bed leveling outside a print shows leveling", "[ElegooCC2Status]")
 TEST_CASE("PID calibration, resonance test, self-check and firmware update show the printer busy", "[ElegooCC2Status]")
 {
     const auto [status_code, sub_status, stage] = GENERATE(table<int, int, int>({
-        {6, 1503, -1}, // PID calibration: no Bambu stage fits
+        {6, 1503, ORCA_STAGE_BUSY}, // PID calibration: no Bambu stage fits
         {7, 5934, 3},  // resonance test: Vibration compensation
-        {8, 1503, -1}, // self-check, its PID step
+        {8, 1503, ORCA_STAGE_BUSY}, // self-check, its PID step
         {8, 5934, 3},  // self-check, its resonance step
         {8, 2901, 1},  // self-check, its bed leveling step
-        {9, 2061, -1}, // firmware update: no Bambu stage fits
-        {9, 2075, -1}, // a failed update is not printing
+        {9, 2061, ORCA_STAGE_BUSY}, // firmware update: no Bambu stage fits
+        {9, 2075, ORCA_STAGE_BUSY}, // a failed update is not printing
         {10, 2801, 13}, // homing: Homing toolhead
         {13, 1061, 24}, // extruder loading
         {13, 1062, 22}, // extruder unloading
@@ -1756,7 +1757,7 @@ TEST_CASE("An unknown status shows busy, not idle", "[ElegooCC2Status]")
     status.apply_full(result_of(IDLE_1002));
     status.apply_delta(1, machine_status(status_code, 0));
     CHECK(status.gcode_state() == GcodeState::Running);
-    CHECK(stage_of(status, at(0)) == -1);
+    CHECK(stage_of(status, at(0)) == ORCA_STAGE_BUSY);
     CHECK_FALSE(status.start_allowed());
 }
 
@@ -1822,14 +1823,14 @@ TEST_CASE("A self-check step without a stage clears the stage of the step before
     CHECK(stage_of(status, at(0)) == 1); // Auto bed leveling
     status.apply_delta(2, delta_sub(1503));
     CHECK(status.gcode_state() == GcodeState::Running);
-    CHECK(stage_of(status, at(0)) == -1); // its PID step: no Bambu stage fits
+    CHECK(stage_of(status, at(0)) == ORCA_STAGE_BUSY); // its PID step: no Bambu stage fits
 }
 
 TEST_CASE("An activity shows no stage from the sub status it began over until a delta reports it", "[ElegooCC2Status]")
 {
     // The status before, the activity's status, the stage before a delta reports the sub status, and after.
     const auto [before, activity_status, inherited_stage, reported_stage] = GENERATE(table<json, int, int, int>({
-        {machine_status(2, 2901), 8, -1, 1}, // leveling in a print, then a self-check: its leveling step only when reported
+        {machine_status(2, 2901), 8, ORCA_STAGE_BUSY, 1}, // leveling in a print, then a self-check: its leveling step only when reported
         {machine_status(2, 1045), 4, 22, 7}, // a nozzle wait in a print, then an unload: Heating nozzle only when reported
     }));
     CAPTURE(before.dump(), activity_status);
@@ -1846,8 +1847,8 @@ TEST_CASE("An activity shows no stage from the sub status it began over until a 
 
 TEST_CASE("An error or a pause reported during an activity is not hidden by the activity", "[ElegooCC2Status]")
 {
-    // -1: no stage for a failure; 16: Paused by the user (no exception code).
-    const auto row = GENERATE(table<int, GcodeState, int>({{2503, GcodeState::Failed, -1}, {2501, GcodeState::Pause, 16}}));
+    // -1: no stage for a failure.
+    const auto row = GENERATE(table<int, GcodeState, int>({{2503, GcodeState::Failed, -1}, {2501, GcodeState::Pause, ORCA_STAGE_PAUSED}}));
     const int sub_status    = std::get<0>(row);
     const GcodeState shown  = std::get<1>(row);
     const int stage         = std::get<2>(row);
@@ -3220,6 +3221,40 @@ TEST_CASE("The first status of a new connection names no job of the connection b
     CHECK(print.at("job_id") == status.job_uuid());
     CHECK(print.at("subtask_name") == "");
     CHECK(print.at("gcode_file") == "");
+}
+
+TEST_CASE("A pause whose cause has not arrived names no cause", "[ElegooCC2Status]")
+{
+    // canvas_probe_192.168.100.10_1795964033168.json, 2026-11-29: 2501, 2502 about 5 s later, then exception 1243 of a
+    // print that had come off the plate.
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    const int sub_status = GENERATE(2501, 2502, 2505);
+    CAPTURE(sub_status);
+    status.apply_delta(1, delta_sub(sub_status));
+    REQUIRE(status.gcode_state() == GcodeState::Pause);
+    CHECK(stage_of(status, at(0)) == ORCA_STAGE_PAUSED);
+    // The printer's own text for these codes only asks to check for a clog.
+    const int code = GENERATE(1205, 1208, 1243, 1252);
+    CAPTURE(code);
+    status.apply_delta(2, exceptions({code}));
+    CHECK(stage_of(status, at(0)) == ORCA_STAGE_PAUSED);
+    status.apply_delta(3, exceptions({code, 1202}));
+    CHECK(stage_of(status, at(0)) == 6); // Paused (filament ran out)
+}
+
+TEST_CASE("An activity without a matching Bambu stage still says that the printer is busy", "[ElegooCC2Status]")
+{
+    const int code = GENERATE(6, 9, 42);
+    CAPTURE(code);
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_delta(1, {{"machine_status", {{"status", code}}}});
+    const json print = status.push_status().at("print");
+    REQUIRE(print.at("gcode_state") == "RUNNING");
+    REQUIRE(print.at("orca_outside_print") == true);
+    CHECK(stages(print) == std::vector<int>{ORCA_STAGE_BUSY});
+    CHECK(print.at("stg_cur") == ORCA_STAGE_BUSY);
 }
 
 TEST_CASE("A failed print keeps its name after the printer clears the job", "[ElegooCC2Status]")

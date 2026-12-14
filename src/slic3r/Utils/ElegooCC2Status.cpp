@@ -1,5 +1,7 @@
 #include "ElegooCC2Status.hpp"
 
+#include "slic3r/GUI/DeviceCore/DevDefs.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -130,7 +132,8 @@ std::optional<int> running_stage(int sub_status)
     return std::nullopt;
 }
 
-// Orca's stage for an exception code that pauses a print.
+// Orca's stage for an exception code that pauses a print; nullopt for a code that does not say what is wrong, as 1205,
+// 1208, 1243 and 1252, whose text only asks to check for a clog (1243 was recorded on a print that had come off the plate).
 std::optional<int> pause_stage(int code)
 {
     static const std::map<int, int> STAGES = {
@@ -139,7 +142,6 @@ std::optional<int> pause_stage(int code)
         {1261, 17}, {707, 17},                                     // Pause (front cover fall off)
         {103, 20},  {104, 20},  {105, 20},  {107, 20},             // Pause (nozzle temperature malfunction)
         {101, 21},  {102, 21},  {106, 21},  {108, 21},             // Pause (heatbed temperature malfunction)
-        {1205, 35}, {1243, 35}, {1208, 35}, {1252, 35},            // Pause (nozzle clog)
         {702, 27},                                                 // Pause (low speed of the heatbreak fan)
         {205, 28},  {206, 28},  {901, 28},  {902, 28},  {907, 28}, // Pause (chamber temperature control problem)
         {1231, 33}, {709, 33},  {1232, 33}, {1262, 33}, {708, 33}, // Pause (cutter error)
@@ -694,21 +696,19 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
     if (state == GcodeState::Running && outside_print) {
         // A sub status the activity began over says nothing of it until a delta reports it.
         const int sub_status = sub_status_of(m_status);
-        stage = activity_stage(raw_status(), sub_status == m_inherited_sub_status ? -1 : sub_status);
+        stage = activity_stage(raw_status(), sub_status == m_inherited_sub_status ? -1 : sub_status).value_or(ORCA_STAGE_BUSY);
     } else if (state == GcodeState::Running) {
         // 4: Changing filament, until the window closes or its time runs out without another frame (a heartbeat).
         const bool changing = m_filament_change && now - m_filament_change->opened < FILAMENT_CHANGE_LIMIT;
         stage               = changing ? std::optional<int>(4) : m_running_stage;
     } else if (state == GcodeState::Pause) {
+        // The printer says why it paused only in its exception codes, seconds after the pause.
         const json* codes = find(m_status, {"machine_status", "exception_status"});
-        const bool any    = codes && codes->is_array() && !codes->empty();
-        if (any)
+        if (codes && codes->is_array())
             for (const json& code : *codes)
                 if (const std::optional<int> value = to_int(code); value && (stage = pause_stage(*value)))
                     break;
-        const int sub_status = sub_status_of(m_status);
-        if (!any && (sub_status == 2501 || sub_status == 2502))
-            stage = 16; // Paused by the user
+        stage = stage.value_or(ORCA_STAGE_PAUSED);
     }
     p["stg"] = stage ? json::array({*stage}) : json::array();
     if (stage)
