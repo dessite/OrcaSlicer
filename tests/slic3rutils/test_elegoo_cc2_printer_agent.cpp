@@ -1068,6 +1068,7 @@ struct FakePrinter
     std::atomic<unsigned> filing_reads{0};  // full statuses answered with status 11
     // The next delta skips an id; the next full status then waits while hold_full is set (full_held reports that).
     std::atomic<bool> gap_next_delta{false}, hold_full{false}, full_held{false};
+    std::atomic<bool> drop_full{false}; // the next full status read goes unanswered
     // After an upload, the second full status is answered this much later, with Idle.
     std::chrono::milliseconds idle_late{0};
 
@@ -1241,7 +1242,7 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                 nlohmann::json result = {{"error_code", 0}};
                 switch (method) {
                 case 1002: {
-                    if (!printer->answer_full)
+                    if (!printer->answer_full || printer->drop_full.exchange(false))
                         continue;
                     if (printer->hold_full) {
                         printer->full_held = true;
@@ -2634,6 +2635,7 @@ namespace {
 constexpr char not_connected[]      = "The printer is not connected.";
 constexpr char busy[]               = "The printer is busy with another operation.";
 constexpr char printing[]           = "The printer is printing. Wait until it is idle.";
+constexpr char retrieving[]         = "Retrieving printer information, please try again later.";
 constexpr char name_printing[]      = "A file with this name is printing on the printer.";
 constexpr char no_storage[]         = "The printer does not have enough free storage for this file.";
 constexpr char several_plates[]     = "The project has several plates. Send them one at a time.";
@@ -2965,21 +2967,33 @@ TEST_CASE("A full status without a valid status does not confirm a lost start", 
 
 TEST_CASE("While a delta gap is repaired a Print sends nothing", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
+    // A delta is missing before the job, whose reads are answered while the one that repairs the model is not, or it is missing
+    // after the job's first status read.
+    const bool before = GENERATE(true, false);
+    CAPTURE(before);
     ScopedTemporaryDir dir("cc2-print");
-    AgentRig rig(idle_printer());
+    AgentRig rig(idle_printer(), 1, 10s, [](Slic3r::ElegooCC2Timings& t) { t.rpc_default = 5s; });
     REQUIRE(dialog_ready(rig));
     // A first delta, so the next one can miss an id; shown once the GUI has applied it.
     rig.printer->push_delta({{"heater_bed", {{"temperature", 40}}}});
     REQUIRE(rig.pump([&] { return bed_shown(rig, 40.0); }));
-    // After the first status read a delta is missing, and the full status that repairs the model waits.
+    const nlohmann::json warmer = {{"heater_bed", {{"temperature", 41}}}};
     rig.printer->gap_next_delta = true;
-    rig.printer->locked([](FakePrinter& p) { return p.delta_on_storage = nlohmann::json{{"heater_bed", {{"temperature", 41}}}}; });
+    if (before) {
+        rig.printer->drop_full = true;
+        rig.printer->push_delta(warmer);
+        REQUIRE(until([&] { return !rig.printer->drop_full; }));
+        rig.printer->hold_full = false;
+    } else {
+        rig.printer->locked([&](FakePrinter& p) { return p.delta_on_storage = warmer; });
+    }
 
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
     // The job may refuse once the gap is seen, before the fake printer has read the repair request.
-    CHECK(until([&] { return rig.printer->full_held.load(); }));
+    if (!before)
+        CHECK(until([&] { return rig.printer->full_held.load(); }));
     rig.printer->hold_full = false;
-    CHECK(run.errors() == std::vector<std::string>{not_answered});
+    CHECK(run.errors() == std::vector<std::string>{retrieving});
     CHECK(rig.printer->puts == 0);
     CHECK(starts(*rig.printer).empty());
     rig.finish();
@@ -3316,9 +3330,9 @@ TEST_CASE("An access code the receiver refuses stops the job before the upload",
 
 TEST_CASE("A retry after 1026 checks the start conditions again", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
-    // While the first start waits for its 1026: a used slot changes colour, the job is cancelled, or the printer leaves
-    // the start state without a job.
-    const int change = GENERATE(0, 1, 2);
+    // While the first start waits for its 1026: a used slot changes colour, the job is cancelled, the printer leaves the start
+    // state without a job, or it stays idle but no longer names the job that is over.
+    const int change = GENERATE(0, 1, 2, 3);
     CAPTURE(change);
     ScopedTemporaryDir dir("cc2-print");
     auto printer           = idle_printer();
@@ -3329,6 +3343,10 @@ TEST_CASE("A retry after 1026 checks the start conditions again", "[ElegooCC2Pri
         printer->canvas_after_start                                               = white;
     } else if (change == 2) {
         printer->full_after_start = file_sending;
+    } else if (change == 3) {
+        printer->full                          = printer_status(1, 0, "job-A", "a.gcode");
+        printer->full["print_status"]["state"] = "complete";
+        printer->full_after_start              = idle;
     }
     AgentRig rig(printer);
     REQUIRE(dialog_ready(rig));
@@ -3340,7 +3358,7 @@ TEST_CASE("A retry after 1026 checks the start conditions again", "[ElegooCC2Pri
         CHECK(run.result == BAMBU_NETWORK_ERR_CANCELED);
         CHECK(run.errors().empty());
     } else {
-        CHECK(run.errors() == std::vector<std::string>{change == 0 ? remap : printing});
+        CHECK(run.errors() == std::vector<std::string>{change == 0 ? remap : change == 2 ? printing : retrieving});
     }
     rig.finish();
 }
@@ -4090,7 +4108,7 @@ TEST_CASE("Send refuses a status that contradicts itself about a job", "[ElegooC
     AgentRig rig(printer);
     REQUIRE(dialog_ready(rig));
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), false);
-    CHECK(run.result != BAMBU_NETWORK_SUCCESS);
+    CHECK(run.errors() == std::vector<std::string>{retrieving});
     CHECK(rig.printer->puts == 0);
     rig.finish();
 }
@@ -4105,7 +4123,7 @@ TEST_CASE("A Print is refused while the printer's idle status says a state it ca
     AgentRig rig(printer);
     REQUIRE(dialog_ready(rig));
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
-    CHECK(run.errors() == std::vector<std::string>{printing});
+    CHECK(run.errors() == std::vector<std::string>{retrieving});
     CHECK(rig.printer->puts == 0);
     rig.finish();
 }
@@ -4217,9 +4235,10 @@ TEST_CASE("A start follows a CANVAS change in a delta without an id only once th
 
     rig.printer->hold_full = false;
     CHECK(starts(*rig.printer).size() == (change == OtherTray ? 1 : 0));
-    CHECK(run.errors().size() == (change == OtherTray ? 0 : 1));
-    if (repaired && change != OtherTray)
-        CHECK(run.errors() == std::vector<std::string>{remap});
+    if (change == OtherTray)
+        CHECK(run.errors().empty());
+    else
+        CHECK(run.errors() == std::vector<std::string>{repaired ? remap : retrieving});
     rig.finish();
 }
 
@@ -4416,8 +4435,28 @@ TEST_CASE("An upload stops once the session cannot tell which file the printer p
 
     REQUIRE(seen);
     CHECK(rig.printer->puts == 1);
-    CHECK(run.errors() == std::vector<std::string>{gap ? not_answered : printing});
+    CHECK(run.errors() == std::vector<std::string>{retrieving});
     CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("A run that still has the finished job's uuid refuses a Print or Send as unknown", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // job-A is over and the next run begins before the printer names its job. A Print is refused before the upload; a Send,
+    // which a print of another file does not stop, at its second chunk.
+    const bool start = GENERATE(true, false);
+    CAPTURE(start);
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer                           = idle_printer();
+    printer->storage                       = nlohmann::json{{"internal", {{"total_bytes", 8 * 1048576}, {"used_bytes", 0}}}};
+    printer->full                          = printer_status(1, 0, "job-A", "a.gcode");
+    printer->full["print_status"]["state"] = "complete";
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+    rig.printer->locked([](FakePrinter& p) { return p.full = printer_status(2, 1045, "job-A", "a.gcode"); });
+    const auto run = run_job(*rig.agent, print_params(project(dir.path(), {1}, 1048577)), start);
+    CHECK(run.errors() == std::vector<std::string>{retrieving});
+    CHECK(rig.printer->puts == (start ? 0 : 1));
     rig.finish();
 }
 
@@ -4433,7 +4472,7 @@ TEST_CASE("A start over a status that contradicts itself is refused", "[ElegooCC
     REQUIRE(dialog_ready(rig));
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
     CHECK(rig.printer->puts == 1);
-    CHECK(run.errors() == std::vector<std::string>{printing});
+    CHECK(run.errors() == std::vector<std::string>{retrieving});
     CHECK(starts(*rig.printer).empty());
     rig.finish();
 }

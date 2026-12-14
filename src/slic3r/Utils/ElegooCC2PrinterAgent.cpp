@@ -583,6 +583,7 @@ struct JobCancelled
 std::string not_connected() { return _u8L("The printer is not connected."); }
 std::string not_answered() { return _u8L("The printer did not answer in time."); }
 std::string printer_printing() { return _u8L("The printer is printing. Wait until it is idle."); }
+std::string retrieving_status() { return _u8L("Retrieving printer information, please try again later."); }
 std::string file_printing() { return _u8L("A file with this name is printing on the printer."); }
 std::string slots_changed() { return _u8L("The filament slots changed. Map the filaments again."); }
 std::string unreadable_file() { return _u8L("The G-code file could not be read."); }
@@ -1143,6 +1144,15 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             throw JobFailed{not_answered()};
     }
 
+    // Why the status ends a Print or Send: the printer is busy, or what it does is not known, while a gap in the deltas is
+    // repaired (nullopt), over a status that contradicts itself or over a run of no confirmed job. A printer that may start by
+    // now is not busy either.
+    static std::string refusal_message(const std::optional<ElegooCC2Status>& status)
+    {
+        const bool known = status && status->consistent() && (!status->job_running() || status->job_confirmed());
+        return known && !status->start_allowed() ? printer_printing() : retrieving_status();
+    }
+
     // Nothing is sent while a Print would not start, or while the printer prints a file of this name or one whose name
     // it does not report, or its status contradicts itself.
     static void check_state(const ElegooCC2Status& status, bool start, const std::string& name)
@@ -1150,12 +1160,12 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (status.start_allowed())
             return;
         if (start || !status.consistent())
-            throw JobFailed{printer_printing()};
+            throw JobFailed{refusal_message(status)};
         const std::string active = status.job_filename();
         if (active == name)
             throw JobFailed{file_printing()};
         if (active.empty())
-            throw JobFailed{printer_printing()};
+            throw JobFailed{refusal_message(status)};
     }
 
     // PrintJob passes the project name and SendJob the project name with .gcode.3mf, so both upload
@@ -1198,7 +1208,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         // A gap in the deltas found after that read leaves the model unproven until the session repairs it.
         auto status = live.synced_status();
         if (!status)
-            throw JobFailed{not_answered()};
+            throw JobFailed{retrieving_status()};
         return std::move(*status);
     }
 
@@ -1282,12 +1292,12 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                     // Nothing else the printer reports stops it, as the printer may report the upload itself.
                     const auto status = live->synced_status();
                     if (!status)
-                        refusal = not_answered();
+                        refusal = retrieving_status();
                     else if (status->job_running() && status->job_filename() == name)
                         refusal = file_printing();
                     else if (!status->consistent() ||
                              (status->job_running() && (!status->job_confirmed() || status->job_filename().empty())))
-                        refusal = printer_printing();
+                        refusal = refusal_message(status);
                     return refusal.has_value();
                 }
                 // Right before the first chunk, after the slow reads and the checksum, the HTTP receiver at the preset's
@@ -1309,7 +1319,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                     return true;
                 const auto status = live->synced_status();
                 if (!status) {
-                    refusal = not_answered();
+                    refusal = retrieving_status();
                     return true;
                 }
                 try {
@@ -1365,7 +1375,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (Clock::now() >= filed_by)
             throw JobFailed{not_answered()};
         if (!status.start_allowed())
-            throw JobFailed{printer_printing()};
+            throw JobFailed{refusal_message(status)};
         const std::string uuid = status.job_uuid();
 
         const auto file                = file_details(live, name);
@@ -1421,7 +1431,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             throw JobCancelled{};
         // A start the 1002 already refuses (another job began) is refused for that, before a failed CANVAS read.
         if (!status.start_allowed() || status.job_uuid() != uuid)
-            throw JobFailed{printer_printing()};
+            throw JobFailed{refusal_message(status)};
         std::vector<CanvasUnit> now;
         const Error read = canvas_answer ? parse_canvas_info(*canvas_answer, now) : Error::BadResponse;
         if (read != Error::None && read != Error::NoCanvas)
@@ -1472,7 +1482,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         } catch (const ElegooCC2Session::SlotsChanged&) {
             throw JobFailed{slots_changed()};
         } catch (const ElegooCC2Session::Stale&) {
-            throw JobFailed{live.generation() != gen ? not_connected() : printer_printing()};
+            throw JobFailed{live.generation() != gen ? not_connected() : refusal_message(live.synced_status())};
         } catch (const ElegooCC2Session::Expired&) {
             throw JobFailed{not_answered()};
         } catch (const ElegooCC2Session::NotSent&) {
