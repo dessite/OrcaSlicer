@@ -419,11 +419,12 @@ of the same file name runs, which another client may have started since, and end
 session cannot tell: while it repairs a gap in the deltas, or over a run whose job or file is not known. Nothing else
 stops it, as the printer may report the upload itself. Chunks are not retried.
 
-A Print maps the plate type to a side of the CC2's plate, and one that is not among the six Orca knows is refused
-before the upload. After the upload it waits for status 11 to clear and reads the file's details (1046), whose name and
-size must be those of the file sent. Before every start (1020), after the reads below, it reads the details again, and a file
-whose name, size, filaments or stored time has changed, or whose details the printer refuses, is not started. The stored time is by the printer's clock, which may be wrong, so it is
-compared between those reads and not with the time of the upload. A detail the printer leaves out is not compared.
+A Print maps the plate type to a side of the CC2's plate, and one that is not among the six Orca knows is refused before
+the upload. After the upload it waits for status 11 to clear and reads the file's details (1046), whose name and size
+must be those of the file sent. Before every start (1020), after the reads below, it reads the details again, and a file
+whose name, size, filaments or stored time has changed, or whose details the printer refuses, is not started. The stored
+time is by the printer's clock, which may be wrong, so it is compared between those reads and not with the time of the
+upload. A detail the printer never reports is not compared.
 
 The job also reads the status and the CANVAS again before every start and compares the mapped trays with the ones the
 Print dialog showed. The dialog reads them through `fetch_filament_info_for_print()`, by default the ordinary read; the
