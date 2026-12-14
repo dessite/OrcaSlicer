@@ -416,8 +416,8 @@ operation overwrites the file being printed) and the free storage (1048). The PU
 of its own, so right before the first 1 MiB chunk `GET /system/info` must report the same model and
 serial number as the session; the local checks are repeated after that request. Every later chunk checks whether a job
 of the same file name runs, which another client may have started since, and ends the upload then. It also ends while the
-session cannot tell: while it repairs a gap in the deltas, or over a run whose job or file is not known. Nothing else
-stops it, as the printer may report the upload itself. Chunks are not retried.
+session cannot tell: while it repairs a gap in the deltas, over a status that contradicts itself, or over a run whose job
+or file is not known. Nothing else stops it, as the printer may report the upload itself. Chunks are not retried.
 
 A Print maps the plate type to a side of the CC2's plate, and one that is not among the six Orca knows is refused before
 the upload. After the upload it waits for status 11 to clear and reads the file's details (1046), whose name and size

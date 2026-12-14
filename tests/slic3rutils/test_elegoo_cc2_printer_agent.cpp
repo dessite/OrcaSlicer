@@ -4312,18 +4312,28 @@ TEST_CASE("A print cancelled while its file is read again is not started", "[Ele
 
 TEST_CASE("An upload stops once the session cannot tell which file the printer prints", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {
-    // Between the chunks a delta is lost and the read that repairs it waits, or a print begins that names no job.
-    const bool gap   = GENERATE(true, false);
-    const bool start = GENERATE(true, false);
-    CAPTURE(gap, start);
+    // Between the chunks a delta is lost and the read that repairs it waits (null), a print begins that names no job, or
+    // the status contradicts itself: idle and printing at once, in a state no printer is known to report, or complete
+    // before the print's end.
+    auto contradiction = [](int status, int sub_status, const std::string& filename, const std::string& state) {
+        auto result                     = printer_status(status, sub_status, "job-Z", filename);
+        result["print_status"]["state"] = state;
+        return result;
+    };
+    const nlohmann::json change = GENERATE_COPY(nlohmann::json(), printer_status(2, 2075), contradiction(1, 0, upload_name, "printing"),
+                                                contradiction(1, 0, "Other.gcode", "resting"),
+                                                contradiction(2, 2075, "Other.gcode", "complete"));
+    const bool gap              = change.is_null();
+    const bool start            = GENERATE(true, false);
+    CAPTURE(change.dump(), start);
     ScopedTemporaryDir dir("cc2-print");
     auto printer     = idle_printer();
     printer->storage = nlohmann::json{{"internal", {{"total_bytes", 8 * 1048576}, {"used_bytes", 0}}}};
     auto released    = std::make_shared<std::atomic<bool>>(false);
-    printer->on_put  = [p = printer.get(), gap, released](std::size_t chunk) -> std::optional<HttpServer::Response> {
+    printer->on_put  = [p = printer.get(), gap, change, released](std::size_t chunk) -> std::optional<HttpServer::Response> {
         if (chunk == 0) {
             p->gap_next_delta = gap;
-            auto next         = gap ? nlohmann::json::object() : printer_status(2, 2075);
+            auto next         = gap ? nlohmann::json::object() : change;
             next["heater_bed"] = {{"temperature", 77}};
             p->push_delta(next);
             until([&] { return released->load(); });
@@ -4351,6 +4361,23 @@ TEST_CASE("An upload stops once the session cannot tell which file the printer p
     REQUIRE(seen);
     CHECK(rig.printer->puts == 1);
     CHECK(run.errors() == std::vector<std::string>{gap ? not_answered : printing});
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("A start over a status that contradicts itself is refused", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer = idle_printer();
+    // Idle while it prints the uploaded file, as a full status after the upload says it.
+    auto status                     = printer_status(1, 0, "job-Z", upload_name);
+    status["print_status"]["state"] = "printing";
+    printer->full_after_upload      = status;
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(rig.printer->puts == 1);
+    CHECK(run.errors() == std::vector<std::string>{printing});
     CHECK(starts(*rig.printer).empty());
     rig.finish();
 }

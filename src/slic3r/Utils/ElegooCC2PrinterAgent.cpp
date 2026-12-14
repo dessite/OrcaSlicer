@@ -1277,14 +1277,16 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                     return true;
                 if (!std::exchange(first_chunk, false)) {
                     // Another client may start the file while it is being replaced, so the upload also ends when the
-                    // session cannot tell: while it repairs a gap in the deltas, or over a run of no known job or file.
+                    // session cannot tell: while it repairs a gap in the deltas, over a status that contradicts itself, or
+                    // over a run of no known job or file.
                     // Nothing else the printer reports stops it, as the printer may report the upload itself.
                     const auto status = live->synced_status();
                     if (!status)
                         refusal = not_answered();
                     else if (status->job_running() && status->job_filename() == name)
                         refusal = file_printing();
-                    else if (status->job_running() && (!status->job_confirmed() || status->job_filename().empty()))
+                    else if (!status->consistent() ||
+                             (status->job_running() && (!status->job_confirmed() || status->job_filename().empty())))
                         refusal = printer_printing();
                     return refusal.has_value();
                 }
