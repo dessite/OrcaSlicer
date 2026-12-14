@@ -197,7 +197,7 @@ TEST_CASE("A full status renders idle with no job fields", "[ElegooCC2Status]")
     CHECK(print.at("msg") == 0);
     CHECK(print.at("gcode_state") == "IDLE");
     CHECK(print.at("mc_print_stage") == 0);
-    CHECK_FALSE(print.contains("job_id"));
+    CHECK(print.at("job_id") == "");
     CHECK_FALSE(print.contains("total_layer_num"));
     CHECK(print.at("subtask_name") == "");
     CHECK(stages(print).empty());
@@ -329,7 +329,7 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
 
     const json print = status.push_status().at("print");
     for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display", "fan_gear", "lights_report",
-                            "spd_lvl", "mc_percent", "layer_num", "subtask_name", "ams"}) {
+                            "spd_lvl", "mc_percent", "layer_num", "ams"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
@@ -647,7 +647,7 @@ TEST_CASE("A new job that ends before its name is read has no name", "[ElegooCC2
 
     const json print = status.push_status().at("print");
     REQUIRE(print.at("gcode_state") == "FINISH");
-    CHECK_FALSE(print.contains("subtask_name"));
+    CHECK(print.at("subtask_name") == "");
     CHECK_FALSE(print.contains("total_layer_num"));
 }
 
@@ -712,7 +712,7 @@ TEST_CASE("A failure after a finished print shows none of its data", "[ElegooCC2
     status.apply_delta(63175, {{"machine_status", {{"status", 14}}}}); // emergency stop
     const json print = status.push_status().at("print");
     REQUIRE(print.at("gcode_state") == "FAILED");
-    CHECK(print.value("subtask_name", std::string()) != PRINT_FILE);
+    CHECK(print.at("subtask_name") == "");
     CHECK_FALSE(print.contains("total_layer_num"));
 }
 
@@ -816,8 +816,8 @@ TEST_CASE("A finished print whose name was never read has no name", "[ElegooCC2S
 
     const json print = status.push_status().at("print");
     REQUIRE(print.at("gcode_state") == "FINISH");
-    CHECK_FALSE(print.contains("subtask_name"));
-    CHECK_FALSE(print.contains("gcode_file"));
+    CHECK(print.at("subtask_name") == "");
+    CHECK(print.at("gcode_file") == "");
     CHECK_FALSE(print.contains("total_layer_num"));
 }
 
@@ -1662,10 +1662,11 @@ void replay(ElegooCC2Status& status, int& next_id, const std::vector<RecordedDel
             // No job: no file name, no progress, time or layers.
             CHECK(print.at("subtask_name") == "");
             CHECK(print.at("gcode_file") == "");
-            for (const char* key : {"mc_percent", "mc_remaining_time", "layer_num", "total_layer_num", "job_id"}) {
+            for (const char* key : {"mc_percent", "mc_remaining_time", "layer_num", "total_layer_num"}) {
                 CAPTURE(key);
                 CHECK_FALSE(print.contains(key));
             }
+            CHECK(print.at("job_id") == "");
         }
     }
 }
@@ -1785,10 +1786,11 @@ TEST_CASE("Returning to status 1 shows idle, not the print before the activity",
     CHECK(print.at("gcode_state") == "RUNNING");
     CHECK(print.at("orca_outside_print") == true);
     CHECK(print.at("subtask_name") == "");
-    for (const char* key : {"mc_percent", "mc_remaining_time", "layer_num", "total_layer_num", "job_id"}) {
+    for (const char* key : {"mc_percent", "mc_remaining_time", "layer_num", "total_layer_num"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
+    CHECK(print.at("job_id") == "");
     CHECK(stage_of(status, at(0)) == 24);
 
     status.apply_delta(63176, machine_status(1, 0));
@@ -3182,4 +3184,54 @@ TEST_CASE("A pause interrupted outside printing can be resumed when it shows aga
     REQUIRE_FALSE(status.resumable());
     status.apply_delta(3, {{"machine_status", {{"status", 2}}}}); // the status alone, over the pause
     CHECK(status.resumable());
+}
+
+TEST_CASE("A new job without a name clears the name of the job before", "[ElegooCC2Status]")
+{
+    // MachineObject keeps the value of a key that a status leaves out, so the status says the name is gone.
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    REQUIRE(status.push_status().at("print").at("subtask_name") == PRINT_FILE);
+    status.apply_delta(1, job_status(2, 1045, "job-b"));
+    const json print = status.push_status().at("print");
+    CHECK(print.at("job_id") == "job-b");
+    CHECK(print.at("subtask_name") == "");
+    CHECK(print.at("gcode_file") == "");
+}
+
+TEST_CASE("A status without a job clears the job id of the job before", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    REQUIRE(status.push_status().at("print").at("job_id") == PRINT_UUID);
+    for (const Frame& frame : END_OF_PRINT)
+        status.apply_delta(json::parse(frame.text).at("id").get<int>(), result_of(frame.text));
+    REQUIRE(status.job_uuid().empty());
+    CHECK(status.push_status().at("print").at("job_id") == "");
+}
+
+TEST_CASE("The first status of a new connection names no job of the connection before", "[ElegooCC2Status]")
+{
+    // A new connection starts a new model, while MachineObject still holds the job of the one before.
+    ElegooCC2Status status;
+    status.apply_full(GENERATE(job_status(2, 2075, "job-b"), machine_status(1, 0), machine_status(2, 1045), machine_status(1, 2504)));
+    const json print = status.push_status().at("print");
+    CAPTURE(print.dump());
+    CHECK(print.at("job_id") == status.job_uuid());
+    CHECK(print.at("subtask_name") == "");
+    CHECK(print.at("gcode_file") == "");
+}
+
+TEST_CASE("A failed print keeps its name after the printer clears the job", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002));
+    status.apply_delta(1, delta_sub(2504));
+    REQUIRE(status.push_status().at("print").at("subtask_name") == PRINT_FILE);
+    status.apply_delta(2, {{"print_status", {{"uuid", ""}, {"filename", ""}}}});
+    const json print = status.push_status().at("print");
+    REQUIRE(print.at("gcode_state") == "FAILED");
+    // MachineObject keeps the name a status leaves out.
+    CHECK_FALSE(print.contains("subtask_name"));
+    CHECK(print.at("job_id") == "");
 }

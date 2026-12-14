@@ -1183,10 +1183,11 @@ TEST_CASE("A CC2 busy outside a print after a finished print shows no job values
     CHECK(print.at("gcode_state") == "RUNNING");
     CHECK(print.at("stg_cur") == 24); // Filament loading
     CHECK(p.printer.outside_print);
-    for (const char* key : {"mc_percent", "mc_remaining_time", "layer_num", "total_layer_num", "job_id"}) {
+    for (const char* key : {"mc_percent", "mc_remaining_time", "layer_num", "total_layer_num"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
+    CHECK(print.at("job_id") == "");
 
     // The load ends: the normal idle view.
     status.apply_delta(4, {{"machine_status", {{"status", 1}, {"sub_status", 0}}}});

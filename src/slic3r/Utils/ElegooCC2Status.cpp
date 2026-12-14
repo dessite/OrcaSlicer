@@ -654,13 +654,10 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
 
     // Busy outside a print: no job. The Orca-only orca_outside_print, always said so that the end of the activity
     // turns it off, has the Device tab show the stage without job values, so the progress, time and layer of the last
-    // print, which the printer still reports, are left out; the empty name replaces the one MachineObject keeps.
+    // print, which the printer still reports, are left out.
     const bool outside_print = activity(m_status);
     p["orca_outside_print"]  = outside_print;
-    if (outside_print) {
-        p["subtask_name"] = "";
-        p["gcode_file"]   = "";
-    } else {
+    if (!outside_print) {
         if (const std::optional<int> percent = int_at(m_status, {"machine_status", "progress"}))
             p["mc_percent"] = *percent;
         if (const std::optional<int> seconds = int_at(m_status, {"print_status", "remaining_time_sec"}); seconds && *seconds >= 0)
@@ -672,24 +669,26 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
 
     // A job shows the name and layers read for it; FINISH shows the job that ended as the latch captured it
     // (the printer clears the job right after the end of a print). Idle without a job shows the printer's
-    // file name, "" included.
+    // file name, "" included. Without a name for the job the empty one is said, as is the empty job id without a job:
+    // MachineObject keeps a key a message leaves out, so it would show the job before, also one of an earlier connection.
+    // Only a failure whose job the printer has cleared leaves the name out, so that the failed print keeps it.
     const std::string uuid = job_uuid();
+    p["job_id"]            = outside_print ? std::string() : uuid;
     if (!outside_print && (state == GcodeState::Finish || !uuid.empty())) {
         const bool finished     = state == GcodeState::Finish;
         const std::string& name = finished ? m_finished_job->name : m_job_name;
         const int layers        = finished ? m_finished_job->layers : m_job_layers;
-        if (!name.empty()) {
-            p["subtask_name"] = name;
-            p["gcode_file"]   = name;
-        }
+        p["subtask_name"]       = name;
+        p["gcode_file"]         = name;
         if (layers > 0)
             p["total_layer_num"] = layers;
     } else if (const json* name = find(m_status, {"print_status", "filename"}); state == GcodeState::Idle && name && name->is_string()) {
         p["subtask_name"] = *name;
         p["gcode_file"]   = *name;
+    } else if (outside_print || state != GcodeState::Failed || m_job_uuid.empty() || m_finished_job) {
+        p["subtask_name"] = "";
+        p["gcode_file"]   = "";
     }
-    if (!uuid.empty() && !outside_print)
-        p["job_id"] = uuid;
 
     std::optional<int> stage;
     if (state == GcodeState::Running && outside_print) {
