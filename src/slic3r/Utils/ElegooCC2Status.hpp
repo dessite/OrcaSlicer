@@ -27,6 +27,8 @@ public:
     void apply_full(const nlohmann::json& result_1002, Clock::time_point now = Clock::now());
     // Merges a delta: objects recursively, arrays and exception_status replaced whole.
     Delta apply_delta(int id, const nlohmann::json& result_6000, Clock::time_point now = Clock::now());
+    // Whether a delta was applied, so that the next one can show a gap.
+    bool counts_deltas() const { return m_last_delta_id.has_value(); }
     // A delta that cannot be merged, because an earlier one was lost or no full status came yet. The next full status
     // replaces it, except that it does not say which jobs ran or ended in between, nor in which order. apply_delta does
     // this for a Gap or Reset.

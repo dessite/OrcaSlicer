@@ -258,9 +258,9 @@ struct Connection
                 events.canvas = status.canvas_result();
         } else {
             status.apply_full(frame);
-            // The model counts on from the last delta that came before its first full status, so it finds a gap right after
-            // that one too. An empty delta changes nothing but the count.
-            if (!full_received && last_delta_id)
+            // A model that has applied no delta yet counts on from the last one that came before this full status, so it finds
+            // a gap right after that one too. An empty delta changes nothing but the count.
+            if (last_delta_id && !status.counts_deltas())
                 status.apply_delta(*last_delta_id, json());
             full_received = true;
         }
@@ -445,8 +445,17 @@ struct Connection
             } else if (method == 6000) {
                 const auto id     = Agent::integer<int>(data, "id");
                 const auto result = data.find("result");
-                if (id && result != data.end() && result->is_object())
-                    status_frame(*result, id, events);
+                if (result != data.end() && result->is_object()) {
+                    if (id) {
+                        status_frame(*result, id, events);
+                    } else if (changes_job(*result)) {
+                        // Without an id nothing shows what was lost before it, so it counts as the first delta after a gap.
+                        overtake(1002);
+                        overtake(2005);
+                        status.miss_delta(*result);
+                        request_full();
+                    }
+                }
             }
         }
         // After the whole frame or answer: a CANVAS read it sent itself (connect, resync, end of a manual change) is

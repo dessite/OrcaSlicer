@@ -94,6 +94,7 @@ struct Options
     json first_job, later_job;            // when set, what the first full status and every later one say of the job (job_report)
     unsigned first_job_replies = 1;       // how many full statuses say first_job
     json delta_before_second_full;        // when set, a delta just before the second full status reply
+    bool delta_without_id = false;        // that delta has no id; nor has the one of gap_before_late, which names jobB
     // Just before the replies to these full status reads: a delta of the temperature alone, its id this much above the last one's.
     std::map<unsigned, int> delta_before_full;
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
@@ -223,6 +224,7 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
         auto delta   = [&](int id, const json& result) {
             publish(peer, root + "api_status", {{"method", 6000}, {"id", id}, {"result", result}});
         };
+        auto delta_without_id = [&](const json& result) { publish(peer, root + "api_status", {{"method", 6000}, {"result", result}}); };
         try {
             for (;;) {
                 const auto packet = peer.read_packet();
@@ -270,8 +272,12 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         seen->job_b_began = true;
                         delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
                     }
-                    if (seen->full_reads == 2 && !options.delta_before_second_full.is_null())
-                        delta(++delta_id, options.delta_before_second_full);
+                    if (seen->full_reads == 2 && !options.delta_before_second_full.is_null()) {
+                        if (options.delta_without_id)
+                            delta_without_id(options.delta_before_second_full);
+                        else
+                            delta(++delta_id, options.delta_before_second_full);
+                    }
                     if (const auto step = options.delta_before_full.find(seen->full_reads); step != options.delta_before_full.end()) {
                         delta_id += step->second;
                         delta(delta_id, {{"heater_bed", {{"temperature", 35}}}});
@@ -468,6 +474,9 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     delta_id += 2;
                     delta(delta_id, req.at("params"));
                     break;
+                case 9030: // A delta without an id that says the params.
+                    delta_without_id(req.at("params"));
+                    break;
                 case 9021: // The printer stops reading, as on a stalled link.
                     until([&] { return seen->release_reads.load(); }, 20s);
                     continue;
@@ -485,9 +494,13 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                             late_replies[method]["result"] = {{"error_code", 1}};
                         continue;
                     }
-                    delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
-                    delta_id += 2;
-                    delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
+                    if (options.delta_without_id) {
+                        delta_without_id({{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
+                    } else {
+                        delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
+                        delta_id += 2;
+                        delta(delta_id, {{"heater_bed", {{"temperature", 36}}}});
+                    }
                 }
                 publish(peer, client + "api_response", reply);
                 if (const auto late = late_replies.extract(method); !late.empty()) {
@@ -963,27 +976,51 @@ TEST_CASE("A delta that overtakes a job command's full status has it read again"
     const auto [delta, now, sent] = GENERATE(table<json, json, bool>({
         {{{"machine_status", {{"sub_status", 1045}}}}, job_report(2, 1045, "jobA", "printing"), true}, // jobA goes on
         {{{"print_status", {{"uuid", "jobB"}}}}, job_report(2, 2075, "jobB", "printing"), false},
+        {{{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}},
+         job_report(2, 2075, "jobB", "printing"),
+         false},
         // jobA ends, and the next run still comes under its uuid.
         {{{"machine_status", {{"sub_status", 2077}}}}, job_report(2, 1045, "jobA", ""), false},
     }));
-    CAPTURE(delta.dump());
+    // Without an id it counts as the first delta after a gap.
+    const bool has_id = GENERATE(true, false);
+    CAPTURE(delta.dump(), has_id);
     Options o;
     o.first_job                = job_report(2, 2075, "jobA", "printing");
+    o.first_job_replies        = 2; // the overtaken answer is from before the delta
     o.delta_before_second_full = delta;
+    o.delta_without_id         = !has_id;
     o.later_job                = now;
     Printer p(o);
     REQUIRE(p.connected());
+    (void) p.call(9013).get();
     const json params = {{"key", "value"}};
     auto command      = p.session->rpc(1022, params, 1s, Session::Guard{p.session->generation(), "jobA", Clock::now() + 1s});
     if (sent)
         CHECK_NOTHROW(command.get());
     else
         CHECK_THROWS_AS(command.get(), Session::Stale);
-    CHECK(p.seen->full_reads == 3);
+    CHECK(p.seen->full_reads == (has_id ? 3 : 4)); // the gap is repaired as well
     std::vector<json> arrived;
     if (sent)
         arrived.push_back({{"method", 1022}, {"params", params}});
     CHECK(p.seen->commands() == arrived);
+    p.finish();
+}
+
+TEST_CASE("A delta that says nothing of the job does not overtake a job command's full status", "[ElegooCC2Session]")
+{
+    Options o;
+    o.first_job = o.later_job  = job_report(2, 2075, "jobA", "printing");
+    o.delta_before_second_full = {{"heater_bed", {{"temperature", 35}}}};
+    o.delta_without_id         = GENERATE(false, true);
+    CAPTURE(o.delta_without_id);
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.call(9013).get();
+    CHECK_NOTHROW(p.session->rpc(1022, json::object(), 1s, Session::Guard{p.session->generation(), "jobA", Clock::now() + 1s}).get());
+    CHECK(p.seen->full_reads == 2);
+    CHECK(p.seen->commands().size() == 1);
     p.finish();
 }
 
@@ -1108,6 +1145,22 @@ TEST_CASE("A start is refused after a gap that follows only deltas from before t
     (void) p.session->rpc(9029, {{"heater_bed", {{"temperature", 36}}}}, 1s).get();
     const Session::Guard guard{p.session->generation(), "", Clock::now() + 1s, true};
     CHECK_THROWS_AS(p.session->rpc(1020, json::object(), 1s, guard).get(), Session::Stale);
+    CHECK(until([&] { return p.session->status_snapshot().job_uuid() == "jobB"; }));
+    p.finish();
+}
+
+TEST_CASE("A gap right after a repair is found though the first delta with an id came during it", "[ElegooCC2Session]")
+{
+    Options o;
+    o.first_job         = job_report(2, 2075, "jobA", "printing");
+    o.first_job_replies = 2;
+    o.later_job         = job_report(2, 2075, "jobB", "printing"); // it began in the lost delta
+    o.delta_before_full = {{2, 1}};
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.session->rpc(9030, {{"machine_status", {{"sub_status", 2075}}}}, 1s).get();
+    REQUIRE(until([&] { return p.session->synced_status().has_value(); }));
+    (void) p.session->rpc(9029, {{"heater_bed", {{"temperature", 36}}}}, 1s).get();
     CHECK(until([&] { return p.session->status_snapshot().job_uuid() == "jobB"; }));
     p.finish();
 }
@@ -1860,8 +1913,8 @@ TEST_CASE("A repair goes on past overtaken answers on the same connection", "[El
 
 TEST_CASE("An answer older than a delta gap or than the answer to a later read changes nothing", "[ElegooCC2Session]")
 {
-    enum { GapFound, LaterAnswer, Both }; // what the session knows by then
-    const int known = GENERATE(GapFound, LaterAnswer, Both);
+    enum { GapFound, DeltaWithoutId, LaterAnswer, Both }; // what the session knows by then
+    const int known = GENERATE(GapFound, DeltaWithoutId, LaterAnswer, Both);
     CAPTURE(known);
     Options o;
     o.print_at_connect  = true;
@@ -1869,10 +1922,11 @@ TEST_CASE("An answer older than a delta gap or than the answer to a later read c
     o.resync_sub_status = 2075;
     o.canvas_tray       = 2;
     o.later_canvas_tray = 1;
+    o.gap_before_late   = known == GapFound || known == DeltaWithoutId;
+    o.delta_without_id  = known == DeltaWithoutId;
     const int method    = GENERATE(1002, 2005);
     CAPTURE(method);
     (method == 1002 ? o.late_full : o.late_canvas) = 2;
-    o.gap_before_late = known == GapFound;
     Printer p(o);
     REQUIRE(p.connected());
     auto read = p.call(method);
