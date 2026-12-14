@@ -189,7 +189,8 @@ public:
     FilamentSyncMode get_filament_sync_mode() const override { return FilamentSyncMode::pull; }
     // Runs on the GUI thread and returns within about three seconds.
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) override;
-    // Keeps the slots it read for the start check of the job the dialog begins; no other read replaces them.
+    // Keeps the slots it read for the start check of the job the dialog begins. Only its next success replaces them, as the
+    // dialog maps again then, and never for a job that has begun.
     bool fetch_filament_info_for_print(std::string dev_id) override;
     // Runs on the GUI thread: cached serial of the live session for dev_id, or nullopt.
     std::optional<std::string> display_serial(const std::string& dev_id) const override;
@@ -206,7 +207,7 @@ public:
     CameraStreamMode get_camera_stream_mode() const override;
     std::string get_camera_url() const override;
     bool camera_autoplay() const override { return !get_camera_url().empty(); }
-    // The CANVAS units of the Print dialog's last read when it succeeded at use_printer_agents on; nullopt otherwise.
+    // The CANVAS units of the Print dialog's last read that succeeded at use_printer_agents on; nullopt after one at off.
     // Without the application (unit tests) a parsed read counts as that success.
     std::optional<std::vector<CanvasUnit>> dialog_canvas() const;
 

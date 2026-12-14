@@ -650,8 +650,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     std::uint64_t attempt = 0;
     std::shared_ptr<ElegooCC2Session> session;
     bool pushing = true;
-    // The CANVAS units of the Print dialog's last read, which its mapping is made from, with the connection they came over.
-    // A Print takes them when it begins, and only over that connection: another one may be to another printer.
+    // The CANVAS units of the Print dialog's last read that succeeded, with the connection they came over. The dialog maps
+    // again after each such read, so its mapping is made from them; a read that fails leaves both. A Print takes them when
+    // it begins, and only over that connection: another one may be to another printer.
     struct DialogCanvas
     {
         std::uint64_t attempt    = 0;
@@ -1860,11 +1861,13 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
 
 bool ElegooCC2PrinterAgent::fetch_filament_info_for_print(std::string dev_id)
 {
+    if (m_shared->read_flag())
+        return fetch_from_session(dev_id, true);
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
         m_shared->dialog_canvas.reset();
     }
-    return m_shared->read_flag() ? fetch_from_session(dev_id, true) : fetch_filament_info(std::move(dev_id));
+    return fetch_filament_info(std::move(dev_id));
 }
 
 bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode /*sync_mode*/)

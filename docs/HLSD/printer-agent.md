@@ -427,10 +427,10 @@ compared between those reads and not with the time of the upload. A detail the p
 
 The job also reads the status and the CANVAS again before every start and compares the mapped trays with the ones the
 Print dialog showed. The dialog reads them through `fetch_filament_info_for_print()`, by default the ordinary read; the
-CC2 agent keeps that read for the dialog's job, and no other read replaces it. It counts only for the mapping made from
-it and over the connection it came over: after a reconnect the Print is refused before the upload until the dialog reads
-the slots again. The trays must hold the same, known type and colour, and the first connected module must be CANVAS 0,
-the one a start names. Where the session
+CC2 agent keeps that read for the dialog's job. The dialog maps again after each of its reads that succeeds, so only such
+a read replaces the one kept, and a job that has begun keeps its own. It counts only over the connection it came over:
+after a reconnect the Print is refused before the upload until the dialog reads the slots again. The trays must hold the
+same, known type and colour, and the first connected module must be CANVAS 0, the one a start names. Where the session
 queues 1020, its guard requires the generation, the job (an idle printer's empty job included) and
 `start_allowed()` under the state mutex. It also checks the merged CANVAS status there: the used slots of a mapped
 start are unchanged, and a start without a slot map still finds no connected CANVAS. Otherwise the user is asked to

@@ -2033,19 +2033,17 @@ TEST_CASE("At flag true the CANVAS read goes through the session", "[ElegooCC2Pr
     rig.finish();
 }
 
-TEST_CASE("A CANVAS read without a live session fails at once and forgets the previous read", "[ElegooCC2PrinterAgent]")
+TEST_CASE("A CANVAS read without a live session fails at once", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
     CHECK(rig.agent->fetch_filament_info_for_print(agent_dev_id));
-    REQUIRE(rig.agent->dialog_canvas());
 
     rig.finish();
     const auto start = Clock::now();
     CHECK_FALSE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     CHECK(Clock::now() - start < 100ms);
-    CHECK_FALSE(rig.agent->dialog_canvas());
     CHECK(rig.printer->connections == 1);
 }
 
@@ -4423,7 +4421,6 @@ TEST_CASE("The slots and the camera of a printer the preset no longer points at 
     else
         rig.target_port = "1";
     CHECK_FALSE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
-    CHECK_FALSE(rig.agent->dialog_canvas());
     CHECK(rig.printer->count(2005) == reads);
     CHECK(rig.agent->get_camera_url().empty());
     CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
@@ -4449,14 +4446,44 @@ TEST_CASE("A start checks the slots its dialog read, whatever was read later", "
             [](FakePrinter& p) { return p.canvas["canvas_info"]["canvas_list"][0]["tray_list"][0]["filament_type"] = "PETG"; });
         REQUIRE(rig.agent->fetch_filament_info(agent_dev_id));
     } else {
-        // Nor does another reader's failure take the dialog's read away.
+        // Nor does a read that failed, another reader's or the dialog's own, take away the one the mapping was made from.
         rig.printer->refuse_canvas = true;
         REQUIRE_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+        REQUIRE_FALSE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
         rig.printer->refuse_canvas = false;
     }
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
     CHECK(run.errors() == (changed ? std::vector<std::string>{remap} : std::vector<std::string>{}));
     CHECK(starts(*rig.printer).size() == (changed ? 0 : 1));
+    rig.finish();
+}
+
+TEST_CASE("A Print read is for the mapping made from it and not for a job that began before",
+          "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // The dialog maps again after each read that succeeds, so a read before the job is the job's and one after is not.
+    const bool began = GENERATE(true, false);
+    CAPTURE(began);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig)); // black PLA in tray 0
+    bool read          = false;
+    const auto refresh = [&] {
+        rig.printer->locked(
+            [](FakePrinter& p) { return p.canvas["canvas_info"]["canvas_list"][0]["tray_list"][0]["filament_type"] = "PETG"; });
+        read = rig.agent->fetch_filament_info_for_print(agent_dev_id);
+    };
+    if (began)
+        rig.printer->on_put = [&](std::size_t) -> std::optional<HttpServer::Response> {
+            refresh();
+            return std::nullopt;
+        };
+    else
+        refresh();
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    REQUIRE(read);
+    CHECK(run.errors() == (began ? std::vector<std::string>{remap} : std::vector<std::string>{}));
+    CHECK(starts(*rig.printer).size() == (began ? 0 : 1));
     rig.finish();
 }
 
