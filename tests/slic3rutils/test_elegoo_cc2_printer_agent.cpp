@@ -1095,6 +1095,9 @@ struct FakePrinter
     std::optional<nlohmann::json> canvas_after_late_answer;
     // Published once, immediately after the next CANVAS (2005) reply.
     std::optional<nlohmann::json> delta_after_canvas;
+    // Once, right before the answer to the second 1046, the last read before a start: the CANVAS becomes this one, in a delta
+    // without an id. The next full status then waits while hold_full is set.
+    std::optional<nlohmann::json> canvas_without_id;
     // Replaces the full status at the next CANVAS read, and the CANVAS at the next start, once.
     std::optional<nlohmann::json> full_after_canvas, canvas_after_start;
     // Published as a delta when the next packet after a start arrives, once.
@@ -1259,15 +1262,22 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                         ++printer->filing_reads;
                     break;
                 }
-                case 1046:
+                case 1046: {
                     result["layer"] = 10;
-                    printer->locked([&](FakePrinter& p) {
+                    const auto changed = printer->locked([&](FakePrinter& p) -> std::optional<nlohmann::json> {
                         p.details.push_back(request.value("params", nlohmann::json::object()));
                         result["color_map"] = p.color_map;
                         result.update(p.details.size() > p.replaced_after ? p.replaced_file_details : p.file_details);
-                        return 0;
+                        if (p.details.size() != 2 || !p.canvas_without_id)
+                            return std::nullopt;
+                        return p.canvas = *std::exchange(p.canvas_without_id, std::nullopt);
                     });
+                    if (changed) {
+                        printer->hold_full = true;
+                        publish(root + "api_status", {{"method", 6000}, {"result", {{"canvas_info", changed->at("canvas_info")}}}});
+                    }
                     break;
+                }
                 case 1048: {
                     const auto storage = printer->locked([](FakePrinter& p) { return p.storage; });
                     if (!storage)
@@ -4164,6 +4174,52 @@ TEST_CASE("A CANVAS connected after the last read stops a start without a slot m
     REQUIRE(applied);
     CHECK(starts(*rig.printer).empty());
     CHECK(run.errors() == std::vector<std::string>{remap});
+    rig.finish();
+}
+
+TEST_CASE("A start follows a CANVAS change in a delta without an id only once the CANVAS is read again",
+          "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // During the last read before the start the mapped tray 0 turns from PLA to PETG, a printer without a CANVAS gets one, or
+    // tray 1, which the file does not use, changes.
+    enum { MappedTray, Connected, OtherTray };
+    const int change    = GENERATE(MappedTray, Connected, OtherTray);
+    const bool repaired = change == OtherTray || GENERATE(false, true); // the session has read it again before the start
+    CAPTURE(change, repaired);
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer = idle_printer();
+    auto params  = print_params(project(dir.path()));
+    auto changed = printer->canvas;
+    if (change == Connected) {
+        printer->canvas     = {{"error_code", 0}, {"canvas_info", {{"canvas_list", nlohmann::json::array({{{"connected", 0}}})}}}};
+        params.task_use_ams = false;
+        params.ams_mapping  = "[-1]";
+    } else {
+        changed["canvas_info"]["canvas_list"][0]["tray_list"][change == MappedTray ? 0 : 1]["filament_type"] = "PETG";
+    }
+    printer->canvas_without_id = changed;
+    AgentRig rig(printer, 1, 10s, [](Slic3r::ElegooCC2Timings& t) { t.rpc_default = 5s; });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    if (change != Connected)
+        REQUIRE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
+
+    // The job asks whether it is cancelled between that last read and the start.
+    const auto run = run_job(*rig.agent, params, true, [&] {
+        if (repaired && rig.printer->hold_full) {
+            const auto reads       = rig.printer->count(2005);
+            rig.printer->hold_full = false;
+            if (until([&] { return rig.printer->count(2005) > reads; }, 1s))
+                (void) rig.agent->fetch_filament_info(agent_dev_id); // its answer comes after the one to the session's own read
+        }
+        return false;
+    });
+
+    rig.printer->hold_full = false;
+    CHECK(starts(*rig.printer).size() == (change == OtherTray ? 1 : 0));
+    CHECK(run.errors().size() == (change == OtherTray ? 0 : 1));
+    if (repaired && change != OtherTray)
+        CHECK(run.errors() == std::vector<std::string>{remap});
     rig.finish();
 }
 

@@ -468,8 +468,9 @@ struct Connection
                 if (result != data.end() && result->is_object()) {
                     if (id) {
                         status_frame(*result, id, events);
-                    } else if (changes_job(*result)) {
-                        // Without an id nothing shows what was lost before it, so it counts as the first delta after a gap.
+                    } else if (changes_job(*result) || result->contains("canvas_info")) {
+                        // Without an id nothing shows what was lost before it, so one that changes what a job command or a start
+                        // rests on counts as the first delta after a gap.
                         overtake(1002);
                         overtake(2005);
                         status.miss_delta(*result);

@@ -94,7 +94,8 @@ struct Options
     json first_job, later_job;            // when set, what the first full status and every later one say of the job (job_report)
     unsigned first_job_replies = 1;       // how many full statuses say first_job
     json delta_before_second_full;        // when set, a delta just before the second full status reply
-    bool delta_without_id = false;        // that delta has no id; nor has the one of gap_before_late, which names jobB
+    bool delta_without_id = false;        // that delta has no id
+    json late_without_id;                 // when set, gap_before_late sends no gap but a delta without an id that says this
     // Just before the replies to these full status reads: deltas of the temperature alone, each id this much above the last one's.
     std::multimap<unsigned, int> delta_before_full;
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
@@ -494,8 +495,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                             late_replies[method]["result"] = {{"error_code", 1}};
                         continue;
                     }
-                    if (options.delta_without_id) {
-                        delta_without_id({{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}});
+                    if (!options.late_without_id.is_null()) {
+                        delta_without_id(options.late_without_id);
                     } else {
                         delta(++delta_id, {{"heater_bed", {{"temperature", 35}}}});
                         delta_id += 2;
@@ -1937,8 +1938,8 @@ TEST_CASE("A repair goes on past overtaken answers on the same connection", "[El
 
 TEST_CASE("An answer older than a delta gap or than the answer to a later read changes nothing", "[ElegooCC2Session]")
 {
-    enum { GapFound, DeltaWithoutId, LaterAnswer, Both }; // what the session knows by then
-    const int known = GENERATE(GapFound, DeltaWithoutId, LaterAnswer, Both);
+    enum { GapFound, JobWithoutId, CanvasWithoutId, LaterAnswer, Both }; // what the session knows by then
+    const int known = GENERATE(GapFound, JobWithoutId, CanvasWithoutId, LaterAnswer, Both);
     CAPTURE(known);
     Options o;
     o.print_at_connect  = true;
@@ -1946,8 +1947,11 @@ TEST_CASE("An answer older than a delta gap or than the answer to a later read c
     o.resync_sub_status = 2075;
     o.canvas_tray       = 2;
     o.later_canvas_tray = 1;
-    o.gap_before_late   = known == GapFound || known == DeltaWithoutId;
-    o.delta_without_id  = known == DeltaWithoutId;
+    o.gap_before_late   = known != LaterAnswer && known != Both;
+    if (known == JobWithoutId)
+        o.late_without_id = {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}, {"print_status", {{"uuid", "jobB"}}}};
+    if (known == CanvasWithoutId)
+        o.late_without_id = {{"canvas_info", {{"active_tray_id", 1}}}};
     const int method    = GENERATE(1002, 2005);
     CAPTURE(method);
     (method == 1002 ? o.late_full : o.late_canvas) = 2;
