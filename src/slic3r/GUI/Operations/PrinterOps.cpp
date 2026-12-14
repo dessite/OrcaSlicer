@@ -19,6 +19,7 @@
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
+#include "slic3r/Utils/NetworkAgent.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
 
 #include "libslic3r/Config.hpp"
@@ -253,16 +254,19 @@ std::optional<PrinterStatus> printer_status(MachineObject* printer)
     status.file              = printer->subtask_name;
     status.error_code        = printer->print_error;
     // The Device tab's temperature fields: a nozzle per extruder, the bed, and the chamber's current temperature on the
-    // X1 series or where the printer opts in, and its target where the printer lets it be set, blank otherwise.
+    // X1 series or where the printer's agent opts in, and its target where the printer lets it be set, blank otherwise.
     if (const DevExtderSystem* extruders = printer->GetExtderSystem())
         for (int id = 0; id < extruders->GetTotalExtderCount(); ++id)
             status.nozzles.push_back({float(extruders->GetNozzleTempCurrent(id)), float(extruders->GetNozzleTempTarget(id))});
     if (DevBed* bed = printer->GetBed())
         status.bed = {bed->GetBedTemp(), bed->GetBedTempTarget()};
-    const DevConfig* config = printer->GetConfig();
-    // why: mirror StatusPanel so printers that explicitly opt in to chamber temperature display report it in printer_status too.
+    const DevConfig*    config  = printer->GetConfig();
+    const NetworkAgent* network = printer->get_agent();
+    const auto          agent   = network != nullptr ? network->get_printer_agent() : nullptr;
+    // The Device tab needs the display flag alone; here it counts only with the agent's opt-in, so that every other
+    // agent's printer reports what it did before.
     if (printer->get_printer_series() == PrinterSeries::SERIES_X1 ||
-        (config != nullptr && config->SupportChamberTempDisplayExplicit()))
+        (agent && agent->reports_chamber_temperature() && config != nullptr && config->SupportChamberTempDisplayExplicit()))
         status.chamber.current = printer->chamber_temp;
     if (config != nullptr && config->SupportChamberEdit())
         status.chamber.target = printer->chamber_temp_target;

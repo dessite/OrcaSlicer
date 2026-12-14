@@ -553,6 +553,10 @@ in its status messages: those of [Device panel capabilities](#device-panel-capab
   another printer was selected, also when the first one is selected again and still runs the same job. A command
   given without a job, or while the printer shows none, is not published either, so a caller that does not keep
   the job cannot stop a print by mistake. `false` leaves `shown_job()` empty, and the messages and their timing are those of a Bambu printer.
+- `reports_chamber_temperature()`, default `false`. `true` has `Ops::printer_status()`, which the MCP server's
+  `printer_status` tool returns, give the chamber's current temperature while `support_chamber_temp_display` is set.
+  Otherwise it gives only that of an X1 series printer, whatever the key says. The Device tab follows the key for every
+  agent.
 - Stages `ORCA_STAGE_BUSY` and `ORCA_STAGE_PAUSED` in `stg` and `stg_cur`, for a printer that says that it is busy or
   paused but not with what or why. Their numbers are far above Bambu's, and `get_stage_string()` gives them the texts
   "Busy" and "Printing Pause".

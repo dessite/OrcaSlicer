@@ -582,6 +582,10 @@ public:
     // the same messages at the same time as before.
     virtual bool binds_job_commands() const { return false; }
 
+    // Whether Ops::printer_status() gives the chamber's current temperature while the printer's status sets
+    // support_chamber_temp_display; without it only an X1 series printer's is given. The Device page needs the key alone.
+    virtual bool reports_chamber_temperature() const { return false; }
+
     // Path to an optional printer picture image file for the Update page.
     virtual std::optional<std::string> display_picture() const { return std::nullopt; }
 };

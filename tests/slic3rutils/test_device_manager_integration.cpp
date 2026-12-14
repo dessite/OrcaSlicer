@@ -962,6 +962,7 @@ TEST_CASE("A status without the chamber display flag does not show chamber tempe
 {
     ConnectedPrinter p("IDLE");
     ScopedPrinterResources resources;
+    p.network.set_printer_agent(std::make_shared<ElegooCC2PrinterAgent>("")); // opts in, so only the flag is missing
     p.printer.printer_type = "C12"; // Bambu P1S: enclosed chamber, no chamber temperature sensor
     REQUIRE(p.printer.get_printer_series() == PrinterSeries::SERIES_P1P);
     p.printer.chamber_temp = 32.0f;
@@ -989,25 +990,35 @@ TEST_CASE("A status without the chamber display flag does not show chamber tempe
     CHECK_FALSE(status->chamber.current.has_value());
 }
 
-TEST_CASE("An explicit chamber display flag shows chamber temperature", "[DeviceManager]")
+TEST_CASE("The chamber display flag puts the temperature in the printer's status only for an agent that opts in", "[DeviceManager][Printer]")
 {
     ConnectedPrinter p("RUNNING");
-    p.printer.chamber_temp        = 28.0f;
-    p.printer.chamber_temp_target = 0.0f;
+    ScopedPrinterResources resources;
+    p.printer.printer_type = "C12"; // Bambu P1S, not an X1
+    REQUIRE(p.printer.get_printer_series() == PrinterSeries::SERIES_P1P);
+    p.printer.chamber_temp = 32.0f;
+    const auto current     = [&p] { return GUI::Ops::printer_status(&p.printer).value().chamber.current; };
 
+    // The same printer and the same flag for every agent.
     p.printer.GetConfig()->ParseConfig(json{{"support_chamber_temp_display", true}});
-    CHECK(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
+    REQUIRE(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
+    CHECK_FALSE(current().has_value());
+    p.network.set_printer_agent(std::make_shared<BBLPrinterAgent>());
+    CHECK_FALSE(current().has_value());
 
-    const auto status = GUI::Ops::printer_status(&p.printer);
-    REQUIRE(status.has_value());
-    REQUIRE(status->chamber.current.has_value());
-    CHECK_THAT(*status->chamber.current, Catch::Matchers::WithinAbs(28.0f, 1e-4f));
-    CHECK_FALSE(status->chamber.target.has_value());
+    p.network.set_printer_agent(std::make_shared<ElegooCC2PrinterAgent>(""));
+    REQUIRE(current().has_value());
+    CHECK_THAT(*current(), Catch::Matchers::WithinAbs(32.0f, 1e-4f));
+
+    // The opt-in alone shows nothing.
+    p.printer.GetConfig()->ParseConfig(json{{"support_chamber_temp_display", false}});
+    CHECK_FALSE(current().has_value());
 }
 
 TEST_CASE("A CC2 reconnect whose first full status has no chamber shows no chamber reading", "[DeviceManager]")
 {
     ConnectedPrinter p("RUNNING");
+    p.network.set_printer_agent(std::make_shared<ElegooCC2PrinterAgent>(""));
     p.printer.chamber_temp = 28.0f;
     const json idle        = {{"machine_status", {{"status", 1}, {"sub_status", 0}}}};
     auto with_chamber      = idle;
@@ -1021,6 +1032,7 @@ TEST_CASE("A CC2 reconnect whose first full status has no chamber shows no chamb
     a.apply_delta(1, {{"heater_bed", {{"temperature", 40}}}});
     p.printer.GetConfig()->ParseConfig(a.push_status().at("print"));
     CHECK(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
+    CHECK(GUI::Ops::printer_status(&p.printer).value().chamber.current.has_value());
 
     // The session reconnects without a reset of the printer object; generation B starts from its own full status.
     ElegooCC2Status b;

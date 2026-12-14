@@ -202,6 +202,7 @@ public:
     bool clears_filament_path_without_tray() const override { return true; }
     // The printer's own pause, resume and stop name no job, so the agent sends one only for the job the GUI named.
     bool binds_job_commands() const override { return true; }
+    bool reports_chamber_temperature() const override { return true; }
     std::optional<std::string> display_picture() const override;
     // GUI thread: the MJPEG stream at the preset host while a session runs with use_printer_agents on.
     CameraStreamMode get_camera_stream_mode() const override;
