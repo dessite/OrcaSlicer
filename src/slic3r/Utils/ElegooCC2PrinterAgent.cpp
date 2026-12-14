@@ -1183,12 +1183,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         return std::nullopt;
     }
 
-    // What the printer says of a file it stores (1046); empty when it refused to.
-    nlohmann::json file_details(ElegooCC2Session& live, const std::string& name) const
-    {
-        const auto details = call(live, 1046, {{"storage_media", "local"}, {"filename", name}}, timings.rpc_default);
-        return details && details->is_object() ? *details : nlohmann::json::object();
-    }
+    // What the printer says of a file it stores (1046); nullopt when it refused to.
+    std::optional<nlohmann::json> file_details(ElegooCC2Session& live, const std::string& name) const
+    { return call(live, 1046, {{"storage_media", "local"}, {"filename", name}}, timings.rpc_default); }
 
     // The printer's status from a full status read now, in the generation the job began in.
     static ElegooCC2Status fresh_status(ElegooCC2Session& live, std::uint64_t gen, std::chrono::milliseconds timeout)
@@ -1278,13 +1275,17 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 if (cancelled() || live->generation() != gen)
                     return true;
                 if (!std::exchange(first_chunk, false)) {
-                    // Another client may start the file while it is being replaced. Nothing else the printer reports
-                    // stops the upload, as it may report the upload itself.
+                    // Another client may start the file while it is being replaced, so the upload also ends when the
+                    // session cannot tell: while it repairs a gap in the deltas, or over a run of no known job or file.
+                    // Nothing else the printer reports stops it, as the printer may report the upload itself.
                     const auto status = live->synced_status();
-                    if (!status || !status->job_running() || status->job_filename() != name)
-                        return false;
-                    refusal = file_printing();
-                    return true;
+                    if (!status)
+                        refusal = not_answered();
+                    else if (status->job_running() && status->job_filename() == name)
+                        refusal = file_printing();
+                    else if (status->job_running() && (!status->job_confirmed() || status->job_filename().empty()))
+                        refusal = printer_printing();
+                    return refusal.has_value();
                 }
                 // Right before the first chunk, after the slow reads and the checksum, the HTTP receiver at the preset's
                 // address must be the printer the session talks to. That check waits for the network: a cancel during
@@ -1364,22 +1365,26 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             throw JobFailed{printer_printing()};
         const std::string uuid = status.job_uuid();
 
-        const nlohmann::json file      = file_details(live, name);
-        const nlohmann::json color_map = file.value("color_map", nlohmann::json());
+        const auto file                = file_details(live, name);
+        const nlohmann::json color_map = file ? file->value("color_map", nlohmann::json()) : nlohmann::json();
         if (!ElegooCC2Start::file_filaments(color_map))
             throw JobFailed{unreadable_filaments()};
         // The file that starts is the one sent: another client may have put one of the same name in its place. The time the
         // printer stored it is by the printer's own clock, so it is compared between the reads, not with the upload's.
-        const auto check_file = [&] {
-            if (!ElegooCC2Start::is_uploaded(file, name, size) || !ElegooCC2Start::same_file(file, file_details(live, name)))
-                throw JobFailed{upload_failed()};
-        };
+        if (!ElegooCC2Start::is_uploaded(*file, name, size))
+            throw JobFailed{upload_failed()};
 
         // A missing mesh (1026) allows exactly one more start, which levels the bed first.
         for (const bool force_leveling : {false, true}) {
-            check_file();
-            if (send_start(live, gen, sn, uuid, name, params, checked_plan(live, gen, uuid, color_map, params, dialog, cancelled),
-                           dialog, force_leveling))
+            const auto plan = checked_plan(live, gen, uuid, color_map, params, dialog, cancelled);
+            // Read after the plan, so a file replaced while it was made is seen too. What the plan read is checked once
+            // more where the start is queued.
+            const auto now = file_details(live, name);
+            if (cancelled())
+                throw JobCancelled{};
+            if (!now || !ElegooCC2Start::same_file(*file, *now))
+                throw JobFailed{upload_failed()};
+            if (send_start(live, gen, sn, uuid, name, params, plan, dialog, force_leveling))
                 return;
         }
     }
@@ -1794,6 +1799,7 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
         session_dev_id = m_shared->dev_id;
         read.attempt   = m_shared->attempt;
     }
+    read.generation = live ? live->generation() : 0;
     // A short session with the same client id would make the printer drop the persistent one, and the persistent one
     // belongs to its own printer only.
     std::vector<CanvasUnit> units;
@@ -1803,8 +1809,7 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
     if (error == Error::None && !live->ready())
         error = Error::ConnectFailed;
     if (error == Error::None) {
-        read.generation = live->generation();
-        auto answer     = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
+        auto answer = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
         if (answer.wait_until(deadline) != std::future_status::ready) {
             error = Error::Timeout;
         } else {
@@ -1819,6 +1824,9 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
             } catch (const std::exception&) {
                 error = Error::ConnectFailed;
             }
+            // Slots of a connection that has ended since are not shown as the printer's.
+            if (error == Error::None && !m_shared->current(read.attempt, read.generation))
+                error = Error::ConnectFailed;
         }
     }
 

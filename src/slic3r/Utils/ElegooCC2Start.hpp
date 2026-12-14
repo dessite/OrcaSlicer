@@ -36,7 +36,7 @@ std::optional<std::vector<int>> file_filaments(const nlohmann::json& color_map);
 // tells nothing against it.
 bool is_uploaded(const nlohmann::json& details, const std::string& filename, std::uintmax_t size);
 
-// Whether two reads of the file details (1046) are of one file: the same name, size and time it was stored.
+// Whether two reads of the file details (1046) are of one file: the same name, size, filaments and time it was stored.
 bool same_file(const nlohmann::json& before, const nlohmann::json& after);
 
 // color_map from the file details (1046), canvas from a fresh CANVAS read (2005; nullopt when the printer has no CANVAS

@@ -563,11 +563,11 @@ TEST_CASE("File details are of the uploaded file unless the name or size they re
     CHECK_FALSE(Start::is_uploaded({{"filename", "a.gcode"}, {"size", 65}}, "a.gcode", 64));
     CHECK_FALSE(Start::is_uploaded({{"filename", "a.gcode"}, {"size", "64"}}, "a.gcode", 64));
 
-    const json file = {{"filename", "a.gcode"}, {"size", 64}, {"create_time", 5}, {"last_print_time", 0}};
+    const json file = {{"filename", "a.gcode"}, {"size", 64}, {"create_time", 5}, {"color_map", "PLA"}, {"last_print_time", 0}};
     json later      = file;
     later["last_print_time"] = 9;
     CHECK(Start::same_file(file, later));
-    const std::string key = GENERATE(as<std::string>{}, "filename", "size", "create_time");
+    const std::string key = GENERATE(as<std::string>{}, "filename", "size", "create_time", "color_map");
     CAPTURE(key);
     later[key] = 7;
     CHECK_FALSE(Start::same_file(file, later));

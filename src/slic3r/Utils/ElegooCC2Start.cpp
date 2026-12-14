@@ -40,7 +40,7 @@ std::optional<std::string> rgba(const std::string& colour)
     return hex;
 }
 
-constexpr const char* FILE_KEYS[] = {"filename", "size", "create_time"};
+constexpr const char* FILE_KEYS[] = {"filename", "size", "create_time", "color_map"};
 
 bool in_canvas(int tray) { return tray >= 0 && tray <= 3; }
 

@@ -1079,9 +1079,10 @@ struct FakePrinter
     nlohmann::json canvas    = nlohmann::json::parse(cc2_canvas_result_fixture);
     nlohmann::json color_map = nlohmann::json::parse(R"([{"t":0,"color":"#000000","name":"PLA"}])");
     // More fields of the 1046 answer (filename, size, create_time), and those of a file that takes its place after this
-    // many reads.
+    // many reads, or at the next CANVAS read. Either may say another color_map, or an error_code.
     nlohmann::json file_details = nlohmann::json::object(), replaced_file_details;
     std::size_t replaced_after  = std::numeric_limits<std::size_t>::max();
+    bool replaced_on_canvas     = false;
     std::optional<nlohmann::json> storage = nlohmann::json{{"internal", {{"total_bytes", 1024000}, {"used_bytes", 1024}}}};
     std::deque<std::optional<nlohmann::json>> start_answers;
     std::optional<nlohmann::json> full_after_upload, full_after_start;
@@ -1259,11 +1260,12 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     break;
                 }
                 case 1046:
-                    result["layer"]     = 10;
-                    result["color_map"] = printer->locked([&](FakePrinter& p) {
+                    result["layer"] = 10;
+                    printer->locked([&](FakePrinter& p) {
                         p.details.push_back(request.value("params", nlohmann::json::object()));
+                        result["color_map"] = p.color_map;
                         result.update(p.details.size() > p.replaced_after ? p.replaced_file_details : p.file_details);
-                        return p.color_map;
+                        return 0;
                     });
                     break;
                 case 1048: {
@@ -1287,6 +1289,8 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     const auto delta = printer->locked([](FakePrinter& p) {
                         if (p.full_after_canvas)
                             p.full = *std::exchange(p.full_after_canvas, std::nullopt);
+                        if (std::exchange(p.replaced_on_canvas, false))
+                            p.replaced_after = 0;
                         return std::exchange(p.delta_on_canvas, std::nullopt);
                     });
                     if (delta)
@@ -1400,6 +1404,7 @@ struct AgentRig
     // Runs on the job thread once a job has taken the agent's state; set before the job starts.
     std::shared_ptr<std::function<void()>> job_entered = std::make_shared<std::function<void()>>();
     std::atomic<unsigned> resolves{0};
+    std::function<void()> on_resolve; // runs at each lookup of the preset
     std::vector<std::tuple<int, std::string, std::string>> connects;
     std::vector<nlohmann::json> messages;
     std::vector<std::pair<const Slic3r::MachineObject*, std::string>> notes;
@@ -1429,6 +1434,8 @@ struct AgentRig
 
         ElegooCC2PrinterAgent::TestConnection connection;
         connection.resolve = [this](const std::string& dev_id) -> std::optional<ElegooCC2PrinterAgent::Target> {
+            if (on_resolve)
+                on_resolve();
             if (tokens.empty())
                 return std::nullopt;
             const std::string token = tokens[std::min<std::size_t>(resolves++, tokens.size() - 1)];
@@ -4254,6 +4261,119 @@ TEST_CASE("A file replaced by one of the same name and size before a start is no
     const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
     CHECK(run.errors() == std::vector<std::string>{upload_failed});
     CHECK(starts(*rig.printer).size() == starts_before);
+    rig.finish();
+}
+
+TEST_CASE("A start whose file can no longer be read as the same is refused", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // The printer names neither the file nor its size or time, so only the answer itself tells. The later read is refused,
+    // answered without the filaments, or tells other filaments; it precedes the first start, or the one after 1026.
+    const nlohmann::json later      = GENERATE(nlohmann::json{{"error_code", 1003}},
+                                               nlohmann::json{{"color_map", nullptr}},
+                                               nlohmann::json::parse(R"({"color_map":[{"t":0,"color":"#FF0000","name":"PETG"}]})"));
+    const std::size_t starts_before = GENERATE(0, 1);
+    CAPTURE(later.dump(), starts_before);
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer                   = idle_printer();
+    printer->start_answers         = {nlohmann::json{{"error_code", 1026}}};
+    printer->replaced_file_details = later;
+    printer->replaced_after        = 1 + starts_before;
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == std::vector<std::string>{upload_failed});
+    CHECK(starts(*rig.printer).size() == starts_before);
+    rig.finish();
+}
+
+TEST_CASE("A file replaced while the start is checked is not started", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer                   = idle_printer();
+    printer->file_details          = {{"filename", upload_name}, {"size", 64}, {"create_time", 1795701408}};
+    printer->replaced_file_details = {{"filename", upload_name}, {"size", 64}, {"create_time", 1795701410}};
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+    rig.printer->locked([](FakePrinter& p) { return p.replaced_on_canvas = true; });
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == std::vector<std::string>{upload_failed});
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("A print cancelled while its file is read again is not started", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true, [&] { return rig.printer->count(1046) == 2; });
+    CHECK(run.result == BAMBU_NETWORK_ERR_CANCELED);
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("An upload stops once the session cannot tell which file the printer prints", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    // Between the chunks a delta is lost and the read that repairs it waits, or a print begins that names no job.
+    const bool gap   = GENERATE(true, false);
+    const bool start = GENERATE(true, false);
+    CAPTURE(gap, start);
+    ScopedTemporaryDir dir("cc2-print");
+    auto printer     = idle_printer();
+    printer->storage = nlohmann::json{{"internal", {{"total_bytes", 8 * 1048576}, {"used_bytes", 0}}}};
+    auto released    = std::make_shared<std::atomic<bool>>(false);
+    printer->on_put  = [p = printer.get(), gap, released](std::size_t chunk) -> std::optional<HttpServer::Response> {
+        if (chunk == 0) {
+            p->gap_next_delta = gap;
+            auto next         = gap ? nlohmann::json::object() : printer_status(2, 2075);
+            next["heater_bed"] = {{"temperature", 77}};
+            p->push_delta(next);
+            until([&] { return released->load(); });
+        }
+        return std::nullopt;
+    };
+    AgentRig rig(printer);
+    REQUIRE(dialog_ready(rig));
+    // A first delta, so the next one can miss an id.
+    rig.printer->push_delta({{"heater_bed", {{"temperature", 40}}}});
+    REQUIRE(rig.pump([&] { return bed_shown(rig, 40.0); }));
+    const auto params = print_params(project(dir.path(), {1}, 1048577));
+
+    JobRun run;
+    std::thread job([&] { run = run_job(*rig.agent, params, start); });
+    const bool seen = until([&] {
+        rig.send({{"pushing", {{"command", "pushall"}}}});
+        rig.gui->run();
+        return gap ? rig.printer->full_held.load() : bed_shown(rig, 77.0);
+    });
+    *released = true;
+    job.join();
+    rig.printer->hold_full = false;
+
+    REQUIRE(seen);
+    CHECK(rig.printer->puts == 1);
+    CHECK(run.errors() == std::vector<std::string>{gap ? not_answered : printing});
+    CHECK(starts(*rig.printer).empty());
+    rig.finish();
+}
+
+TEST_CASE("Slots read while the connection changed are not shown", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig(idle_printer(), 2);
+    REQUIRE(dialog_ready(rig));
+    const auto reads = rig.printer->count(2005);
+    bool reconnected = false;
+    // The session reconnects after the read began and before it asks the printer.
+    rig.on_resolve = [&] {
+        rig.on_resolve    = {};
+        rig.printer->drop = true;
+        reconnected       = until([&] { return rig.printer->connections == 2 && rig.printer->count(1048) == 2; }) &&
+                      until([&] { return rig.agent->display_serial(agent_dev_id).has_value(); });
+    };
+    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    REQUIRE(reconnected);
+    CHECK(rig.printer->count(2005) == reads + 2); // the new connection's own read and this one, which was answered
+    CHECK(rig.agent->fetch_filament_info(agent_dev_id));
     rig.finish();
 }
 
