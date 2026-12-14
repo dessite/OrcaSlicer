@@ -1191,6 +1191,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             throw JobFailed{_u8L("The printer is busy with another operation.")};
         if (cancelled())
             throw JobCancelled{};
+        // The wrong side of the plate could ruin the print or the plate, so none is guessed.
+        if (start && !ElegooCC2Start::plate_side(params.task_bed_type))
+            throw JobFailed{_u8L("The selected bed type does not match the file. Please confirm before starting the print.")};
 
         std::optional<PrinterAgentJob::TempFile> gcode;
         switch (PrinterAgentJob::extract_plate_gcode(params.filename, params.plate_index, gcode)) {

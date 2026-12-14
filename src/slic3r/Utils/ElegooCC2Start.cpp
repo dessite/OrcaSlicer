@@ -63,10 +63,14 @@ std::optional<std::vector<int>> file_filaments(const nlohmann::json& color_map)
     return filaments;
 }
 
-std::string plate_side(const std::string& task_bed_type)
+std::optional<std::string> plate_side(const std::string& task_bed_type)
 {
     // Side B is the smooth low-temperature side of the CC2 plate, side A the textured high-temperature one.
-    return task_bed_type == "cool_plate" || task_bed_type == "textured_cool_plate" || task_bed_type == "supertack_plate" ? "B" : "A";
+    if (task_bed_type == "cool_plate" || task_bed_type == "textured_cool_plate" || task_bed_type == "supertack_plate")
+        return "B";
+    if (task_bed_type == "eng_plate" || task_bed_type == "hot_plate" || task_bed_type == "textured_plate")
+        return "A";
+    return std::nullopt;
 }
 
 MapError plan_slots(const nlohmann::json& color_map,
@@ -162,7 +166,7 @@ nlohmann::json start_params(const std::string& filename, const PrintParams& p, c
          {{"printer_check", p.task_bed_leveling},
           {"bedlevel_force", force_leveling},
           {"delay_video", p.task_record_timelapse},
-          {"print_layout", plate_side(p.task_bed_type)},
+          {"print_layout", plate_side(p.task_bed_type).value_or("")},
           {"slot_map", std::move(slot_map)}}},
     };
 }

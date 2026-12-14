@@ -16,8 +16,8 @@ struct PrintParams;
 namespace ElegooCC2Start {
 
 // The side of the build plate (print_layout) for a bed type string of bed_type_to_gcode_string: "B" for the cool and
-// SuperTack plates, "A" for every other plate.
-std::string plate_side(const std::string& task_bed_type);
+// SuperTack plates, "A" for the engineering, high temperature and textured PEI plates; nullopt for any other string.
+std::optional<std::string> plate_side(const std::string& task_bed_type);
 
 struct SlotPlan
 {
@@ -52,7 +52,7 @@ bool slots_unchanged(const SlotPlan& plan,
                      const std::vector<ElegooCC2PrinterAgent::CanvasUnit>& at_dialog,
                      const std::vector<ElegooCC2PrinterAgent::CanvasUnit>& now);
 
-// The params of 1020 for an uploaded file.
+// The params of 1020 for an uploaded file. The caller has checked that the plate type has a side.
 nlohmann::json start_params(const std::string& filename, const PrintParams& p, const SlotPlan& plan, bool force_leveling);
 
 } // namespace ElegooCC2Start

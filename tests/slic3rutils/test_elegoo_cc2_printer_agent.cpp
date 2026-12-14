@@ -2625,6 +2625,7 @@ constexpr char bad_access_code[]    = "The printer rejected the access code. Che
 constexpr char refused_file[]       = "The printer refused the file.";
 constexpr char upload_failed[]      = "The upload to the printer failed. Check the connection and try again.";
 constexpr char unreadable_colours[] = "The printer could not read the filament list of the file.";
+constexpr char wrong_plate[]        = "The selected bed type does not match the file. Please confirm before starting the print.";
 constexpr char upload_name[]        = "Cube.gcode";
 
 nlohmann::json printer_status(int status, int sub_status, const std::string& uuid = "", const std::string& filename = "")
@@ -4172,5 +4173,23 @@ TEST_CASE("A CANVAS answer older than a slot change the session received does no
     REQUIRE(rig.printer->locked([](FakePrinter& p) { return !p.delta_on_canvas.has_value(); }));
     CHECK(starts(*rig.printer).empty());
     CHECK(run.errors() == std::vector<std::string>{remap});
+    rig.finish();
+}
+
+TEST_CASE("A plate type without a known side is refused before the upload", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const std::string plate = GENERATE(as<std::string>{}, "unknown", "");
+    CAPTURE(plate);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig));
+    auto params          = print_params(project(dir.path()));
+    params.task_bed_type = plate;
+    const auto run       = run_job(*rig.agent, params, true);
+    CHECK(run.errors() == std::vector<std::string>{wrong_plate});
+    CHECK(rig.printer->puts == 0);
+    CHECK(starts(*rig.printer).empty());
+    // A file sent without a start needs no side.
+    CHECK(run_job(*rig.agent, params, false).result == BAMBU_NETWORK_SUCCESS);
     rig.finish();
 }

@@ -538,15 +538,19 @@ nlohmann::json mapping_info(std::initializer_list<std::pair<int, std::string>> e
 }
 } // namespace
 
-TEST_CASE("A cool plate prints on side B and every other plate on side A", "[ElegooCC2Print]")
+TEST_CASE("Each known plate type has its side and any other has none", "[ElegooCC2Print]")
 {
     for (const char* cool : {"cool_plate", "textured_cool_plate", "supertack_plate"}) {
         CAPTURE(cool);
         CHECK(Start::plate_side(cool) == "B");
     }
-    for (const char* other : {"eng_plate", "hot_plate", "textured_plate", "unknown", ""}) {
-        CAPTURE(other);
-        CHECK(Start::plate_side(other) == "A");
+    for (const char* hot : {"eng_plate", "hot_plate", "textured_plate"}) {
+        CAPTURE(hot);
+        CHECK(Start::plate_side(hot) == "A");
+    }
+    for (const char* unknown : {"unknown", "", "Cool_Plate"}) {
+        CAPTURE(unknown);
+        CHECK_FALSE(Start::plate_side(unknown));
     }
 }
 
