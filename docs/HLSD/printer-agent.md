@@ -185,8 +185,8 @@ ownership and the broader Orca cloud services are therefore still separate archi
 ## Filament snapshots from pull agents
 
 A pull agent (`FilamentSyncMode::pull`) reads the printer's filament slots when the user synchronizes
-filaments, through `fetch_filament_info()`, instead of receiving them with status pushes. Such an agent
-has no push stream, so `MachineObject::is_info_ready()`, which depends on firmware versions,
+filaments, through `fetch_filament_info()`, instead of receiving them with status pushes. While such an agent
+has no push stream, `MachineObject::is_info_ready()`, which depends on firmware versions,
 push counters and the time of the last push, stays false. After a complete read the agent calls
 `MachineObject::set_filament_snapshot_ready(true)`, and the AMS mapping dialog checks
 `is_filament_info_ready()`, which accepts either the snapshot or a full status. The agent does not
@@ -249,15 +249,19 @@ from the printer preset; an empty one is sent as the printer's default.
 **Flag off.** With `use_printer_agents` off the agent keeps no connection. `fetch_filament_info()` opens a
 short MQTT session that reads the CANVAS slots and closes again within the GUI thread's three-second
 budget; Print and Send go through ElegooLink, and the agent's print entry points return
-`ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
+`ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`. A read that finds the session of a flag just turned off still open closes it and
+fails, as closing may take the whole budget; the next read opens its short session.
 
 **Flag on: one persistent session.** `connect_printer()` starts `ElegooCC2Session`, one connection per
 printer under one client id, `client_id_for(slicer_uuid)`: `orca` and the first six hex digits of the
 installation id, the same across runs (random only when the id has fewer), and the same for the short
 session with the flag off. The printer drops a client whose id connects again, so the CANVAS read for
 the print dialog goes through this session instead of a short one. A connection is announced only after the full status (1002), the CANVAS (2005) and the storage (1048)
-reads settle. Each connection has a generation; queued GUI callbacks and guarded commands check it when
-they run, so work from an earlier connection or a different printer at the same address is dropped. Its request ids never repeat within
+reads settle. Each connection has a generation; the agent's queued GUI callbacks and guarded commands check it when
+they run, so work from an earlier connection or a different printer at the same address is dropped. The check ends where
+the agent hands a message to the application: `GUI_App` queues it once more before `MachineObject` parses it, so a status
+handed over just before a reconnect can still show after it, as for every LAN agent. Such a status is only shown: the
+agent decides on the session's own model. The session's request ids never repeat within
 the process and never are 1, the id of the short session's only request: the reply topic is the same for all of
 them, and an answer to an earlier connection must match no request of the new one. MQTT keepalive pings and an application `PING` every ten seconds keep the registration alive; no `PONG` for
 65 s reconnects. The flag is read only on the GUI thread, and a ten-second check closes the session once it is
@@ -267,14 +271,16 @@ printer and so end the session: the printer stays selected and offline, the sess
 30 s or more, and the existing connection-failure notice shows once per series of refusals, the first after a
 connection or a selection, and not for a refusal the GUI learns of only after a retry got in. Deselecting the
 printer, turning the flag off or closing the application ends the retries. The short session with the flag off
-does not retry. An idle CC2 sends no status deltas while `MachineObject::is_connected()` expires after 30 s, so the
-session repeats the last status every ten seconds while it is alive.
+does not retry. The printer sends status deltas at no guaranteed rate, sparsely while it is idle, and
+`MachineObject::is_connected()` expires after 30 s, so the session repeats the last status every ten seconds while it is
+alive. A repeated status is no newer than the last delta or answer, so it proves nothing to a command or a start.
 
 **Status.** `ElegooCC2Status` merges the full status and the 6000 deltas (objects recursively, arrays
-replaced whole; a gap in the delta ids requests a new full status) and renders the Bambu-shaped
+replaced whole; a gap in the delta ids requests a new full status, see below) and renders the Bambu-shaped
 `push_status` that `MachineObject` parses. The printer clears the job about 70 ms after a print ends,
 so FINISH is latched from the end-of-print frames until the next job, with the finished job's name.
-`start_allowed()` is a whitelist: Idle without a job or with a superseded job ID, Finish, or a stopped print. Every other
+`start_allowed()` is a whitelist: the printer reports status 1 (idle) and shows Idle without a job or with a superseded
+job ID, Finish, or a stopped print. Every other
 state, including a printer still filing an upload (status 11), refuses a start. The status must also be
 `consistent()`: the job's uuid is a string, empty only where neither the status nor the state speaks of a print, and an idle
 printer does not say that it prints or is paused. A state other than the ones seen on a printer ("", "printing",
@@ -302,7 +308,13 @@ that ended with "complete" alone or with status 1 alone. A job may prepare under
 reported together with it is a print that has ended. The printer says "complete" for up to a second into the next
 print, so a full status that repeats it next to a phase reported since ends nothing.
 
-The full status that repairs a gap in the deltas does not say which jobs ran and ended in the gap, nor in which order.
+**Gaps and their repair.** The deltas are numbered, and one whose id does not follow the last one received starts a
+repair: the session reads a full status (1002) and then the CANVAS (2005), which a full status does not carry. A delta
+without a valid id shows no loss before it, so one that changes the job or the CANVAS starts a repair too, and any other
+such delta is ignored. Before the first numbered delta of a connection a loss cannot be seen at all: neither the
+registration nor a full status gives the current number.
+
+The full status that repairs a gap does not say which jobs ran and ended in the gap, nor in which order.
 The deltas received until it comes are therefore kept and followed in their order before it is taken, and so are those
 received before the first full status of a connection. An end among them is that of the job that ran until then, so a
 job that began after it is confirmed until its own end. The deltas that were lost leave some of it open, the uuid
@@ -318,9 +330,11 @@ changes the job (status, sub status, uuid, state, file name) therefore counts fo
 for a full status or a CANVAS answer (2005) requested before a gap was found or before a read already
 answered. The session reads again within the time limit of the overtaken read, so a caller gets either an
 answer that the model has taken or a timeout; only a run's own CANVAS read for its tray is not repeated. While
-a gap in the deltas is being repaired the model may miss a change of job, so no guarded command is sent and no
-Print or Send decides on the status until a full status newer than every such change arrives; the Device tab
-keeps showing the last status meanwhile. When the time limit of the repair passes, the session reconnects. A
+a gap is being repaired the model may miss a change of job, so nothing is decided on it until a full status newer than
+every such change arrives; the Device tab keeps showing the last status meanwhile. A job command given then is refused,
+and one whose own full status read is under way waits and reads again after the repair, within its deadline. A Print or
+Send that needs the status then ends with an error, an upload under way included, and a start is refused until the
+CANVAS read of the repair has ended as well. When the time limit of the repair passes, the session reconnects. A
 full status answer without a valid `machine_status.status` fails the read that asked for it.
 
 **Activities outside a print.** Filament loading (status 3) and unloading (4) from the printer's panel, bed
@@ -395,14 +409,19 @@ before that one. The merged status must confirm the job's run as well (see Statu
 its answer: the printer may keep the uuid of a finished job into the next run, and a pause may be left from the job
 before. Nor is a command sent for an earlier generation, or while a gap is repaired. A refused command is reported
 like one for another job. So is any command while the printer recovers from a power loss (status 15), or in the
-first second of a print, while the full status still says "complete" of the one before. A command's deadline holds
+first second of a print, while the full status still says "complete" of the one before. These checks cannot make a
+command exact: the printer gets it some time after the answer that allowed it, and applies it to the job it runs by
+then. A command's deadline holds
 in the transport too: a request still queued then is dropped, and one only partly written ends the connection, so a
 command reported as unanswered does not leave later. Bytes the operating system has already taken cannot be
 recalled. The same command for the same job is not sent again while it waits for an answer.
 The command is not awaited on the GUI thread; a refusal, a malformed answer or no answer becomes a
 notification the agent raises itself through `GUI_App::push_notification`, since the Bambu command path
-has no channel back for a command that was accepted and then failed. Every other command envelope
-returns `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
+has no channel back for a command that was accepted and then failed. "No answer" says nothing of what the printer did.
+
+Four more envelopes are answered from the session without a request to the printer: `pushing.pushall` with the merged
+status, `info.get_version` with the firmware version of `GET /system/info`, and `pushing.start` and `pushing.stop`, which
+turn the delivery of statuses on and off. Every other command envelope returns `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
 
 **A preset that points elsewhere.** Emptying or changing the host of the selected preset does not end the session. Until
 the preset points at the connected printer again, or a printer is selected, the session only shows its status: job
@@ -415,20 +434,28 @@ host is the preset's, never one the printer reports, and method 1042, which retu
 firmware, is not sent. The URL exists only once the session has confirmed the printer with `GET /system/info` and
 a registration; it stays through the session's own reconnects and a new connection to the same target, and ends
 with the session. A different serial number in a new identity check withdraws the URL immediately. It returns
-when that printer registers and completes the initial reads.
-With the flag off the mode is `none`. The agent opts in to `camera_autoplay()` while it has a URL (see Shared
-opt-ins). The camera serves a few viewers at a time; the preview holds one connection only while it shows.
+when that printer registers and completes the initial reads. The URL is also withheld while the selected preset
+points elsewhere.
+Without a URL the mode is `none`, so with the flag off as well. The agent opts in to `camera_autoplay()` while it has a
+URL (see Shared opt-ins). The camera serves a few viewers at a time; the preview holds one connection only while it
+shows.
+
+**Web interface.** `get_printer_web_url()` returns the ElegooLink panel only for the printer that the edited preset
+points at, as the URL can carry that preset's access code.
 
 **Print and Send.** The job holds the session and the agent's shared state itself, so releasing the agent
-ends the job with an error instead of freeing what it uses. One job runs per printer serial number. Before
+ends the job with an error instead of freeing what it uses. One job runs per printer serial number in this
+application; another Orca, the printer's panel or another client is not held back. Before
 the transfer it checks on the GUI thread that the selected preset still resolves to the connected target. Before
-the first byte it reads the status (a Print needs `start_allowed()`, a Send at least a consistent status, and neither
-operation overwrites the file being printed) and the free storage (1048). The PUT goes to the preset's address over a connection
+the first byte it reads the status and the free storage (1048). A Print needs `start_allowed()`. A Send also goes to a
+printer that prints a file of another name; it is refused over a status that contradicts itself, while a file of the
+same name prints, and in every other state without a job file name (loading filament, filing an upload). The PUT goes to the preset's address over a connection
 of its own, so right before the first 1 MiB chunk `GET /system/info` must report the same model and
 serial number as the session; the local checks are repeated after that request. Every later chunk checks whether a job
 of the same file name runs, which another client may have started since, and ends the upload then. It also ends while the
 session cannot tell: while it repairs a gap in the deltas, over a status that contradicts itself, or over a run whose job
-or file is not known. Nothing else stops it, as the printer may report the upload itself. Chunks are not retried.
+or file is not known. Nothing else stops it, as the printer may report the upload itself. Chunks are not retried. A
+client that starts the file after the check before the last chunk goes unnoticed.
 
 A Print maps the plate type to a side of the CC2's plate, and one that is not among the six Orca knows is refused before
 the upload. After the upload it waits for status 11 to clear and reads the file's details (1046), whose name and size
@@ -446,19 +473,35 @@ same, known type and colour, and the first connected module must be CANVAS 0, th
 queues 1020, its guard requires the generation, the job (an idle printer's empty job included) and
 `start_allowed()` under the state mutex. It also checks the merged CANVAS status there: the used slots of a mapped
 start are unchanged, and a start without a slot map still finds no connected CANVAS. Otherwise the user is asked to
-remap. A start that never reached
-the connection is a refusal. A start that did, without an answer, is never written again: the job polls the status for a new job of its file
-and otherwise reports that the start is unconfirmed. Error 1026 (no bed mesh) allows exactly one more
-start with forced leveling.
+remap. Before the first delta of a connection this guard cannot know of a lost change, and unlike a job command a start
+does not read the status again there: what changed unseen between its reads and 1020 is missed.
+
+A start that never reached the connection is a refusal. A start that did, without an answer, is not written again by that
+job: the job polls the status for a new job of its file and otherwise reports that the start is unconfirmed. Error 1026
+(no bed mesh) is the printer's refusal of the start, so it allows exactly one more, with forced leveling, after every check
+above is made again.
+
+An unconfirmed start is not safe to repeat. The job is over then, and with it the lock on the printer, so the next Print
+is a new operation that nothing ties to the one before; an idle status only says that the first start has not begun yet.
+The agent's message therefore asks the user to check the printer first. `PrintJob` shows it only as additional
+information, under its general "Failed to send the print job. Please try again.", which is written for every agent.
+What narrows the risk is the transport's deadline (see Commands), which holds for 1020 as well: a start that still
+waits in Orca when its time is up is not sent later.
+
+An upload goes to the root of the printer's storage. The agent leaves `supports_upload_directories()` at `false`, as it is
+not known what the firmware does with a directory in the name, so the dialogs refuse a name with a slash. It leaves
+`requires_upload_check()` at `true`: the `verify_job` probe that Print and Send begin with compares the address with the
+preset's and reads `GET /system/info`, with the preset's access code, so it leaves no file on the printer.
 
 `GET /system/info` takes the access code in the query and `PUT /upload` in the `X-Token` header: the
 firmware accepts each the way Elegoo's own clients send it. Uploads follow the shared `Http` redirect
-behaviour, as every other agent's requests do.
+behaviour, as every other agent's requests do, so a redirect answered to the PUT can take the file and the access code to
+another host; the receiver check before the first chunk does not cover that.
 
 **Shared opt-ins.** The Device tab is shared by every printer, so it changes only for an agent that
 asks; with the defaults it behaves as it does for Bambu printers. What the agent knows of itself it
-says through `IPrinterAgent` methods; what depends on the latest status it says through Orca-only keys
-in its status messages.
+says through `IPrinterAgent` methods; what depends on the latest status it says through keys
+in its status messages: those of [Device panel capabilities](#device-panel-capabilities) and Orca-only ones.
 
 - `supports_firmware_update()`, default `true`. `false` hides the Update page's update button,
   release-notes link and beta and new-version marks, and shows the firmware version the printer
@@ -492,7 +535,8 @@ in its status messages.
   stream modes, the ones `MediaPlayCtrl::Stop()` handles locally; an agent that opts in with `rtsp`
   needs that mode added there. The opt-in is remembered for the camera that played, since an agent may
   turn it off together with its URL: when the stream mode leaves the local URL, that URL and a stop by
-  click are forgotten, so the camera coming back plays by itself. Every refresh of the Device tab, before
+  click are forgotten, so the camera coming back plays by itself. After three failed starts in a row the preview waits
+  for a click, or for one of the events above; with `liveview/auto_retry` off it waits after the first. Every refresh of the Device tab, before
   it stops at a printer that connects or is offline, compares the camera's printer with the selected one,
   so selecting another printer, from the Device tab or anywhere else, stops the camera at once.
 - `clears_filament_path_without_tray()`, default `false`. The AMS view clears a filament path only for the
@@ -512,9 +556,11 @@ in its status messages.
 - Stages `ORCA_STAGE_BUSY` and `ORCA_STAGE_PAUSED` in `stg` and `stg_cur`, for a printer that says that it is busy or
   paused but not with what or why. Their numbers are far above Bambu's, and `get_stage_string()` gives them the texts
   "Busy" and "Printing Pause".
-- `orca_chamber_temp_display` status key, default absent. `true` shows the chamber temperature, which
-  otherwise only X1-series printers show. The key is Orca's own because Bambu firmware may send
-  `support_chamber_temp_display`, whose meaning must stay unchanged for Bambu printers.
+- `fetch_filament_info_for_print()`, by default `fetch_filament_info()`. The Print dialog reads the slots it maps from
+  through it, so an agent that checks them before the start can tell that read from every other one (see Print and Send).
+- `support_chamber_temp_display` status key (see Device panel capabilities). The CC2 agent sends it in every status,
+  `true` while the printer reports a chamber temperature and `false` otherwise. It does not send
+  `support_external_spool`, so the AMS view shows the external spool.
 - `orca_fan_speeds_read` status key, default absent. The speed (0–255) of each fan in `fan_gear` byte
   order (part, auxiliary and chamber fan), or `null` for a fan with no reading yet; a read-only card
   shows that speed, or a dash instead of 0% for `null` or for anything but a whole number from 0 to
@@ -533,8 +579,7 @@ in its status messages.
 `MachineObject` keeps a key a message leaves out, so the CC2 agent sends these status keys in every
 status, with `false` or `null` for what has no reading: the first full status of a new connection, a
 reconnect of the same session included, replaces them, while deltas within a connection keep the last
-reading. The device manager also clears them when it resets the printer object for another connection
-or agent.
+reading. `MachineObject::reset()` also clears the Orca-only ones, for another connection or agent.
 
 ## Compatibility constraints
 
@@ -573,3 +618,5 @@ inside the Bambu agent and the Orca agent's v1 sink adapter can be removed as a 
 - [`ElegooCC2Status`](../../src/slic3r/Utils/ElegooCC2Status.hpp) — CC2 status model rendered as `push_status`
 - [`ElegooCC2Start`](../../src/slic3r/Utils/ElegooCC2Start.hpp) and [`ElegooCC2Upload`](../../src/slic3r/Utils/ElegooCC2Upload.hpp)
   — start parameters and slot checks, chunked upload
+- [`PrinterAgentJob`](../../src/slic3r/Utils/PrinterAgentJob.hpp) — vendor-neutral parts of a Print or Send: the plate's
+  G-code, the file name, the AMS mapping and the `verify_job` probe
