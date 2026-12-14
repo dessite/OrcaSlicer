@@ -92,7 +92,10 @@ struct Options
     bool short_session_reply     = false; // the first full status reply follows one to the CANVAS request of a short session
     bool old_reply_on_reconnect  = false; // the second connection first gets the first one's full status reply, showing jobOld
     json first_job, later_job;            // when set, what the first full status and every later one say of the job (job_report)
+    unsigned first_job_replies = 1;       // how many full statuses say first_job
     json delta_before_second_full;        // when set, a delta just before the second full status reply
+    // Just before the replies to these full status reads: a delta of the temperature alone, its id this much above the last one's.
+    std::map<unsigned, int> delta_before_full;
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
     int later_canvas_tray = -1;
@@ -269,6 +272,10 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     }
                     if (seen->full_reads == 2 && !options.delta_before_second_full.is_null())
                         delta(++delta_id, options.delta_before_second_full);
+                    if (const auto step = options.delta_before_full.find(seen->full_reads); step != options.delta_before_full.end()) {
+                        delta_id += step->second;
+                        delta(delta_id, {{"heater_bed", {{"temperature", 35}}}});
+                    }
                     if (!options.answer_full || (options.hold_resync && seen->full_reads > 1))
                         continue;
                     result["heater_bed"] = {{"temperature", 34}};
@@ -295,7 +302,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     }
                     if (options.delta_after_resync && seen->full_reads > 1)
                         result["heater_bed"]["temperature"] = seen->full_reads == 2 ? 35 : 42;
-                    if (const json& job = seen->full_reads == 1 ? options.first_job : options.later_job; !job.is_null())
+                    if (const json& job = seen->full_reads <= options.first_job_replies ? options.first_job : options.later_job;
+                        !job.is_null())
                         result.update(job);
                     break;
                 }
@@ -971,6 +979,40 @@ TEST_CASE("A delta that overtakes a job command's full status has it read again"
     std::vector<json> arrived;
     if (sent)
         arrived.push_back({{"method", 1022}, {"params", params}});
+    CHECK(p.seen->commands() == arrived);
+    p.finish();
+}
+
+TEST_CASE("A job command's full status is read again when deltas may have been lost since it was requested", "[ElegooCC2Session]")
+{
+    const bool runs = GENERATE(false, true); // whether jobA still runs after the lost deltas
+    // Whether a delta comes before the command, the deltas that overtake full statuses, how many full statuses are from before
+    // the lost deltas, and how many the session reads in all.
+    const auto [delta_first, deltas, old_answers, reads] = GENERATE(table<bool, std::map<unsigned, int>, unsigned, unsigned>({
+        // A gap, then a second one while it is repaired: the repair and the command, which has read again, both read again.
+        {true, {{2, 2}, {3, 3}}, 4, 6},
+        {false, {{1, 1}, {2, 2}}, 2, 3}, // a gap after a delta that came before the first full status
+        {false, {{2, 2}}, 2, 3},         // the first delta of the connection, whose id shows no loss
+    }));
+    CAPTURE(reads, deltas.size(), runs);
+    Options o;
+    o.first_job         = job_report(2, 2075, "jobA", "printing");
+    o.later_job         = job_report(2, 2075, runs ? "jobA" : "jobB", "printing");
+    o.first_job_replies = old_answers;
+    o.delta_before_full = deltas;
+    Printer p(o);
+    REQUIRE(p.connected());
+    if (delta_first)
+        (void) p.call(9013).get();
+    auto command = p.session->rpc(1022, json::object(), 1s, Session::Guard{p.session->generation(), "jobA", Clock::now() + 1s});
+    if (runs)
+        CHECK_NOTHROW(command.get());
+    else
+        CHECK_THROWS_AS(command.get(), Session::Stale);
+    CHECK(p.seen->full_reads == reads);
+    std::vector<json> arrived;
+    if (runs)
+        arrived.push_back({{"method", 1022}, {"params", json::object()}});
     CHECK(p.seen->commands() == arrived);
     p.finish();
 }
@@ -1807,6 +1849,21 @@ TEST_CASE("An answer older than a delta gap or than the answer to a later read c
         CHECK(p.session->status_snapshot().job_uuid() == "jobB");
     else
         CHECK(tray_now(p.session->status_snapshot().push_status()) == "1");
+    p.finish();
+}
+
+TEST_CASE("A CANVAS answer older than a gap found while another is repaired is read again", "[ElegooCC2Session]")
+{
+    Options o;
+    o.hold_resync       = true; // the repair of the first gap goes on
+    o.late_canvas       = 2;
+    o.gap_before_late   = true;
+    o.canvas_tray       = 2;
+    o.later_canvas_tray = 1;
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.call(9017).get(); // the first gap
+    CHECK(p.call(2005).get().at("canvas_info").at("active_tray_id") == 1);
     p.finish();
 }
 

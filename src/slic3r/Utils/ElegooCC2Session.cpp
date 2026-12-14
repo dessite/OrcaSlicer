@@ -118,6 +118,7 @@ struct Connection
     std::optional<std::uint64_t> changing_filament; // the status's run a manual load or unload (1150-1166) was reported in
     std::uint64_t last_canvas = 0;                  // the latest CANVAS read whose slots the model took
     std::optional<std::uint64_t> canvas_run;        // the status's run when the latest CANVAS read was sent
+    std::optional<int> last_delta_id;               // of the latest delta received, taken by the model or not
     std::string layer_uuid;
     std::string failure_code = "transport_closed";
     Clock::time_point registration_deadline, last_pong, next_ping, next_heartbeat;
@@ -229,6 +230,18 @@ struct Connection
     {
         if (delta_id) {
             overtake_calls(frame);
+            if (!last_delta_id) {
+                // Nothing shows whether deltas were lost before the first one, so a job command reads the full status again.
+                for (auto& entry : calls)
+                    if (entry.second.command)
+                        entry.second.overtaken = true;
+            } else if (std::int64_t{*last_delta_id} + 1 != *delta_id) {
+                // The lost deltas may have changed anything. The model does not tell while a gap is repaired: its counter
+                // stays at that gap.
+                overtake(1002);
+                overtake(2005);
+            }
+            last_delta_id = delta_id;
             // A delta may overtake the full reply on the other MQTT topic. Leave the counter
             // at the gap so the next delta can detect a change missing from that full status.
             if (!full_received || awaiting_full) {
