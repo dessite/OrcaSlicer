@@ -213,6 +213,20 @@ struct Connection
         }
     }
 
+    // The job commands that waited for the repair of a gap, whose answer overtakes theirs, read the full status again.
+    void reread_for_commands()
+    {
+        for (auto it = calls.begin(); it != calls.end();) {
+            if (!it->second.command || !it->second.overtaken) {
+                ++it;
+                continue;
+            }
+            auto node  = calls.extract(it++);
+            Call& call = node.mapped();
+            request(1002, {}, call.deadline, call.purpose, std::move(call.promise), {}, std::move(call.command));
+        }
+    }
+
     bool reading_canvas() const
     {
         return std::any_of(calls.begin(), calls.end(), [](const auto& entry) { return entry.second.purpose == Purpose::Canvas; });
@@ -319,6 +333,7 @@ struct Connection
                     // A resync after a gap: a CANVAS change may have been in the deltas it lost, and a full status has
                     // no CANVAS info.
                     request(2005, {}, due(), Purpose::Canvas);
+                    reread_for_commands();
                 }
             } else if (call.purpose == Purpose::FullStatus) {
                 fail("full_status_failed");
@@ -377,6 +392,11 @@ struct Connection
             next_heartbeat   = Clock::now() + timings.heartbeat;
         }
         if (call.command) {
+            if (!error && awaiting_full) {
+                // No command goes out while a gap is repaired: it waits, and reads again after the repair.
+                calls.emplace(id, std::move(call));
+                return;
+            }
             // Nothing the session received since it asked for this full status changes the job, or it would be overtaken. What
             // the model knows still counts: the printer may name a job that is over until the next one has its own uuid.
             const JobCommand& command = *call.command;

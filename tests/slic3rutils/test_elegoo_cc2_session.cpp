@@ -95,8 +95,8 @@ struct Options
     unsigned first_job_replies = 1;       // how many full statuses say first_job
     json delta_before_second_full;        // when set, a delta just before the second full status reply
     bool delta_without_id = false;        // that delta has no id; nor has the one of gap_before_late, which names jobB
-    // Just before the replies to these full status reads: a delta of the temperature alone, its id this much above the last one's.
-    std::map<unsigned, int> delta_before_full;
+    // Just before the replies to these full status reads: deltas of the temperature alone, each id this much above the last one's.
+    std::multimap<unsigned, int> delta_before_full;
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
     int later_canvas_tray = -1;
@@ -278,7 +278,7 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         else
                             delta(++delta_id, options.delta_before_second_full);
                     }
-                    if (const auto step = options.delta_before_full.find(seen->full_reads); step != options.delta_before_full.end()) {
+                    for (auto [step, end] = options.delta_before_full.equal_range(seen->full_reads); step != end; ++step) {
                         delta_id += step->second;
                         delta(delta_id, {{"heater_bed", {{"temperature", 35}}}});
                     }
@@ -1029,9 +1029,11 @@ TEST_CASE("A job command's full status is read again when deltas may have been l
     const bool runs = GENERATE(false, true); // whether jobA still runs after the lost deltas
     // Whether a delta comes before the command, the deltas that overtake full statuses, how many full statuses are from before
     // the lost deltas, and how many the session reads in all.
-    const auto [delta_first, deltas, old_answers, reads] = GENERATE(table<bool, std::map<unsigned, int>, unsigned, unsigned>({
+    const auto [delta_first, deltas, old_answers, reads] = GENERATE(table<bool, std::multimap<unsigned, int>, unsigned, unsigned>({
         // A gap, then a second one while it is repaired: the repair and the command, which has read again, both read again.
         {true, {{2, 2}, {3, 3}}, 4, 6},
+        // Both gaps before the first answer: the command, answered before the repair is done, reads once more after it.
+        {true, {{2, 2}, {2, 3}}, 2, 6},
         {false, {{1, 1}, {2, 2}}, 2, 4}, // a gap after a delta that came before the first full status, with its repair
         {false, {{2, 2}}, 2, 3},         // the first delta of the connection, whose id shows no loss
     }));
@@ -1055,6 +1057,28 @@ TEST_CASE("A job command's full status is read again when deltas may have been l
     if (runs)
         arrived.push_back({{"method", 1022}, {"params", json::object()}});
     CHECK(p.seen->commands() == arrived);
+    p.finish();
+}
+
+TEST_CASE("A job command is not sent while a gap is repaired", "[ElegooCC2Session]")
+{
+    const bool expires = GENERATE(true, false); // whether the command's time passes before the repair's, which ends the connection
+    CAPTURE(expires);
+    Options o;
+    o.first_job = o.later_job = job_report(2, 2075, "jobA", "printing");
+    o.delta_before_full       = {{2, 2}, {2, 3}}; // two gaps before the command's first answer: it and the repair read again
+    o.late_full               = 5;                // the repair's second read gets no answer, as no other follows
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.call(9013).get();
+    const Session::Guard guard{p.session->generation(), "jobA", Clock::now() + (expires ? 150ms : 1000ms)};
+    auto command = p.session->rpc(1022, json::object(), 1s, guard);
+    if (expires)
+        CHECK_THROWS_AS(command.get(), Session::Expired);
+    else
+        CHECK_THROWS_AS(command.get(), Session::NotSent);
+    CHECK(p.seen->full_reads == 5);
+    CHECK(p.seen->commands().empty());
     p.finish();
 }
 
