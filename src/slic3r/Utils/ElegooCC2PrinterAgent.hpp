@@ -189,6 +189,8 @@ public:
     FilamentSyncMode get_filament_sync_mode() const override { return FilamentSyncMode::pull; }
     // Runs on the GUI thread and returns within about three seconds.
     bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) override;
+    // Keeps the slots it read for the start check of the job the dialog begins; no other read replaces them.
+    bool fetch_filament_info_for_print(std::string dev_id) override;
     // Runs on the GUI thread: cached serial of the live session for dev_id, or nullopt.
     std::optional<std::string> display_serial(const std::string& dev_id) const override;
     bool supports_firmware_update() const override { return false; }
@@ -204,16 +206,16 @@ public:
     CameraStreamMode get_camera_stream_mode() const override;
     std::string get_camera_url() const override;
     bool camera_autoplay() const override { return !get_camera_url().empty(); }
-    // The CANVAS units of the last filament read at use_printer_agents on that returned true; nullopt after any other
-    // read. Without the application (unit tests) a parsed read counts as that success.
+    // The CANVAS units of the Print dialog's last read when it succeeded at use_printer_agents on; nullopt otherwise.
+    // Without the application (unit tests) a parsed read counts as that success.
     std::optional<std::vector<CanvasUnit>> dialog_canvas() const;
 
 private:
     // State that queued GUI work and session callbacks reach through a weak_ptr, so it outlives neither side.
     struct Shared;
 
-    // The flag-true filament read: CANVAS (2005) through the persistent session.
-    bool fetch_from_session(const std::string& dev_id);
+    // The flag-true filament read: CANVAS (2005) through the persistent session. for_print keeps it as the dialog's.
+    bool fetch_from_session(const std::string& dev_id, bool for_print);
 
     const std::shared_ptr<Shared> m_shared;
 

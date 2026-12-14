@@ -650,9 +650,15 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     std::uint64_t attempt = 0;
     std::shared_ptr<ElegooCC2Session> session;
     bool pushing = true;
-    // The CANVAS units of the last filament read at use_printer_agents on that returned true: what the print dialog
-    // mapped from. A Print takes it when it begins.
-    std::optional<std::vector<CanvasUnit>> dialog_canvas;
+    // The CANVAS units of the Print dialog's last read, which its mapping is made from, with the connection they came over.
+    // A Print takes them when it begins, and only over that connection: another one may be to another printer.
+    struct DialogCanvas
+    {
+        std::uint64_t attempt    = 0;
+        std::uint64_t generation = 0;
+        std::vector<CanvasUnit> units;
+    };
+    std::optional<DialogCanvas> dialog_canvas;
     std::set<CommandKey> commands_in_flight;
     std::vector<std::future<void>> commands;
     std::condition_variable timer_wake;
@@ -1058,16 +1064,20 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         std::string device;
         Target printer;
         // The CANVAS read the print dialog mapped from, as the job begins.
-        std::optional<std::vector<CanvasUnit>> dialog;
+        std::optional<DialogCanvas> read;
         bool mode = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             live    = session;
             device  = dev_id;
             printer = target;
-            dialog  = dialog_canvas;
-            mode    = session_mode;
+            if (dialog_canvas && dialog_canvas->attempt == attempt)
+                read = dialog_canvas;
+            mode = session_mode;
         }
+        const std::uint64_t gen = live ? live->generation() : 0;
+        const auto dialog       = read && read->generation == gen ? std::optional<std::vector<CanvasUnit>>(std::move(read->units)) :
+                                                                    std::nullopt;
         // Outside session mode (use_printer_agents off) the agent answers as in PR-1.
         if (!mode)
             return ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED;
@@ -1077,7 +1087,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             if (verify_only)
                 verify(params, device, printer);
             else
-                transfer(live, params, device, printer, update_fn, [&] { return cancel_fn && cancel_fn(); }, dialog, start);
+                transfer(live, gen, params, device, printer, update_fn, [&] { return cancel_fn && cancel_fn(); }, dialog, start);
             BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 " << job << " succeeded";
             return BAMBU_NETWORK_SUCCESS;
         } catch (const JobCancelled&) {
@@ -1195,6 +1205,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     }
 
     void transfer(const std::shared_ptr<ElegooCC2Session>& live,
+                  std::uint64_t gen,
                   const PrintParams& params,
                   const std::string& device,
                   const Target& printer,
@@ -1203,8 +1214,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                   const std::optional<std::vector<CanvasUnit>>& dialog,
                   bool start)
     {
-        const std::uint64_t gen = live ? live->generation() : 0;
-        const std::string sn    = live ? live->sn() : std::string();
+        const std::string sn = live ? live->sn() : std::string();
         if (gen == 0 || sn.empty() || params.dev_id != device)
             throw JobFailed{not_connected()};
         const auto selected = resolve(device);
@@ -1218,6 +1228,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         // The wrong side of the plate could ruin the print or the plate, so none is guessed.
         if (start && !ElegooCC2Start::plate_side(params.task_bed_type))
             throw JobFailed{_u8L("The selected bed type does not match the file. Please confirm before starting the print.")};
+        // The start could not tell whether the mapped slots still hold what the dialog showed.
+        if (start && params.task_use_ams && !dialog)
+            throw JobFailed{slots_changed()};
 
         std::optional<PrinterAgentJob::TempFile> gcode;
         switch (PrinterAgentJob::extract_plate_gcode(params.filename, params.plate_index, gcode)) {
@@ -1412,11 +1425,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         case ElegooCC2Start::MapError::BadFile: throw JobFailed{unreadable_filaments()};
         case ElegooCC2Start::MapError::NeedsRemap: throw JobFailed{slots_changed()};
         }
-        // The dialog's own mapping info proves which read it mapped from, even when another read replaced that one
-        // before the job began. It names no type, so a tray whose type alone changed in between, with an unchanged
-        // colour, passes. While the modal dialog is open only one other read can run: the Calibration tab's timer,
-        // when the dialog was opened over that tab and the user picks another printer in it, which the dialog
-        // re-reads too. Pull agents read on request only and the main window is disabled under the dialog.
+        // The dialog's own mapping info proves that it mapped from the read kept for it.
         // The start names CANVAS 0, so the module the read shows must be that one.
         if (plan.use_canvas && (!dialog || !ElegooCC2Start::connected_canvas_is_zero(*canvas_answer) ||
                                 !ElegooCC2Start::mapped_from(plan, params.ams_mapping_info, *dialog) ||
@@ -1537,7 +1546,7 @@ std::optional<std::string> ElegooCC2PrinterAgent::job_command(const std::string&
 std::optional<std::vector<ElegooCC2PrinterAgent::CanvasUnit>> ElegooCC2PrinterAgent::dialog_canvas() const
 {
     std::lock_guard<std::mutex> lock(m_shared->mutex);
-    return m_shared->dialog_canvas;
+    return m_shared->dialog_canvas ? std::optional<std::vector<CanvasUnit>>(m_shared->dialog_canvas->units) : std::nullopt;
 }
 
 std::string ElegooCC2PrinterAgent::client_id_for(const std::string& install_id)
@@ -1772,16 +1781,18 @@ int ElegooCC2PrinterAgent::set_queue_on_main_fn(QueueOnMainFn fn)
     return BAMBU_NETWORK_SUCCESS;
 }
 
-bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
+bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool for_print)
 {
     // One budget for the whole read, so the GUI thread waits at most this long.
     const auto deadline = Clock::now() + std::chrono::seconds(3);
     std::shared_ptr<ElegooCC2Session> live;
     std::string session_dev_id;
+    Shared::DialogCanvas read;
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
         live           = m_shared->session;
         session_dev_id = m_shared->dev_id;
+        read.attempt   = m_shared->attempt;
     }
     // A short session with the same client id would make the printer drop the persistent one, and the persistent one
     // belongs to its own printer only.
@@ -1792,7 +1803,8 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
     if (error == Error::None && !live->ready())
         error = Error::ConnectFailed;
     if (error == Error::None) {
-        auto answer = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
+        read.generation = live->generation();
+        auto answer     = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
         if (answer.wait_until(deadline) != std::future_status::ready) {
             error = Error::Timeout;
         } else {
@@ -1825,8 +1837,11 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
         }
     }
     if (error == Error::None) {
-        std::lock_guard<std::mutex> lock(m_shared->mutex);
-        m_shared->dialog_canvas = std::move(units);
+        if (for_print) {
+            read.units = std::move(units);
+            std::lock_guard<std::mutex> lock(m_shared->mutex);
+            m_shared->dialog_canvas = std::move(read);
+        }
         return true;
     }
     BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 filament sync through the session failed: " << error_name(error);
@@ -1835,14 +1850,19 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
     return false;
 }
 
-bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode /*sync_mode*/)
+bool ElegooCC2PrinterAgent::fetch_filament_info_for_print(std::string dev_id)
 {
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
         m_shared->dialog_canvas.reset();
     }
+    return m_shared->read_flag() ? fetch_from_session(dev_id, true) : fetch_filament_info(std::move(dev_id));
+}
+
+bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode /*sync_mode*/)
+{
     if (m_shared->read_flag())
-        return fetch_from_session(dev_id);
+        return fetch_from_session(dev_id, false);
     // use_printer_agents is off: commands answer as in PR-1 from now on. If it was just turned off, the short session below
     // must not overlap the persistent one with the same client id, and closing that may take the GUI thread's budget, so
     // this read fails and the next one takes the PR-1 path. With nothing open the PR-1 read runs at once.

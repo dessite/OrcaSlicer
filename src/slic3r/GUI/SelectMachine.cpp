@@ -4812,7 +4812,7 @@ void SelectMachineDialog::update_show_status(MachineObject* obj_)
         m_pull_filament_pending = false;
         if (agent->get_filament_sync_mode() == FilamentSyncMode::pull) {
             wxBusyCursor busy;
-            if (agent->fetch_filament_info(obj_->get_dev_id())) {
+            if (agent->fetch_filament_info_for_print(obj_->get_dev_id())) {
                 m_ams_mapping_result.clear();
                 m_check_flag = false;
             }

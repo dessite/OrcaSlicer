@@ -112,6 +112,8 @@ public:
 
     bool reports_speed_percent() const override { return speed_percent && OrcaPrinterAgent::reports_speed_percent(); }
 
+    bool fetch_filament_info(std::string, FilamentSyncMode) override { return ++fetches > 0; }
+
     bool binds_job_commands() const override { return binds_jobs || OrcaPrinterAgent::binds_job_commands(); }
 
     int connect_printer(const PrinterConnectionParams& params) override
@@ -136,6 +138,7 @@ public:
     bool speed_percent = true; // false stands in for an agent that opts out, such as the CC2
     bool binds_jobs = false; // true stands in for an agent that opts in, such as the CC2
     int selections{0};
+    int fetches{0};
 
 private:
     AgentInfo m_info;
@@ -1167,6 +1170,13 @@ TEST_CASE("The speed of a printer that reports no percent is its mode, or a dash
     const auto [level, text] = GENERATE(table<int, std::string>({{1, "Silent"}, {2, "Standard"}, {3, "Sport"}, {4, "Ludicrous"}, {0, "-"}, {5, "-"}}));
     CAPTURE(level);
     CHECK(label(&agent, level) == text);
+}
+
+TEST_CASE("The Print dialog's filament read is the ordinary read unless an agent keeps it", "[DeviceManager]")
+{
+    TestPrinterAgent agent("integration-agent");
+    CHECK(agent.fetch_filament_info_for_print("printer"));
+    CHECK(agent.fetches == 1);
 }
 
 TEST_CASE("A stage for a printer that names no reason has a text of its own", "[DeviceManager]")

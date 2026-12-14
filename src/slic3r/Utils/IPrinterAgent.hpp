@@ -10,6 +10,7 @@
 #define ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED -7010 // no translation exists for this command
 #define ORCA_NETWORK_ERR_CAP_NOT_AVAILABLE -7020 // a translation exists; this printer lacks the capability
 #include <string>
+#include <utility>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -461,6 +462,12 @@ public:
      * Populates the MachineObject's DevFilaSystem with fetched filament data.
      */
     virtual bool fetch_filament_info(std::string dev_id, FilamentSyncMode sync_mode = FilamentSyncMode::pull) { return false; }
+
+    /**
+     * The same read for the Print dialog, which maps the job's filaments from it. An agent that checks before the start
+     * that the slots still hold what the dialog showed keeps this read for the job, apart from every other one.
+     */
+    virtual bool fetch_filament_info_for_print(std::string dev_id) { return fetch_filament_info(std::move(dev_id)); }
 
     /**
      * Translate one filament id across the printer boundary.

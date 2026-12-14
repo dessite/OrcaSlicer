@@ -1087,6 +1087,9 @@ bool NetworkAgent::fetch_filament_info(std::string dev_id, FilamentSyncMode sync
     return false;
 }
 
+bool NetworkAgent::fetch_filament_info_for_print(std::string dev_id)
+{ return m_printer_agent && m_printer_agent->fetch_filament_info_for_print(std::move(dev_id)); }
+
 std::string NetworkAgent::to_orca_filament_id(const std::string& printer_filament_id) const
 {
     if (m_printer_agent)

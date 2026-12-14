@@ -2015,7 +2015,7 @@ TEST_CASE("At flag true the CANVAS read goes through the session", "[ElegooCC2Pr
     const auto reads = rig.printer->count(2005);
 
     // No application here, so there is no machine to apply the slots to: the parsed read is the success.
-    CHECK(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     CHECK(rig.printer->count(2005) == reads + 1);
     CHECK(rig.printer->connections == 1);
     const auto canvas = rig.agent->dialog_canvas();
@@ -2031,12 +2031,12 @@ TEST_CASE("A CANVAS read without a live session fails at once and forgets the pr
     AgentRig rig;
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
-    CHECK(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     REQUIRE(rig.agent->dialog_canvas());
 
     rig.finish();
     const auto start = Clock::now();
-    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK_FALSE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     CHECK(Clock::now() - start < 100ms);
     CHECK_FALSE(rig.agent->dialog_canvas());
     CHECK(rig.printer->connections == 1);
@@ -2322,7 +2322,7 @@ TEST_CASE("Commands and CANVAS reads for another printer are refused", "[ElegooC
     const auto reads = rig.printer->count(2005);
 
     CHECK(rig.send(nlohmann::json{{"print", {{"command", "stop"}, {"param", ""}}}}, "other-cc2") == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
-    CHECK_FALSE(rig.agent->fetch_filament_info("other-cc2"));
+    CHECK_FALSE(rig.agent->fetch_filament_info_for_print("other-cc2"));
     rig.settle();
 
     CHECK(rig.printer->count(1022) == 0);
@@ -2400,12 +2400,12 @@ TEST_CASE("Turning the flag off then syncing filaments only closes the session i
     AgentRig rig; // the ten-second check does not run during the test
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
-    REQUIRE(rig.agent->fetch_filament_info(agent_dev_id));
+    REQUIRE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     REQUIRE(rig.agent->dialog_canvas());
 
     *rig.flag = false;
     LogCapture log;
-    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK_FALSE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     CHECK(until([&] { return rig.printer->closed == 1; }, 500ms));
     CHECK(rig.printer->connections == 1);
     CHECK_FALSE(rig.agent->dialog_canvas());
@@ -2413,7 +2413,7 @@ TEST_CASE("Turning the flag off then syncing filaments only closes the session i
 
     // The next read takes the PR-1 path, which has no preset to read here. That it opens the short session is verified
     // in the application check, where a CC2 preset exists.
-    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK_FALSE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     CHECK(log.count("session closed before the filament read") == 1);
     CHECK(rig.send(rig.job_command("pause")) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
     rig.finish();
@@ -2543,7 +2543,7 @@ TEST_CASE("A failed CANVAS read after a filament change keeps the dialog snapsho
     AgentRig rig;
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
-    REQUIRE(rig.agent->fetch_filament_info(agent_dev_id));
+    REQUIRE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     const auto reads = rig.printer->count(2005);
 
     rig.printer->refuse_canvas = true;
@@ -2709,7 +2709,7 @@ JobRun run_job(ElegooCC2PrinterAgent& agent, const Slic3r::PrintParams& params, 
 
 // An agent connected to the printer, after the print dialog read its CANVAS.
 bool dialog_ready(AgentRig& rig)
-{ return rig.connect() && rig.connected() && rig.agent->fetch_filament_info(agent_dev_id); }
+{ return rig.connect() && rig.connected() && rig.agent->fetch_filament_info_for_print(agent_dev_id); }
 
 std::vector<nlohmann::json> starts(FakePrinter& printer)
 { return printer.locked([](FakePrinter& p) { return p.starts; }); }
@@ -4227,7 +4227,7 @@ TEST_CASE("The slots and the camera of a printer the preset no longer points at 
         rig.tokens.clear();
     else
         rig.target_port = "1";
-    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK_FALSE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     CHECK_FALSE(rig.agent->dialog_canvas());
     CHECK(rig.printer->count(2005) == reads);
     CHECK(rig.agent->get_camera_url().empty());
@@ -4236,8 +4236,56 @@ TEST_CASE("The slots and the camera of a printer the preset no longer points at 
 
     rig.tokens = {"another access code"}; // the same printer
     rig.target_port.reset();
-    CHECK(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     CHECK_FALSE(rig.agent->get_camera_url().empty());
+    rig.finish();
+}
+
+TEST_CASE("A start checks the slots its dialog read, whatever was read later", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const bool changed = GENERATE(true, false);
+    CAPTURE(changed);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer());
+    REQUIRE(dialog_ready(rig)); // the dialog maps black PLA in tray 0
+    if (changed) {
+        // Its type alone changes, which the mapping the dialog hands the job does not name; another reader sees it first.
+        rig.printer->locked(
+            [](FakePrinter& p) { return p.canvas["canvas_info"]["canvas_list"][0]["tray_list"][0]["filament_type"] = "PETG"; });
+        REQUIRE(rig.agent->fetch_filament_info(agent_dev_id));
+    } else {
+        // Nor does another reader's failure take the dialog's read away.
+        rig.printer->refuse_canvas = true;
+        REQUIRE_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+        rig.printer->refuse_canvas = false;
+    }
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == (changed ? std::vector<std::string>{remap} : std::vector<std::string>{}));
+    CHECK(starts(*rig.printer).size() == (changed ? 0 : 1));
+    rig.finish();
+}
+
+TEST_CASE("Slots the dialog read over an earlier connection are refused before the upload",
+          "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+{
+    const bool by_session = GENERATE(true, false);
+    CAPTURE(by_session);
+    ScopedTemporaryDir dir("cc2-print");
+    AgentRig rig(idle_printer(), 2);
+    REQUIRE(dialog_ready(rig));
+    if (by_session)
+        rig.printer->drop = true;
+    else
+        REQUIRE(rig.connect());
+    const auto shown = rig.messages.size();
+    REQUIRE(rig.pump([&] { return rig.printer->connections == 2 && rig.messages.size() > shown && !rig.session_down(); }));
+    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
+    CHECK(run.errors() == std::vector<std::string>{remap});
+    CHECK(rig.printer->puts == 0);
+
+    // The dialog maps again over the new connection.
+    REQUIRE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
+    CHECK(run_job(*rig.agent, print_params(project(dir.path())), true).result == BAMBU_NETWORK_SUCCESS);
     rig.finish();
 }
 
