@@ -664,7 +664,8 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
         if (const std::optional<int> percent = int_at(m_status, {"machine_status", "progress"}))
             p["mc_percent"] = *percent;
         if (const std::optional<int> seconds = int_at(m_status, {"print_status", "remaining_time_sec"}); seconds && *seconds >= 0)
-            p["mc_remaining_time"] = *seconds / 60 + (*seconds % 60 != 0 ? 1 : 0);
+            // MachineObject computes the seconds from these minutes as an int.
+            p["mc_remaining_time"] = std::min(*seconds / 60 + (*seconds % 60 != 0 ? 1 : 0), std::numeric_limits<int>::max() / 60);
         if (const std::optional<int> layer = int_at(m_status, {"print_status", "current_layer"}))
             p["layer_num"] = *layer;
     }

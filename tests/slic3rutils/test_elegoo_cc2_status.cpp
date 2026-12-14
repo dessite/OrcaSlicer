@@ -865,7 +865,8 @@ TEST_CASE("A remaining time is whole minutes rounded up and never negative", "[E
         {json(61), json(2)},
         {json(60), json(1)},
         {json(0), json(0)},
-        {json(std::numeric_limits<int>::max()), json(std::numeric_limits<int>::max() / 60 + 1)},
+        // MachineObject computes the seconds from the minutes as an int.
+        {json(std::numeric_limits<int>::max()), json(std::numeric_limits<int>::max() / 60)},
         {json(-120), json()},
         {json(1e12), json()},
         {json(90.5), json()},
