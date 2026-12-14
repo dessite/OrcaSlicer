@@ -287,10 +287,15 @@ printer does not say that it prints or is paused. A state other than the ones se
 "paused", "complete") confirms nothing, nor does "complete" from a printer that still prints. The end of the job before (2503, 2504, 2077,
 status 14, "complete") neither allows a start nor shows as FINISH once the printer names another job, until that job runs or reports its own end. A job's file name counts only
 once a frame reports it for the current run, even when the previous run kept the same job ID. `MachineObject` keeps
-what a message leaves out, so every status says the job's name and ID, empty while there is none: neither a job whose
+what a message leaves out, so every status says a name and the job's ID, empty while there is none: neither a job whose
 name has not arrived nor a new connection shows the job before. Only a failed print whose job the printer has cleared
 leaves the name out, and so keeps it. The remaining minutes are capped where `MachineObject` computes the seconds from
 them as an `int`.
+
+The name shown is not always the name a decision rests on. An idle printer without a job may still name a file, and the
+status passes that name on to the Device tab. `job_filename()`, which Print and Send compare with, gives only the name
+reported for the job the printer names by its uuid, and nothing while there is none. Pause, resume and stop compare the
+job's uuid and no name.
 
 The printer says why it paused only in an exception code, which can come seconds after the pause, and some codes only
 tell the user what to check. Until a code names a cause that a Bambu stage has, the stage is Orca's own "paused"
@@ -447,9 +452,11 @@ points at, as the URL can carry that preset's access code.
 ends the job with an error instead of freeing what it uses. One job runs per printer serial number in this
 application; another Orca, the printer's panel or another client is not held back. Before
 the transfer it checks on the GUI thread that the selected preset still resolves to the connected target. Before
-the first byte it reads the status and the free storage (1048). A Print needs `start_allowed()`. A Send also goes to a
-printer that prints a file of another name; it is refused over a status that contradicts itself, while a file of the
-same name prints, and in every other state without a job file name (loading filament, filing an upload). The PUT goes to the preset's address over a connection
+the first byte it reads the status and the free storage (1048). Both go ahead where
+`start_allowed()` holds, an idle printer without a job included. Where it does not, a Print is refused, while a Send
+still goes to a printer whose status is consistent and names a job with a file of another name, such as one that prints
+it. So a Send is refused over a status that contradicts itself, over a job with a file of the same name, and where no job
+file is known, as while the printer loads filament or files an upload. The PUT goes to the preset's address over a connection
 of its own, so right before the first 1 MiB chunk `GET /system/info` must report the same model and
 serial number as the session; the local checks are repeated after that request. Every later chunk checks whether a job
 of the same file name runs, which another client may have started since, and ends the upload then. It also ends while the
