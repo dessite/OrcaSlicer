@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <optional>
 #include <set>
 #include <string>
@@ -38,6 +40,8 @@ std::optional<std::string> rgba(const std::string& colour)
     return hex;
 }
 
+constexpr const char* FILE_KEYS[] = {"filename", "size", "create_time"};
+
 bool in_canvas(int tray) { return tray >= 0 && tray <= 3; }
 
 std::optional<int> non_negative(const nlohmann::json& object, const char* key)
@@ -61,6 +65,20 @@ std::optional<std::vector<int>> file_filaments(const nlohmann::json& color_map)
         filaments.push_back(*t);
     }
     return filaments;
+}
+
+bool is_uploaded(const nlohmann::json& details, const std::string& filename, std::uintmax_t size)
+{
+    const auto name  = details.find("filename");
+    const auto bytes = details.find("size");
+    return (name == details.end() || *name == filename) && (bytes == details.end() || *bytes == size);
+}
+
+bool same_file(const nlohmann::json& before, const nlohmann::json& after)
+{
+    return std::all_of(std::begin(FILE_KEYS), std::end(FILE_KEYS), [&](const char* key) {
+        return before.value(key, nlohmann::json()) == after.value(key, nlohmann::json());
+    });
 }
 
 std::optional<std::string> plate_side(const std::string& task_bed_type)

@@ -554,6 +554,27 @@ TEST_CASE("Each known plate type has its side and any other has none", "[ElegooC
     }
 }
 
+TEST_CASE("File details are of the uploaded file unless the name or size they report differs", "[ElegooCC2Print]")
+{
+    using nlohmann::json;
+    CHECK(Start::is_uploaded({{"filename", "a.gcode"}, {"size", 64}}, "a.gcode", 64));
+    CHECK(Start::is_uploaded(json::object(), "a.gcode", 64));
+    CHECK_FALSE(Start::is_uploaded({{"filename", "b.gcode"}, {"size", 64}}, "a.gcode", 64));
+    CHECK_FALSE(Start::is_uploaded({{"filename", "a.gcode"}, {"size", 65}}, "a.gcode", 64));
+    CHECK_FALSE(Start::is_uploaded({{"filename", "a.gcode"}, {"size", "64"}}, "a.gcode", 64));
+
+    const json file = {{"filename", "a.gcode"}, {"size", 64}, {"create_time", 5}, {"last_print_time", 0}};
+    json later      = file;
+    later["last_print_time"] = 9;
+    CHECK(Start::same_file(file, later));
+    const std::string key = GENERATE(as<std::string>{}, "filename", "size", "create_time");
+    CAPTURE(key);
+    later[key] = 7;
+    CHECK_FALSE(Start::same_file(file, later));
+    later.erase(key);
+    CHECK_FALSE(Start::same_file(file, later));
+}
+
 TEST_CASE("Leveling maps to printer_check and never forces", "[ElegooCC2Print]")
 {
     const bool leveling  = GENERATE(true, false);

@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -30,6 +31,13 @@ enum class MapError { None, BadFile, NeedsRemap };
 // The filament indices t of the printer's filament list of a file (color_map of 1046), in order; nullopt when the list
 // is empty, malformed or repeats a filament.
 std::optional<std::vector<int>> file_filaments(const nlohmann::json& color_map);
+
+// Whether the file details (1046) are those of a file uploaded with this name and size; a detail the printer leaves out
+// tells nothing against it.
+bool is_uploaded(const nlohmann::json& details, const std::string& filename, std::uintmax_t size);
+
+// Whether two reads of the file details (1046) are of one file: the same name, size and time it was stored.
+bool same_file(const nlohmann::json& before, const nlohmann::json& after);
 
 // color_map from the file details (1046), canvas from a fresh CANVAS read (2005; nullopt when the printer has no CANVAS
 // connected), task_use_ams and the parsed ams_mapping from the print dialog. BadFile: the printer's filament list of the
