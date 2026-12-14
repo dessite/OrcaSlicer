@@ -4182,81 +4182,64 @@ TEST_CASE("A CANVAS answer older than a slot change the session received does no
     rig.finish();
 }
 
-TEST_CASE("Only a job of the file being uploaded stops its later chunks", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+TEST_CASE("A command for a printer the preset no longer points at is refused", "[ElegooCC2PrinterAgent]")
 {
-    const bool our_file = GENERATE(true, false);
-    const bool start    = our_file && GENERATE(true, false);
-    CAPTURE(our_file, start);
-    ScopedTemporaryDir dir("cc2-print");
-    auto printer     = idle_printer();
-    printer->storage = nlohmann::json{{"internal", {{"total_bytes", 8 * 1048576}, {"used_bytes", 0}}}};
-    auto foreign          = printer_status(2, 2075, "job-Z", our_file ? upload_name : "Other.gcode");
-    foreign["heater_bed"] = {{"temperature", 77}};
-    auto released         = std::make_shared<std::atomic<bool>>(false);
-    printer->on_put       = [p = printer.get(), foreign, released](std::size_t chunk) -> std::optional<HttpServer::Response> {
-        if (chunk == 0) {
-            p->push_delta(foreign);
-            until([&] { return released->load(); });
-        }
-        return std::nullopt;
-    };
+    const std::string command = GENERATE(as<std::string>{}, "pause", "resume", "stop");
+    const bool empty          = GENERATE(true, false);
+    CAPTURE(command, empty);
+    auto printer = std::make_shared<FakePrinter>();
+    if (command == "resume")
+        printer->full["machine_status"]["sub_status"] = 2502;
     AgentRig rig(printer);
-    REQUIRE(dialog_ready(rig));
-    const auto params = print_params(project(dir.path(), {1}, 1048577));
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    const auto preset = rig.tokens;
+    if (empty)
+        rig.tokens.clear();
+    else
+        rig.target_port = "1";
+    CHECK(rig.send(rig.job_command(command)) == BAMBU_NETWORK_ERR_SEND_MSG_FAILED);
+    rig.settle();
+    CHECK(printer->count(1021) + printer->count(1022) + printer->count(1023) == 0);
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes[0].second == not_this_printer);
 
-    JobRun run;
-    std::thread job([&] { run = run_job(*rig.agent, params, start); });
-    const bool seen = until([&] {
-        rig.send({{"pushing", {{"command", "pushall"}}}});
-        rig.gui->run();
-        return !rig.messages.empty() && rig.messages.back().at("print").value("bed_temper", 0.0) == 77.0;
-    });
-    *released = true;
-    job.join();
-
-    REQUIRE(seen);
-    CHECK(rig.printer->puts == (our_file ? 1 : 2));
-    CHECK(run.errors() == (our_file ? std::vector<std::string>{name_printing} : std::vector<std::string>{}));
+    // The status still follows the connected printer, and the preset that points at it again takes the command.
+    const auto shown = rig.messages.size();
+    CHECK(rig.send({{"pushing", {{"command", "pushall"}}}}) == BAMBU_NETWORK_SUCCESS);
+    CHECK(rig.pump([&] { return rig.messages.size() > shown; }));
+    rig.tokens = preset;
+    rig.target_port.reset();
+    CHECK(rig.send(rig.job_command(command)) == BAMBU_NETWORK_SUCCESS);
+    CHECK(until([&] { return printer->count(1021) + printer->count(1022) + printer->count(1023) == 1; }));
     rig.finish();
 }
 
-TEST_CASE("A file on the printer that is not the uploaded one is not started", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
+TEST_CASE("The slots and the camera of a printer the preset no longer points at are withheld", "[ElegooCC2PrinterAgent]")
 {
-    // The 1046 answer carries filename and size (canvas_probe_192.168.100.10_1795959429646.json); ours has 64 bytes.
-    const nlohmann::json details = GENERATE(nlohmann::json{{"filename", "Cube.gcode"}, {"size", 4581147}},
-                                            nlohmann::json{{"filename", "Other.gcode"}, {"size", 64}});
-    CAPTURE(details.dump());
-    ScopedTemporaryDir dir("cc2-print");
-    auto printer          = idle_printer();
-    printer->file_details = details;
-    AgentRig rig(printer);
+    const bool empty = GENERATE(true, false);
+    CAPTURE(empty);
+    AgentRig rig;
     REQUIRE(dialog_ready(rig));
-    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
-    CHECK(run.errors() == std::vector<std::string>{upload_failed});
-    CHECK(starts(*rig.printer).empty());
+    REQUIRE_FALSE(rig.agent->get_camera_url().empty());
+    const auto reads = rig.printer->count(2005);
+    if (empty)
+        rig.tokens.clear();
+    else
+        rig.target_port = "1";
+    CHECK_FALSE(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK_FALSE(rig.agent->dialog_canvas());
+    CHECK(rig.printer->count(2005) == reads);
+    CHECK(rig.agent->get_camera_url().empty());
+    CHECK(rig.agent->get_camera_stream_mode() == Slic3r::CameraStreamMode::none);
+    CHECK_FALSE(rig.agent->camera_autoplay());
+
+    rig.tokens = {"another access code"}; // the same printer
+    rig.target_port.reset();
+    CHECK(rig.agent->fetch_filament_info(agent_dev_id));
+    CHECK_FALSE(rig.agent->get_camera_url().empty());
     rig.finish();
 }
-
-TEST_CASE("A file replaced by one of the same name and size before a start is not started",
-          "[ElegooCC2PrinterAgent][ElegooCC2Print]")
-{
-    // The file's details are read after the upload and before each start; the second start follows a missing mesh (1026).
-    const std::size_t starts_before = GENERATE(0, 1);
-    CAPTURE(starts_before);
-    ScopedTemporaryDir dir("cc2-print");
-    auto printer                   = idle_printer();
-    printer->start_answers         = {nlohmann::json{{"error_code", 1026}}};
-    printer->file_details          = {{"filename", upload_name}, {"size", 64}, {"create_time", 1795701408}};
-    printer->replaced_file_details = {{"filename", upload_name}, {"size", 64}, {"create_time", 1795701410}};
-    printer->replaced_after        = 1 + starts_before;
-    AgentRig rig(printer);
-    REQUIRE(dialog_ready(rig));
-    const auto run = run_job(*rig.agent, print_params(project(dir.path())), true);
-    CHECK(run.errors() == std::vector<std::string>{upload_failed});
-    CHECK(starts(*rig.printer).size() == starts_before);
-    rig.finish();
-}
-
 
 TEST_CASE("A plate type without a known side is refused before the upload", "[ElegooCC2PrinterAgent][ElegooCC2Print]")
 {

@@ -697,6 +697,22 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         return live && live->generation() == gen ? live : nullptr;
     }
 
+    // GUI thread. The selected preset still points at the printer of the session. Emptying or changing its host does not end
+    // the session, so until the user selects the printer again only its status is shown: no job command is sent, and its
+    // slots and camera are withheld. An access code changed alone names no other printer.
+    bool target_selected()
+    {
+        std::string device;
+        Target connected;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            device    = dev_id;
+            connected = target;
+        }
+        const auto selected = resolve(device);
+        return selected && selected->host == connected.host && selected->http_port == connected.http_port;
+    }
+
     // Takes the session out of reach of every callback; the caller shuts it down outside the mutex.
     std::shared_ptr<ElegooCC2Session> release()
     {
@@ -846,7 +862,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     }
 
     // GUI thread. A CANVAS read the session made on its own (after a reconnect or a filament change) updates the slots;
-    // a failed one (null) withdraws their readiness.
+    // a failed one (null), or one of a printer the preset no longer points at, withdraws their readiness.
     void canvas(std::uint64_t id, std::uint64_t gen, const nlohmann::json& result)
     {
         if (!current(id, gen))
@@ -865,7 +881,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         // The filament presets are needed only to apply valid slots; a failed read withdraws the readiness without them.
         try {
             std::vector<CanvasUnit> units;
-            if (app->preset_bundle && parse_canvas_info(result, units) == Error::None) {
+            if (target_selected() && app->preset_bundle && parse_canvas_info(result, units) == Error::None) {
                 apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
                 return;
             }
@@ -1623,6 +1639,9 @@ int ElegooCC2PrinterAgent::send_message_to_printer(std::string dev_id, std::stri
             if (auto self = weak.lock())
                 self->deliver(id, gen, version, true);
         });
+    } else if (!m_shared->target_selected()) {
+        m_shared->notify(find_machine(running_app(), dev_id), Shared::wrong_printer());
+        return BAMBU_NETWORK_ERR_SEND_MSG_FAILED;
     } else {
         m_shared->job_command(live, id, gen, *command, envelope_job_id(json_str));
     }
@@ -1654,7 +1673,8 @@ CameraStreamMode ElegooCC2PrinterAgent::get_camera_stream_mode() const
 
 // Read on every Monitor refresh, and a changed URL stops the preview, so it is built from the session's preset target
 // alone: no I/O, and nothing the printer reports. The camera server's port and path are fixed on the CC2 and need no
-// token. Empty until the session has confirmed the printer, so nothing connects to a host that is not the preset's CC2.
+// token. Empty until the session has confirmed the printer, so nothing connects to a host that is not the preset's CC2, and
+// once the preset no longer points at it.
 std::string ElegooCC2PrinterAgent::get_camera_url() const
 {
     std::string host;
@@ -1664,7 +1684,7 @@ std::string ElegooCC2PrinterAgent::get_camera_url() const
             return {};
         host = m_shared->target.host;
     }
-    if (host.empty() || !m_shared->read_flag())
+    if (host.empty() || !m_shared->read_flag() || !m_shared->target_selected())
         return {};
     return "http://" + host + ":8080/?action=stream";
 }
@@ -1767,6 +1787,8 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id)
     // belongs to its own printer only.
     std::vector<CanvasUnit> units;
     Error error = !live ? Error::ConnectFailed : session_dev_id != dev_id ? Error::NoTarget : Error::None;
+    if (error == Error::None && !m_shared->target_selected())
+        error = Error::NoTarget;
     if (error == Error::None && !live->ready())
         error = Error::ConnectFailed;
     if (error == Error::None) {
