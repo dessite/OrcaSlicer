@@ -110,6 +110,8 @@ public:
     bool clears_filament_path_without_tray() const override
     { return clears_path_without_tray || OrcaPrinterAgent::clears_filament_path_without_tray(); }
 
+    bool reports_speed_percent() const override { return speed_percent && OrcaPrinterAgent::reports_speed_percent(); }
+
     bool binds_job_commands() const override { return binds_jobs || OrcaPrinterAgent::binds_job_commands(); }
 
     int connect_printer(const PrinterConnectionParams& params) override
@@ -131,6 +133,7 @@ public:
     bool offers_fan_control = true; // false stands in for an agent without fan control, such as the CC2's
     bool autoplays_camera = false;  // true stands in for an agent that opts in to camera autoplay, such as the CC2
     bool clears_path_without_tray = false; // true stands in for an agent that opts in, such as the CC2
+    bool speed_percent = true; // false stands in for an agent that opts out, such as the CC2
     bool binds_jobs = false; // true stands in for an agent that opts in, such as the CC2
     int selections{0};
 
@@ -1150,6 +1153,20 @@ TEST_CASE("An extruder without filament or a reported slot clears the path drawn
     CHECK(GUI::StatusPanel::unloaded_path_ams(&agent, "", "0") == "0");
     // A reported slot keeps its own path, with or without the opt-in.
     CHECK(GUI::StatusPanel::unloaded_path_ams(&agent, "1", "0") == "1");
+}
+
+TEST_CASE("The speed of a printer that reports no percent is its mode, or a dash while that is unknown", "[DeviceManager]")
+{
+    TestPrinterAgent agent("integration-agent");
+    const BBLPrinterAgent bbl;
+    const auto label = [](const IPrinterAgent* a, int level) { return GUI::StatusPanel::speed_label(a, DevPrintingSpeedLevel(level), 124); };
+    CHECK(label(&agent, 3) == "124%");
+    CHECK(label(&bbl, 3) == "124%");
+    CHECK(label(nullptr, 3) == "124%");
+    agent.speed_percent = false;
+    const auto [level, text] = GENERATE(table<int, std::string>({{1, "Silent"}, {2, "Standard"}, {3, "Sport"}, {4, "Ludicrous"}, {0, "-"}, {5, "-"}}));
+    CAPTURE(level);
+    CHECK(label(&agent, level) == text);
 }
 
 TEST_CASE("A stage for a printer that names no reason has a text of its own", "[DeviceManager]")

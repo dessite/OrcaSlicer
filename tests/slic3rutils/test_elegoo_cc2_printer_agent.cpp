@@ -3831,6 +3831,12 @@ TEST_CASE("The CC2 agent offers no fan control", "[ElegooCC2PrinterAgent]")
     CHECK_FALSE(agent.supports_fan_control());
 }
 
+TEST_CASE("The CC2 agent reports a speed mode and no percent", "[ElegooCC2PrinterAgent]")
+{
+    ElegooCC2PrinterAgent agent("");
+    CHECK_FALSE(agent.reports_speed_percent());
+}
+
 TEST_CASE("The CC2 agent clears the filament path its one-status unload leaves", "[ElegooCC2PrinterAgent]")
 {
     ElegooCC2PrinterAgent agent("");

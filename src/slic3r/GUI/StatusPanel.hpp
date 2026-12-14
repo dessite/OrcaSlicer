@@ -19,6 +19,7 @@
 #include <wx/gdicmn.h>
 #include <ctime>
 #include "slic3r/GUI/GUI_Utils.hpp"
+#include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include <unordered_map>
 #include <unordered_set>
 #include "slic3r/GUI/wxMediaCtrl3.h"
@@ -842,6 +843,10 @@ public:
     // The AMS whose filament path an extruder without filament clears: the one its slot names or, when the printer
     // reports no slot and the agent opts in (IPrinterAgent::clears_filament_path_without_tray), the one drawn last.
     static std::string unloaded_path_ams(const IPrinterAgent* agent, const std::string& slot_ams_id, const std::string& drawn_ams_id);
+
+    // The text of the speed button: the percent or, for a printer that reports none
+    // (IPrinterAgent::reports_speed_percent), the speed mode, and a dash while that is unknown.
+    static wxString speed_label(const IPrinterAgent* agent, DevPrintingSpeedLevel level, int percent);
 
 public:
     StatusPanel(wxWindow *      parent,

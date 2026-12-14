@@ -330,7 +330,7 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
 
     const json print = status.push_status().at("print");
     for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display", "fan_gear", "lights_report",
-                            "spd_lvl", "mc_percent", "layer_num", "ams"}) {
+                            "mc_percent", "layer_num", "ams"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
@@ -3269,4 +3269,20 @@ TEST_CASE("A failed print keeps its name after the printer clears the job", "[El
     // MachineObject keeps the name a status leaves out.
     CHECK_FALSE(print.contains("subtask_name"));
     CHECK(print.at("job_id") == "");
+}
+
+TEST_CASE("The speed mode is said in every status, as none until the printer reports one of its four", "[ElegooCC2Status]")
+{
+    // MachineObject keeps a key a message leaves out, so a new connection would show the mode of the one before.
+    const auto [mode, level] = GENERATE(table<json, int>(
+        {{json(), 0}, {json(0), 1}, {json(1), 2}, {json(2), 3}, {json(3), 4}, {json(4), 0}, {json(-1), 0}, {json("1"), 0}}));
+    CAPTURE(mode.dump());
+    json full = result_of(PRINT_1002);
+    if (mode.is_null())
+        full["gcode_move"].erase("speed_mode");
+    else
+        full["gcode_move"]["speed_mode"] = mode;
+    ElegooCC2Status status;
+    status.apply_full(full);
+    CHECK(status.push_status().at("print").at("spd_lvl") == level);
 }

@@ -193,6 +193,8 @@ public:
     std::optional<std::string> display_serial(const std::string& dev_id) const override;
     bool supports_firmware_update() const override { return false; }
     bool supports_fan_control() const override { return false; }
+    // The printer reports its speed mode alone; the percent each mode stands for is not in its status.
+    bool reports_speed_percent() const override { return false; }
     // An unload reports the tray leaving and the filament sensor going off in one status delta.
     bool clears_filament_path_without_tray() const override { return true; }
     // The printer's own pause, resume and stop name no job, so the agent sends one only for the job the GUI named.

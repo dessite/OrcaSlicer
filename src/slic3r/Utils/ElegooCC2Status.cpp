@@ -760,8 +760,10 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
 
     if (const std::optional<int> led = int_at(m_status, {"led", "status"}))
         p["lights_report"] = json::array({{{"node", "chamber_light"}, {"mode", *led != 0 ? "on" : "off"}}});
-    if (const std::optional<int> mode = int_at(m_status, {"gcode_move", "speed_mode"}); mode && *mode < std::numeric_limits<int>::max())
-        p["spd_lvl"] = *mode + 1;
+    // Silent, balanced, sport and ludicrous are 0 to 3 here and 1 to 4 as the Bambu level, whose 0 is no known level. Always
+    // said, so a new connection's first full status replaces an earlier one's.
+    const int mode = int_at(m_status, {"gcode_move", "speed_mode"}).value_or(-1);
+    p["spd_lvl"]   = mode >= 0 && mode <= 3 ? mode + 1 : 0;
     // The CANVAS tray in the toolhead, 255 for none; with the filament sensor in the toolhead as the extruder
     // switch, the Device tab draws the path from that tray.
     if (const std::optional<int> tray = tray_at(m_status))

@@ -497,6 +497,10 @@ public:
     // Whether the Device page's fan cards may change fan speeds for this agent; false shows them read-only.
     virtual bool supports_fan_control() const { return true; }
 
+    // Whether the printer reports its print speed as a percent (spd_mag); without it the Device page shows the speed mode
+    // (spd_lvl), or a dash while that is unknown, as any percent would be made up.
+    virtual bool reports_speed_percent() const { return true; }
+
     // Whether the Device page starts this agent's camera preview by itself and a click on the video plays or stops it.
     virtual bool camera_autoplay() const { return false; }
 

@@ -2002,7 +2002,10 @@ void StatusBasePanel::reset_temp_misc_control()
     m_tempCtrl_bed->Enable(true);
 
     // reset misc control
-    m_switch_speed->SetLabels("100%", "100%");
+    const NetworkAgent* network = wxGetApp().getAgent();
+    const std::shared_ptr<IPrinterAgent> agent = network ? network->get_printer_agent() : nullptr;
+    const wxString text_speed = StatusPanel::speed_label(agent.get(), SPEED_LEVEL_INVALID, 100);
+    m_switch_speed->SetLabels(text_speed, text_speed);
     m_switch_speed->SetValue(false);
     m_switch_lamp->SetLabels(_L("Lamp"), _L("Lamp"));
     m_switch_lamp->SetValue(false);
@@ -3487,7 +3490,9 @@ void StatusPanel::update_misc_ctrl(MachineObject *obj)
     else {
         // update speed
         this->speed_lvl = obj->GetPrintingSpeedLevel();
-            wxString text_speed = wxString::Format("%d%%", obj->printing_speed_mag);
+            const NetworkAgent* network = obj->get_agent();
+            const std::shared_ptr<IPrinterAgent> agent = network ? network->get_printer_agent() : nullptr;
+            const wxString text_speed = speed_label(agent.get(), obj->GetPrintingSpeedLevel(), obj->printing_speed_mag);
             m_switch_speed->SetLabels(text_speed, text_speed);
     }
 }
@@ -3500,6 +3505,19 @@ void StatusPanel::update_extruder_status(MachineObject* obj)
 std::string StatusPanel::unloaded_path_ams(const IPrinterAgent* agent, const std::string& slot_ams_id, const std::string& drawn_ams_id)
 {
     return slot_ams_id.empty() && agent && agent->clears_filament_path_without_tray() ? drawn_ams_id : slot_ams_id;
+}
+
+wxString StatusPanel::speed_label(const IPrinterAgent* agent, DevPrintingSpeedLevel level, int percent)
+{
+    if (!agent || agent->reports_speed_percent())
+        return wxString::Format("%d%%", percent);
+    switch (level) {
+    case SPEED_LEVEL_SILENCE: return _L("Silent");
+    case SPEED_LEVEL_NORMAL: return _L_CONTEXT("Standard", "Mode");
+    case SPEED_LEVEL_RAPID: return _L("Sport");
+    case SPEED_LEVEL_RAMPAGE: return _L("Ludicrous");
+    default: return "-";
+    }
 }
 
 void StatusPanel::update_ams(MachineObject *obj)
