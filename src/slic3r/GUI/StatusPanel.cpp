@@ -5023,6 +5023,11 @@ void StatusPanel::on_nozzle_temp_set_focus(wxFocusEvent &event)
 
 void StatusPanel::on_switch_speed(wxCommandEvent &event)
 {
+    // The speed mode of a printer that reports no percent is shown only: its agent takes no speed command.
+    const NetworkAgent* network = obj ? obj->get_agent() : nullptr;
+    const std::shared_ptr<IPrinterAgent> agent = network ? network->get_printer_agent() : nullptr;
+    if (agent && !agent->reports_speed_percent())
+        return;
     auto now = boost::posix_time::microsec_clock::universal_time();
     if ((now - speed_dismiss_time).total_milliseconds() < 200) {
         speed_dismiss_time = now - boost::posix_time::seconds(1);

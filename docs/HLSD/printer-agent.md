@@ -470,7 +470,8 @@ in its status messages.
   both fans, which gives the popup the part, auxiliary and chamber fan cards before any fan has a
   reading.
 - `reports_speed_percent()`, default `true`. `false` has the speed button name the printer's speed mode
-  (`spd_lvl`), or show a dash while that is unknown, instead of a percent the printer never reported.
+  (`spd_lvl`), or show a dash while that is unknown, instead of a percent the printer never reported. The button then only
+  shows the mode: a click opens no choice of speeds.
 - `camera_autoplay()`, default `false`. `true` has the Device tab start the camera preview by itself
   when it shows and the agent has a camera URL, and a click on the picture stops and restarts it; a
   stop by click lasts until the view is left. Leaving the view, the printer coming back online and the
