@@ -4357,13 +4357,15 @@ TEST_CASE("An upload stops once the session cannot tell which file the printer p
 
 TEST_CASE("Slots read while the connection changed are not shown", "[ElegooCC2PrinterAgent]")
 {
+    // Both outlive the rig, whose lookups use them; the hook stays in place, so nothing destroys it while it runs.
+    bool dropped = false, reconnected = false;
     AgentRig rig(idle_printer(), 2);
     REQUIRE(dialog_ready(rig));
     const auto reads = rig.printer->count(2005);
-    bool reconnected = false;
     // The session reconnects after the read began and before it asks the printer.
     rig.on_resolve = [&] {
-        rig.on_resolve    = {};
+        if (std::exchange(dropped, true))
+            return;
         rig.printer->drop = true;
         reconnected       = until([&] { return rig.printer->connections == 2 && rig.printer->count(1048) == 2; }) &&
                       until([&] { return rig.agent->display_serial(agent_dev_id).has_value(); });
