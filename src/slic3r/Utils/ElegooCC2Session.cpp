@@ -249,8 +249,6 @@ struct Connection
                 return;
             }
             if (status.apply_delta(*delta_id, frame) != ElegooCC2Status::Delta::Applied) {
-                overtake(1002); // the lost deltas may have changed anything
-                overtake(2005);
                 request_full();
                 return;
             }
@@ -260,6 +258,10 @@ struct Connection
                 events.canvas = status.canvas_result();
         } else {
             status.apply_full(frame);
+            // The model counts on from the last delta that came before its first full status, so it finds a gap right after
+            // that one too. An empty delta changes nothing but the count.
+            if (!full_received && last_delta_id)
+                status.apply_delta(*last_delta_id, json());
             full_received = true;
         }
         const auto machine = frame.find("machine_status");

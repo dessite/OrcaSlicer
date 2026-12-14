@@ -464,6 +464,10 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     delta(delta_id, {{"machine_status", {{"status", 1}, {"sub_status", 0}}}, {"print_status", {{"uuid", ""}}}});
                     delta(++delta_id, {{"machine_status", {{"status", 2}, {"sub_status", 2075}}}});
                     break;
+                case 9029: // A gap, then a delta that says the params.
+                    delta_id += 2;
+                    delta(delta_id, req.at("params"));
+                    break;
                 case 9021: // The printer stops reading, as on a stalled link.
                     until([&] { return seen->release_reads.load(); }, 20s);
                     continue;
@@ -991,7 +995,7 @@ TEST_CASE("A job command's full status is read again when deltas may have been l
     const auto [delta_first, deltas, old_answers, reads] = GENERATE(table<bool, std::map<unsigned, int>, unsigned, unsigned>({
         // A gap, then a second one while it is repaired: the repair and the command, which has read again, both read again.
         {true, {{2, 2}, {3, 3}}, 4, 6},
-        {false, {{1, 1}, {2, 2}}, 2, 3}, // a gap after a delta that came before the first full status
+        {false, {{1, 1}, {2, 2}}, 2, 4}, // a gap after a delta that came before the first full status, with its repair
         {false, {{2, 2}}, 2, 3},         // the first delta of the connection, whose id shows no loss
     }));
     CAPTURE(reads, deltas.size(), runs);
@@ -1088,6 +1092,42 @@ TEST_CASE("A start guard is not sent while the printer may not start, even with 
     CHECK_THROWS_AS(start.get(), Session::Stale);
     // Nothing was sent.
     CHECK_FALSE(until([&] { return p.seen->unanswered > 0; }, 200ms));
+    p.finish();
+}
+
+TEST_CASE("A start is refused after a gap that follows only deltas from before the first full status", "[ElegooCC2Session]")
+{
+    Options o;
+    o.first_job         = job_report(1, 0, "", "");
+    o.later_job         = job_report(2, 2075, "jobB", "printing"); // it began in the lost delta
+    o.first_job_replies = 2;
+    o.delta_before_full = {{1, 1}};
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.call(1002).get(); // the full status the start relies on
+    (void) p.session->rpc(9029, {{"heater_bed", {{"temperature", 36}}}}, 1s).get();
+    const Session::Guard guard{p.session->generation(), "", Clock::now() + 1s, true};
+    CHECK_THROWS_AS(p.session->rpc(1020, json::object(), 1s, guard).get(), Session::Stale);
+    CHECK(until([&] { return p.session->status_snapshot().job_uuid() == "jobB"; }));
+    p.finish();
+}
+
+TEST_CASE("A job named right after a gap that follows only deltas from before the first full status is confirmed once it prints",
+          "[ElegooCC2Session]")
+{
+    Options o;
+    o.first_job         = job_report(2, 2075, "jobA", "printing");
+    o.later_job         = job_report(1, 0, "jobB", ""); // named, but not begun
+    o.delta_before_full = {{1, 1}};
+    Printer p(o);
+    REQUIRE(p.connected());
+    (void) p.session->rpc(9029, {{"print_status", {{"uuid", "jobB"}}}}, 1s).get();
+    REQUIRE(until([&] {
+        const auto status = p.session->synced_status();
+        return status && status->raw_status() == 1;
+    }));
+    (void) p.call(9027).get(); // it prepares
+    CHECK(p.session->status_snapshot().job_confirmed());
     p.finish();
 }
 

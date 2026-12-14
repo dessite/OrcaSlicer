@@ -372,7 +372,8 @@ queues one, it reads a full status (1002) within the command's deadline, and tha
 command's job running: status 2, the job's uuid, a run that is preparing, printing or paused, and a state that does
 not contradict it. A resume needs a completed pause (2502 or 2505), not one still under way (2501). An answer
 overtaken by a delta that changes the job is read again, so nothing newer is known where the command is queued,
-under the state mutex. The merged status must confirm the job's run as well (see Status), before the read and with
+under the state mutex. The first delta of a connection overtakes it too: no id shows whether deltas were lost
+before that one. The merged status must confirm the job's run as well (see Status), before the read and with
 its answer: the printer may keep the uuid of a finished job into the next run, and a pause may be left from the job
 before. Nor is a command sent for an earlier generation, or while a gap is repaired. A refused command is reported
 like one for another job. So is any command while the printer recovers from a power loss (status 15), or in the
