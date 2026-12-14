@@ -210,6 +210,8 @@ public:
     // The CANVAS units of the Print dialog's last read that succeeded at use_printer_agents on; nullopt after one at off.
     // Without the application (unit tests) a parsed read counts as that success.
     std::optional<std::vector<CanvasUnit>> dialog_canvas() const;
+    // The ElegooLink panel, the same page the Device tab shows without printer agents.
+    std::string get_printer_web_url(const std::string& dev_id) const override;
 
 private:
     // State that queued GUI work and session callbacks reach through a weak_ptr, so it outlives neither side.

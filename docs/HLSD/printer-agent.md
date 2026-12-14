@@ -85,6 +85,8 @@ the cloud agent, a direct LAN connection, or both.
 
 The Device sidebar shows a web interface only when the selected printer's agent returns a URL.
 Moonraker returns the connected host and scheme, including the connection port when present.
+The Elegoo Centauri Carbon 2 agent returns the ElegooLink panel of the printer the edited preset
+points at, the same page the legacy Device tab loads.
 
 ### `ICloudServiceAgent`
 
@@ -217,6 +219,15 @@ status is intentionally optional:
 The Python camera binding exposes HTTP, HTTPS, RTSP, and HTTP-snapshot modes. WebRTC remains a
 built-in C++ camera mode, but is not exposed as a Python mode because the current Python capability
 does not provide the corresponding cloud signaling-channel contract.
+
+### Device panel capabilities
+
+Agents can advertise `print.support_chamber_temp_display` alongside the numeric `print.chamber_temper`
+to display the measured chamber temperature, independently of target-temperature control. The Device
+panel also accepts the optional boolean `print.support_external_spool`. A value of false omits the
+external spool from the AMS panel; it defaults to true for compatibility with existing agents.
+As with other device capabilities, partial status updates retain the last reported value. Real AMS
+slots remain available in either case.
 
 ## Camera playback boundary
 

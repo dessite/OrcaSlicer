@@ -25,9 +25,7 @@ public:
     // chamber
     bool HasChamber() const { return m_has_chamber; }
     bool SupportChamberTempDisplay() const;
-    bool HasExplicitChamberTempDisplay() const;
-    // The next connection, possibly another agent's, opts in again for itself.
-    void ResetExplicitChamberTempDisplay() { m_orca_chamber_temp_display.reset(); }
+    bool SupportChamberTempDisplayExplicit() const { return m_support_chamber_temp_display.value_or(false); }
     bool SupportChamberEdit() const { return m_support_chamber_edit; }
     int  GetChamberTempEditMin() const { return m_chamber_temp_edit_min; }
     int  GetChamberTempEditMax() const { return m_chamber_temp_edit_max; }
@@ -38,6 +36,9 @@ public:
     const std::vector<std::optional<int>>& ReportedFanSpeeds() const { return m_orca_fan_speeds_read; }
     // The next connection, possibly another agent's, says it again for itself.
     void ResetFanSpeedsRead() { m_orca_fan_speeds_read.clear(); }
+
+    // filament
+    bool SupportExternalSpool() const { return m_support_external_spool; }
 
     // print options
     bool SupportFirstLayerInspect() const { return m_support_first_layer_inspect; }
@@ -70,7 +71,6 @@ private:
     // chamber
     bool m_has_chamber = false; // whether the machine has a chamber
     std::optional<bool> m_support_chamber_temp_display;
-    std::optional<bool> m_orca_chamber_temp_display;
     bool m_support_chamber_edit = false;
     int  m_chamber_temp_edit_min = 0;
     int  m_chamber_temp_edit_max = 60;
@@ -78,6 +78,9 @@ private:
 
     // fans
     std::vector<std::optional<int>> m_orca_fan_speeds_read; // by fan_gear byte
+
+    // filament
+    bool m_support_external_spool = true;
 
     // print options
     bool m_support_first_layer_inspect = false;

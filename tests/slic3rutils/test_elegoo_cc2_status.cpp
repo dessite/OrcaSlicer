@@ -282,7 +282,6 @@ TEST_CASE("A printing status reports temperatures, fans, light and speed", "[Ele
     CHECK(print.at("bed_target_temper") == 30);
     CHECK(print.at("chamber_temper") == 28);
     CHECK(print.at("support_chamber_temp_display") == true);
-    CHECK(print.at("orca_chamber_temp_display") == true);
     // Bytes: 0 part fan (255), 1 aux fan (0), 2 box fan (25.5 rounds to 26).
     CHECK(print.at("fan_gear").get<std::uint32_t>() == (255u | (0u << 8) | (26u << 16)));
     CHECK(print.at("orca_fan_speeds_read") == json::array({255, 0, 26}));
@@ -329,13 +328,13 @@ TEST_CASE("Data the printer did not report is left out", "[ElegooCC2Status]")
     status.apply_full({{"machine_status", {{"status", 1}, {"sub_status", 0}}}});
 
     const json print = status.push_status().at("print");
-    for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "support_chamber_temp_display", "fan_gear", "lights_report",
+    for (const char* key : {"nozzle_temper", "bed_temper", "chamber_temper", "fan_gear", "lights_report",
                             "mc_percent", "layer_num", "ams"}) {
         CAPTURE(key);
         CHECK_FALSE(print.contains(key));
     }
     // Said explicitly, so a status without the chamber withdraws a display an earlier connection turned on.
-    CHECK(print.at("orca_chamber_temp_display") == false);
+    CHECK(print.at("support_chamber_temp_display") == false);
     // Said explicitly too, so the fan cards tell no reading from a stopped fan.
     CHECK(print.at("orca_fan_speeds_read") == json::array({nullptr, nullptr, nullptr}));
 }

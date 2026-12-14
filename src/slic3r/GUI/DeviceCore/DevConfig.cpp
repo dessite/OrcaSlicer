@@ -20,14 +20,10 @@ bool DevConfig::SupportChamberTempDisplay() const
     return m_support_chamber_temp_display.value();
 }
 
-bool DevConfig::HasExplicitChamberTempDisplay() const
-{
-    return m_orca_chamber_temp_display.value_or(false);
-}
-
 void DevConfig::ParseConfig(const json& print_json)
 {
     ParseChamberConfig(print_json);
+    DevJsonValParser::ParseVal(print_json, "support_external_spool", m_support_external_spool);
     ParsePrintOptionsConfig(print_json);
     ParseCalibrationConfig(print_json);
 
@@ -47,9 +43,6 @@ void DevConfig::ParseChamberConfig(const json& print_json)
 
     if (print_json.contains("support_chamber_temp_display")) {
         m_support_chamber_temp_display = DevJsonValParser::GetVal<bool>(print_json, "support_chamber_temp_display");
-    }
-    if (print_json.contains("orca_chamber_temp_display")) {
-        m_orca_chamber_temp_display = DevJsonValParser::GetVal<bool>(print_json, "orca_chamber_temp_display");
     }
 
     DevJsonValParser::ParseVal(print_json, "support_chamber_temp_edit", m_support_chamber_edit);

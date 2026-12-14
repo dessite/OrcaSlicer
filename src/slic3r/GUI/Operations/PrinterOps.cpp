@@ -262,7 +262,7 @@ std::optional<PrinterStatus> printer_status(MachineObject* printer)
     const DevConfig* config = printer->GetConfig();
     // why: mirror StatusPanel so printers that explicitly opt in to chamber temperature display report it in printer_status too.
     if (printer->get_printer_series() == PrinterSeries::SERIES_X1 ||
-        (config != nullptr && config->HasExplicitChamberTempDisplay()))
+        (config != nullptr && config->SupportChamberTempDisplayExplicit()))
         status.chamber.current = printer->chamber_temp;
     if (config != nullptr && config->SupportChamberEdit())
         status.chamber.target = printer->chamber_temp_target;

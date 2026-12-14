@@ -967,31 +967,23 @@ TEST_CASE("A status without the chamber display flag does not show chamber tempe
     p.printer.chamber_temp = 32.0f;
 
     // Default state before any config payload.
-    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    CHECK_FALSE(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
     auto status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
     CHECK_FALSE(status->chamber.current.has_value());
 
-    // P1S-like config: support_chamber is true, without the Orca-only opt-in key.
+    // P1S-like config: support_chamber is true, without the display flag.
     p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}});
     CHECK(p.printer.GetConfig()->HasChamber());
     CHECK(p.printer.GetConfig()->SupportChamberTempDisplay());
-    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    CHECK_FALSE(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
     status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
     CHECK_FALSE(status->chamber.current.has_value());
 
-    // Bambu firmware's own support_chamber_temp_display flag alone must not opt a non-X1 printer in.
-    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}, {"support_chamber_temp_display", true}});
-    CHECK(p.printer.GetConfig()->SupportChamberTempDisplay());
-    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
-    status = GUI::Ops::printer_status(&p.printer);
-    REQUIRE(status.has_value());
-    CHECK_FALSE(status->chamber.current.has_value());
-
-    // Explicit false on the Orca-only key also stays off.
-    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}, {"orca_chamber_temp_display", false}});
-    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    // An explicit false also stays off.
+    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}, {"support_chamber_temp_display", false}});
+    CHECK_FALSE(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
     status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
     CHECK_FALSE(status->chamber.current.has_value());
@@ -1003,30 +995,14 @@ TEST_CASE("An explicit chamber display flag shows chamber temperature", "[Device
     p.printer.chamber_temp        = 28.0f;
     p.printer.chamber_temp_target = 0.0f;
 
-    p.printer.GetConfig()->ParseConfig(json{{"orca_chamber_temp_display", true}});
-    CHECK(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    p.printer.GetConfig()->ParseConfig(json{{"support_chamber_temp_display", true}});
+    CHECK(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
 
     const auto status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
     REQUIRE(status->chamber.current.has_value());
     CHECK_THAT(*status->chamber.current, Catch::Matchers::WithinAbs(28.0f, 1e-4f));
     CHECK_FALSE(status->chamber.target.has_value());
-}
-
-TEST_CASE("The explicit chamber display flag ends when the printer object is reset for a new connection", "[DeviceManager]")
-{
-    ConnectedPrinter p("RUNNING");
-    p.printer.chamber_temp = 28.0f;
-    p.printer.GetConfig()->ParseConfig(json{{"orca_chamber_temp_display", true}});
-    REQUIRE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
-
-    // The device manager reuses the object for the next connection, whose status lacks the key.
-    p.printer.reset();
-    p.printer.GetConfig()->ParseConfig(json{{"support_chamber", true}});
-    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
-    const auto status = GUI::Ops::printer_status(&p.printer);
-    REQUIRE(status.has_value());
-    CHECK_FALSE(status->chamber.current.has_value());
 }
 
 TEST_CASE("A CC2 reconnect whose first full status has no chamber shows no chamber reading", "[DeviceManager]")
@@ -1041,16 +1017,16 @@ TEST_CASE("A CC2 reconnect whose first full status has no chamber shows no chamb
     ElegooCC2Status a;
     a.apply_full(with_chamber);
     p.printer.GetConfig()->ParseConfig(a.push_status().at("print"));
-    REQUIRE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    REQUIRE(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
     a.apply_delta(1, {{"heater_bed", {{"temperature", 40}}}});
     p.printer.GetConfig()->ParseConfig(a.push_status().at("print"));
-    CHECK(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    CHECK(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
 
     // The session reconnects without a reset of the printer object; generation B starts from its own full status.
     ElegooCC2Status b;
     b.apply_full(idle);
     p.printer.GetConfig()->ParseConfig(b.push_status().at("print"));
-    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    CHECK_FALSE(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
     const auto status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
     CHECK_FALSE(status->chamber.current.has_value());
@@ -1074,7 +1050,7 @@ TEST_CASE("An X1 printer shows chamber temperature without the explicit display 
     p.printer.chamber_temp        = 41.0f;
     p.printer.chamber_temp_target = 0.0f;
 
-    CHECK_FALSE(p.printer.GetConfig()->HasExplicitChamberTempDisplay());
+    CHECK_FALSE(p.printer.GetConfig()->SupportChamberTempDisplayExplicit());
     const auto status = GUI::Ops::printer_status(&p.printer);
     REQUIRE(status.has_value());
     REQUIRE(status->chamber.current.has_value());
@@ -1584,4 +1560,81 @@ TEST_CASE("Selecting a preset migrates only the saved name of the same printer m
     const auto& saved = config.get_local_machines().at(machine.get_dev_id());
     CHECK(saved.printer_type == expected_model);
     CHECK(saved.printer_agent_id == owner);
+}
+
+TEST_CASE("Device capabilities allow chamber temperature display and optional external spools", "[DeviceManager][integration]")
+{
+    DevConfig config(nullptr);
+    CHECK_FALSE(config.SupportChamberTempDisplay());
+    CHECK_FALSE(config.SupportChamberTempDisplayExplicit());
+    CHECK(config.SupportExternalSpool());
+
+    // An enclosure does not imply a chamber temperature sensor (e.g. P1S).
+    config.ParseConfig(json{{"support_chamber", true}});
+    CHECK(config.SupportChamberTempDisplay());
+    CHECK_FALSE(config.SupportChamberTempDisplayExplicit());
+
+    config.ParseConfig(json{{"support_chamber_temp_display", true}, {"support_external_spool", false}});
+    CHECK(config.SupportChamberTempDisplay());
+    CHECK(config.SupportChamberTempDisplayExplicit());
+    CHECK_FALSE(config.SupportExternalSpool());
+
+    // Partial status updates must not reset advertised capabilities.
+    config.ParseConfig(json::object());
+    CHECK(config.SupportChamberTempDisplay());
+    CHECK(config.SupportChamberTempDisplayExplicit());
+    CHECK_FALSE(config.SupportExternalSpool());
+
+    config.ParseConfig(json{{"support_chamber_temp_display", false}, {"support_external_spool", true}});
+    CHECK_FALSE(config.SupportChamberTempDisplay());
+    CHECK_FALSE(config.SupportChamberTempDisplayExplicit());
+    CHECK(config.SupportExternalSpool());
+}
+
+TEST_CASE("A print host reuses another dev_id's entry for its address only from the active agent", "[DeviceManager][integration]")
+{
+    ScopedAppConfig app_config;
+    auto agent_a = std::make_shared<TestPrinterAgent>("integration-agent-a");
+    NetworkAgent network(nullptr, agent_a);
+    DeviceManager manager(&network, false, &app_config.config);
+
+    // Bound from the Device tab: saved under the printer's own id, not its address.
+    BBLocalMachine machine;
+    machine.dev_id   = "integration-serial";
+    machine.dev_name = "Integration printer";
+    machine.dev_ip   = "192.0.2.10";
+    REQUIRE(manager.insert_local_device(machine, "lan", "free", "", "access-code") != nullptr);
+
+    std::string dev_id = "192.0.2.10";
+    CHECK(manager.find_local_machine_for_host("integration-agent-b", dev_id) == nullptr);
+    CHECK(dev_id == "192.0.2.10");
+
+    MachineObject* found = manager.find_local_machine_for_host("integration-agent-a", dev_id);
+    REQUIRE(found != nullptr);
+    CHECK(found->get_dev_id() == "integration-serial");
+    CHECK(dev_id == "integration-serial");
+
+    // An entry saved under dev_id itself is found for any agent.
+    dev_id = "integration-serial";
+    CHECK(manager.find_local_machine_for_host("integration-agent-b", dev_id) == found);
+}
+
+TEST_CASE("Only an unbound or another preset's LAN entry moves to the active printer agent", "[DeviceManager]")
+{
+    auto [owner, dev_id, connection, expected] = GENERATE(table<std::string, std::string, std::string, bool>({
+        {"moonraker", "192.0.2.10", "lan", true},
+        {"orca", "192.0.2.10", "lan", true},
+        {"orca", "integration-serial", "lan", true},
+        {"snapmaker", "192.0.2.10", "lan", false},
+        {"bbl", "192.0.2.10", "lan", false},
+        {"moonraker", "integration-serial", "lan", false},
+        {"moonraker", "192.0.2.10", "cloud", false},
+    }));
+    CAPTURE(owner, dev_id, connection);
+
+    MachineObject machine(nullptr, nullptr, "Saved printer", dev_id, "192.0.2.10");
+    machine.printer_agent_id    = owner;
+    machine.dev_connection_type = connection;
+
+    CHECK(DeviceManager::local_machine_needs_rebind(machine, "snapmaker") == expected);
 }
