@@ -39,7 +39,8 @@ public:
         // A failure with a reason ends the session, except "too_many_clients", which retries after too_many_clients_retry.
         std::function<void(std::uint64_t, bool, std::string)> on_connect;
         std::function<void(std::uint64_t, nlohmann::json)> on_canvas;
-        // A read of the external spool (1061) the session made on its own: its answer, null for one that failed.
+        // The answer to the latest read of the external spool (1061), the session's own or a caller's, null for one that
+        // failed. An answer that comes after a later read's is not handed over.
         std::function<void(std::uint64_t, nlohmann::json)> on_spool;
     };
 
@@ -111,12 +112,15 @@ public:
     // deadline, so an answer returned is one status_snapshot() has taken. A
     // request that was never handed to the connection fails with Stale, Expired (a Timeout) or NotSent (a
     // std::runtime_error); every other failure may follow a request the printer received. The connection writes no
-    // request whose deadline has passed, so one that timed out behind a stalled write is not sent later.
+    // request whose deadline has passed, so one that timed out behind a stalled write is not sent later. A read of the
+    // external spool (1061) returns the answer to the latest read answered by then, null for one that failed.
     std::future<nlohmann::json> rpc(int method,
                                     nlohmann::json params,
                                     std::chrono::milliseconds timeout,
                                     std::optional<Guard> guard = std::nullopt);
     ElegooCC2Status status_snapshot() const;
+    // The answer to the latest read of the external spool (1061) answered on this connection; null for none or a failure.
+    nlohmann::json external_spool() const;
     // The status for a decision: nullopt while the session is not ready or repairs a gap in the deltas with a full
     // status, since the model may then miss a change the printer made.
     std::optional<ElegooCC2Status> synced_status() const;

@@ -104,6 +104,7 @@ struct Options
     // The answers to the external spool reads (1061): the result, an error code or none.
     json spool_answer = {{"error_code", 0}};
     bool refuse_spool = false, drop_spool = false;
+    unsigned late_spool = 0; // as late_full, for the nth external spool read
 };
 
 struct Observations
@@ -505,7 +506,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 }
                 const json reply{{"id", req.at("id")}, {"method", method == 9007 ? 9999 : method}, {"result", result}};
                 if ((method == 1002 && seen->full_reads == options.late_full) ||
-                    (method == 2005 && seen->canvas_reads == options.late_canvas)) {
+                    (method == 2005 && seen->canvas_reads == options.late_canvas) ||
+                    (method == 1061 && seen->spool_reads == options.late_spool)) {
                     if (!options.gap_before_late) {
                         late_replies[method] = reply;
                         if (options.late_fails)
@@ -2207,6 +2209,59 @@ TEST_CASE("Unplugging the CANVAS or another external device reads the external s
     CHECK(until([&] { return p.seen->spool_reads == 4; }));
     std::this_thread::sleep_for(100ms);
     CHECK(p.seen->spool_reads == 4);
+}
+
+TEST_CASE("A delta without an id that changes only the external device reads the external spool again", "[ElegooCC2Session]")
+{
+    Options o;
+    o.canvas_tray = 1;
+    o.first_job   = {{"external_device", {{"camera", true}, {"type", "0303"}, {"u_disk", false}}}};
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.spools().size() == 1; }));
+    p.session->rpc(9030, {{"external_device", {{"type", "0"}}}}, 1s).wait();
+    CHECK(until([&] { return p.seen->spool_reads == 2; }));
+    // The same type again changes nothing.
+    p.session->rpc(9030, {{"external_device", {{"type", "0"}}}}, 1s).wait();
+    std::this_thread::sleep_for(100ms);
+    CHECK(p.seen->spool_reads == 2);
+}
+
+TEST_CASE("An external spool answer that comes after the answer to a later read changes nothing", "[ElegooCC2Session]")
+{
+    // The session's own read (after an unplug) and a caller's, either one sent first and answered last, with a failure.
+    const bool caller_first = GENERATE(false, true);
+    CAPTURE(caller_first);
+    Options o;
+    o.spool_answer = SPOOL_1061;
+    o.canvas_tray  = 1;
+    o.first_job    = {{"external_device", {{"camera", true}, {"type", "0303"}, {"u_disk", false}}}};
+    o.late_spool   = 2;
+    o.late_fails   = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.spools().size() == 1; }));
+
+    std::future<json> caller;
+    if (caller_first) {
+        caller = p.call(1061);
+        REQUIRE(until([&] { return p.seen->spool_reads == 2; }));
+        p.session->rpc(9031, UNPLUG_6000, 1s).wait();
+    } else {
+        p.session->rpc(9031, UNPLUG_6000, 1s).wait();
+        REQUIRE(until([&] { return p.seen->spool_reads == 2; }));
+        caller = p.call(1061);
+    }
+    // The caller gets the answer to the latest read, and so does the GUI.
+    REQUIRE(caller.wait_for(2s) == std::future_status::ready);
+    CHECK(caller.get() == SPOOL_1061);
+    std::this_thread::sleep_for(100ms);
+    CHECK(p.seen->spool_reads == 3);
+    CHECK(p.session->external_spool() == SPOOL_1061);
+    const auto spools = p.spools();
+    REQUIRE_FALSE(spools.empty());
+    CHECK(spools.back() == SPOOL_1061);
+    CHECK(std::find(spools.begin(), spools.end(), json()) == spools.end());
 }
 
 TEST_CASE("A resync reads the external spool again", "[ElegooCC2Session]")

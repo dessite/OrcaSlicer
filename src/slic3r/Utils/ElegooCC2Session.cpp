@@ -125,7 +125,7 @@ struct Connection
     // external device type.
     std::optional<bool> canvas_plugged;
     json device_type;
-    std::optional<json> spool;  // the answer to the latest external spool read the session made, null for one that failed
+    json spool; // the answer to the latest external spool read, null for none or one that failed
     std::uint64_t last_spool = 0; // that read
     std::string failure_code = "transport_closed";
     Clock::time_point registration_deadline, last_pong, next_ping, next_heartbeat;
@@ -411,13 +411,18 @@ struct Connection
             }
             if (ready())
                 events.status = status.push_status();
-        } else if (call.purpose == Purpose::InitialSpool || call.purpose == Purpose::Spool) {
-            // The answer to the latest read counts, whichever arrives first. One that fails leaves no data.
+        } else if (call.method == 1061) {
+            // The answer to the latest read counts, a caller's too, whichever arrives first. One that fails leaves no
+            // data. The GUI gets every answer that counts; the caller gets the latest one, null when it failed.
             if (id > last_spool) {
                 last_spool = id;
                 spool      = error ? json() : *result;
                 if (announced)
                     events.spool = spool;
+            }
+            if (call.purpose == Purpose::Caller) {
+                error  = nullptr;
+                result = &spool;
             }
         } else if (call.purpose == Purpose::Layers && !error) {
             if (auto layers = Agent::integer<int>(*result, "layer")) {
@@ -511,6 +516,8 @@ struct Connection
                 const auto id     = Agent::integer<int>(data, "id");
                 const auto result = data.find("result");
                 if (result != data.end() && result->is_object()) {
+                    if (!id)
+                        watch_spool(*result);
                     if (id) {
                         status_frame(*result, id, events);
                     } else if (changes_job(*result) || result->contains("canvas_info")) {
@@ -805,6 +812,12 @@ ElegooCC2Status ElegooCC2Session::status_snapshot() const
 {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     return m_state->connection && m_state->connection->ready() ? m_state->connection->status : ElegooCC2Status{};
+}
+
+json ElegooCC2Session::external_spool() const
+{
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->connection && m_state->connection->ready() ? m_state->connection->spool : json();
 }
 
 std::optional<ElegooCC2Status> ElegooCC2Session::synced_status() const
