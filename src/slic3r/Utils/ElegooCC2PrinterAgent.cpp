@@ -956,11 +956,13 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         mark_snapshot_failed(*obj);
     }
 
-    // GUI thread. A read of the external spool the session made on its own (at connect, after a resync, or when a CANVAS
-    // was plugged in or out) shows it on the Ext tray; a failed one (null) empties it.
+    // GUI thread. A read of the external spool (at connect, after a resync, when a CANVAS was plugged in or out, or for
+    // the Print dialog or the sync) shows it on the Ext tray; a failed one (null) empties it. One that a later answer
+    // replaced while this waited in the queue changes nothing: the later one is shown already or is on its way.
     void spool(std::uint64_t id, std::uint64_t gen, const nlohmann::json& result)
     {
-        if (!current(id, gen))
+        const auto live = current(id, gen);
+        if (!live || live->external_spool() != result)
             return;
         GUI::GUI_App* app = running_app();
         if (!app || app->is_closing() || !target_selected())
@@ -1896,10 +1898,10 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
         error = Error::NoTarget;
     if (error == Error::None && !live->ready())
         error = Error::ConnectFailed;
-    std::optional<std::future<nlohmann::json>> spool;
+    nlohmann::json spool_answer; // null: no data
     if (error == Error::None) {
         // The external spool too, for the Print dialog to map to; it neither fails nor holds up the CANVAS read.
-        spool.emplace(live->rpc(spool_method, nlohmann::json::object(), remaining(deadline)));
+        auto spool  = live->rpc(spool_method, nlohmann::json::object(), remaining(deadline));
         auto answer = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
         if (answer.wait_until(deadline) != std::future_status::ready) {
             error = Error::Timeout;
@@ -1918,10 +1920,17 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
             } catch (const std::exception&) {
                 error = Error::ConnectFailed;
             }
-            // Slots of a connection that has ended since are not shown as the printer's.
-            if (error == Error::None && !m_shared->current(read.attempt, read.generation))
-                error = Error::ConnectFailed;
         }
+        if (error == Error::None && spool.wait_until(deadline) == std::future_status::ready) {
+            try {
+                spool_answer = spool.get(); // the answer to the latest read, this one's or a later one's
+            } catch (const std::exception&) {
+                // No live connection: checked below.
+            }
+        }
+        // Slots and a spool of a connection that has ended since are not shown as the printer's.
+        if (error == Error::None && !m_shared->current(read.attempt, read.generation))
+            error = Error::ConnectFailed;
     }
 
     GUI::GUI_App* app  = running_app();
@@ -1933,14 +1942,6 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
         } else {
             try {
                 apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
-                nlohmann::json spool_answer;
-                if (spool && spool->wait_until(deadline) == std::future_status::ready) {
-                    try {
-                        spool_answer = spool->get();
-                    } catch (const std::exception&) {
-                        // No answer, a refusal or a malformed one: no data.
-                    }
-                }
                 apply_external_spool(*obj, spool_answer);
             } catch (const std::exception&) {
                 error = Error::Exception;
@@ -1988,8 +1989,10 @@ bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
     if (open) {
         m_shared->leave();
         BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 session closed before the filament read: use_printer_agents is off";
-        if (MachineObject* obj = find_machine(running_app(), dev_id))
+        if (MachineObject* obj = find_machine(running_app(), dev_id)) {
             mark_snapshot_failed(*obj);
+            apply_external_spool(*obj, nlohmann::json()); // the read without a session reads no external spool
+        }
         return false;
     }
     // Without the application (unit tests only) the read below has no preset or machine to work with.

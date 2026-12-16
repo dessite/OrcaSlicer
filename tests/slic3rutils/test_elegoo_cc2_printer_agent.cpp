@@ -26,6 +26,7 @@
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include "slic3r/GUI/DeviceCore/DevExtruderSystem.h"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
+#include "slic3r/GUI/DeviceCore/DevMapping.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/UpgradePanel.hpp"
@@ -735,6 +736,25 @@ TEST_CASE("The external spool fills the Ext tray and a read without one empties 
     CHECK_FALSE(machine.obj->vt_slot[0].is_tray_info_ready());
     CHECK(machine.obj->vt_slot[0].m_fila_type.empty());
     CHECK(machine.obj->vt_slot[0].nozzle_temp_max.empty());
+}
+
+TEST_CASE("Without a CANVAS a plate filament of the external spool's type maps to the Ext tray", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-external-spool-mapping");
+    REQUIRE(machine.obj != nullptr);
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, nlohmann::json::parse(SPOOL_1061));
+    Slic3r::FilamentInfo pla;
+    pla.type  = "PLA";
+    pla.color = "#FFFFFFFF";
+    std::vector<Slic3r::FilamentInfo> result;
+    // A single nozzle with no AMS slots, as the Print dialog maps it (SelectMachineDialog::do_ams_mapping).
+    std::vector<bool> map_opt(4, false);
+    map_opt[Slic3r::MappingOption::USE_RIGHT_EXT] = true;
+    Slic3r::DevMappingUtil::ams_filament_mapping(machine.obj, {pla}, result, map_opt);
+    REQUIRE(result.size() == 1);
+    CHECK(result[0].ams_id == std::to_string(VIRTUAL_TRAY_MAIN_ID));
+    // The type the Print dialog compares with the plate's to warn of an unknown external filament.
+    CHECK(result[0].type == "PLA");
 }
 
 TEST_CASE("A CC2 preset with a host yields a target bound to its device id", "[ElegooCC2PrinterAgent]")
@@ -2197,8 +2217,25 @@ TEST_CASE("An unanswered external spool read does not fail the session's filamen
     rig.printer->silent_spool = true;
     const auto start = Clock::now();
     CHECK(rig.agent->fetch_filament_info(agent_dev_id));
-    // Within the GUI thread's budget.
+    // It waits for the answer until the end of the GUI thread's budget, and no longer.
+    CHECK(Clock::now() - start > 2500ms);
     CHECK(Clock::now() - start < 3500ms);
+    rig.finish();
+}
+
+TEST_CASE("A filament read whose connection ends while it waits for the external spool fails", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.printer->silent_spool = true;
+    // The CANVAS answers at once; the connection ends while the external spool read waits.
+    std::thread drop([&] {
+        std::this_thread::sleep_for(500ms);
+        rig.printer->drop = true;
+    });
+    CHECK_FALSE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
+    drop.join();
     rig.finish();
 }
 
