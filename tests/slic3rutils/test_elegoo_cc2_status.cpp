@@ -1636,6 +1636,21 @@ TEST_CASE("Unplugging the CANVAS during a print opens no filament change", "[Ele
     CHECK(stage_of(status, at(5)) == 4);
 }
 
+// Table row G6.
+TEST_CASE("A CANVAS delta with the list alone gives a new print no tray from the print before", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002), at(0));
+    status.apply_delta(1, job_status(2, 2075, "job1"), at(1));
+    status.apply_delta(2, delta_tray(1), at(2));
+    status.apply_delta(3, job_status(1, 0, ""), at(3));
+    status.apply_delta(4, job_status(2, 2075, "job2"), at(4));
+    // The list alone, of a CANVAS that stayed plugged in: nothing says which tray this print loaded.
+    status.apply_delta(5, {{"canvas_info", {{"canvas_list", canvas_info(1).at("canvas_list")}}}}, at(5));
+    status.apply_delta(6, delta_tray(-1), at(6));
+    CHECK(stage_of(status, at(6)) == 0);
+}
+
 // Table row G5.
 TEST_CASE("Unplugging the CANVAS during a filament change ends it", "[ElegooCC2Status]")
 {

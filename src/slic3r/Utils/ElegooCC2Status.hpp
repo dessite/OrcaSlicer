@@ -161,6 +161,7 @@ private:
     };
     std::optional<FilamentChange> m_filament_change;
     std::optional<int> m_last_tray; // the latest active_tray_id a frame carried during the run
+    bool m_tray_unplugged = false;  // that was none because the CANVAS was unplugged
 };
 
 } // namespace Slic3r

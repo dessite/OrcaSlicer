@@ -93,16 +93,16 @@ bool canvas_unplugged(const json& j)
            std::none_of(list->begin(), list->end(), [](const json& unit) { return int_at(unit, {"connected"}) == 1; });
 }
 
-// The CANVAS tray in the toolhead (0-3) or none (-1) after a frame with CANVAS info, with merged the status the frame is
-// part of: an unplugged CANVAS has none, and one plugged in again has the tray the printer names, though the frame
+// The CANVAS tray in the toolhead (0-3) or none (-1) that a frame reports, with merged the status it is part of: an
+// unplugged CANVAS has none. A CANVAS plugged in again (replugged) has the tray the printer names, though the frame
 // carries the list alone. Any other number is not read.
-std::optional<int> tray_at(const json& frame, const json& merged)
+std::optional<int> tray_at(const json& frame, const json& merged, bool replugged = false)
 {
     if (!find(frame, {"canvas_info"}))
         return std::nullopt;
     if (canvas_unplugged(merged))
         return -1;
-    const std::optional<int> tray = int_at(merged, {"canvas_info", "active_tray_id"});
+    const std::optional<int> tray = int_at(replugged ? merged : frame, {"canvas_info", "active_tray_id"});
     return tray && *tray >= -1 && *tray <= 3 ? tray : std::nullopt;
 }
 
@@ -339,6 +339,7 @@ void ElegooCC2Status::end_run()
 {
     m_job_state = JobState::Ended;
     m_last_tray.reset();
+    m_tray_unplugged = false;
     m_running_stage.reset();
     m_filament_change.reset();
 }
@@ -496,13 +497,16 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
     // Only a run that prints changes colour, and only from a tray reported during the run: the tray a preparation
     // loads or unloads opens no window, and one reported between runs is not the next run's.
     const bool in_run = job_running();
-    // Unplugging the CANVAS takes its tray out without a change of colour.
-    if (const std::optional<int> tray = tray_at(frame, m_status); tray && in_run) {
+    // Unplugging the CANVAS takes its tray out without a change of colour. Plugged in again during the run, it brings
+    // back the tray the printer names; a list alone outside that names no tray of the run.
+    const bool replugged = m_tray_unplugged && !canvas_unplugged(m_status);
+    if (const std::optional<int> tray = tray_at(frame, m_status, replugged); tray && in_run) {
         if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && m_job_state == JobState::Printing && !canvas_unplugged(m_status))
             m_filament_change = FilamentChange{now};
         else if (*tray >= 0 && m_filament_change)
             m_filament_change->loaded = true;
-        m_last_tray = tray;
+        m_last_tray      = tray;
+        m_tray_unplugged = canvas_unplugged(m_status);
     }
     const int sub_status = int_at(frame, {"machine_status", "sub_status"}).value_or(-1);
     if (m_filament_change && m_filament_change->loaded) {
@@ -542,6 +546,7 @@ void ElegooCC2Status::apply_canvas(const json& canvas_info, std::uint64_t run, C
             m_status["canvas_info"] = {{"active_tray_id", *tray}};
         if (reading_run) {
             m_last_tray.reset();
+            m_tray_unplugged = false;
             m_filament_change.reset();
         }
         return;
