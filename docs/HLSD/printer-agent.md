@@ -244,7 +244,9 @@ account services device-scoped while preserving the current one-LAN-agent/one-pr
 
 The `elegoo_cc2` agent talks to the printer over its LAN API: `GET /system/info` for identity, MQTT over
 WebSocket on port 9001 for status and commands, and `PUT /upload` for files. The access code comes only
-from the printer preset; an empty one is sent as the printer's default.
+from the printer preset; an empty one is sent as the printer's default. In both modes below, a CANVAS read that finds
+no connected CANVAS unit succeeds with no slots, so a printer feeding from its external spool is not reported as
+unreachable and the slots of an unplugged CANVAS are cleared.
 
 **Flag off.** With `use_printer_agents` off the agent keeps no connection. `fetch_filament_info()` opens a
 short MQTT session that reads the CANVAS slots and closes again within the GUI thread's three-second

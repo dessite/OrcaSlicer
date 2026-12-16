@@ -916,6 +916,46 @@ TEST_CASE("A failed read after a successful one clears the snapshot readiness an
     CHECK(tray->is_exists);
 }
 
+TEST_CASE("A printer without a connected CANVAS unit gives a ready, empty filament system", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-no-canvas");
+    REQUIRE(machine.obj != nullptr);
+
+    // A unit from an earlier read, before the CANVAS was unplugged.
+    auto doc = Slic3r::FilamentSync::build_ams_print_json(
+        {{Slic3r::FilamentSync::AmsSlot{true, "PLA", "000000FF", "OFkhhUS0", 230}, {}, {}, {}}});
+    // ParseV1_0 resolves these fields through wxGetApp().preset_bundle, even for empty trays.
+    for (auto& tray : doc.at("ams").at("ams").at(0).at("tray")) {
+        tray.erase("tray_info_idx");
+        tray.erase("tray_type");
+    }
+    const auto system = machine.obj->GetFilaSystem();
+    Slic3r::DevFilaSystemParser::ParseV1_0(doc, machine.obj, system.get(), false);
+    REQUIRE(system->GetAmsById("0") != nullptr);
+
+    const nlohmann::json no_canvas = {
+        {"error_code", 0},
+        {"canvas_info", {{"canvas_list", nlohmann::json::array()}}},
+    };
+    FilamentTestCollection filaments;
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas, filaments) == Error::None);
+
+    // The printer answered, so the sync says it has no filament system rather than that it is unreachable.
+    CHECK(machine.obj->is_filament_snapshot_ready());
+    CHECK(machine.obj->m_push_count == 0);
+    CHECK(system->GetAmsById("0") == nullptr);
+}
+
+TEST_CASE("A malformed CANVAS answer publishes nothing", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-bad-canvas");
+    REQUIRE(machine.obj != nullptr);
+
+    FilamentTestCollection filaments;
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, {{"error_code", 0}}, filaments) == Error::BadResponse);
+    CHECK_FALSE(machine.obj->is_filament_snapshot_ready());
+}
+
 TEST_CASE("A snapshot satisfies the checks Sidebar::sync_ams_list runs after the fetch", "[ElegooCC2PrinterAgent]")
 {
     LocalMachine machine("cc2-sync-checks");
@@ -2044,6 +2084,25 @@ TEST_CASE("At flag true the CANVAS read goes through the session", "[ElegooCC2Pr
     rig.finish();
 }
 
+TEST_CASE("A session CANVAS read of a printer without CANVAS succeeds with no units", "[ElegooCC2PrinterAgent]")
+{
+    const bool for_print = GENERATE(false, true);
+    CAPTURE(for_print);
+    AgentRig rig;
+    rig.printer->locked([](FakePrinter& p) {
+        p.canvas = {{"error_code", 0}, {"canvas_info", {{"canvas_list", nlohmann::json::array({{{"connected", 0}}})}}}};
+    });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+
+    CHECK((for_print ? rig.agent->fetch_filament_info_for_print(agent_dev_id) : rig.agent->fetch_filament_info(agent_dev_id)));
+    const auto canvas = rig.agent->dialog_canvas();
+    CHECK(static_cast<bool>(canvas) == for_print);
+    if (canvas)
+        CHECK(canvas->empty());
+    rig.finish();
+}
+
 TEST_CASE("A CANVAS read without a live session fails at once", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
@@ -2763,8 +2822,13 @@ TEST_CASE("A printer without CANVAS starts with an empty slot map", "[ElegooCC2P
     auto printer    = idle_printer();
     printer->canvas = {{"error_code", 0}, {"canvas_info", {{"canvas_list", nlohmann::json::array({{{"connected", 0}}})}}}};
     AgentRig rig(printer);
+    // With or without the print dialog's read, which finds no CANVAS.
+    const bool dialog_read = GENERATE(false, true);
+    CAPTURE(dialog_read);
     REQUIRE(rig.connect());
     REQUIRE(rig.connected());
+    if (dialog_read)
+        REQUIRE(rig.agent->fetch_filament_info_for_print(agent_dev_id));
 
     auto params         = print_params(project(dir.path()));
     params.task_use_ams = false;

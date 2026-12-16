@@ -409,6 +409,18 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::query_canvas(const std::stri
     return error;
 }
 
+ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::apply_canvas_result(MachineObject&          obj,
+                                                                         const nlohmann::json&   canvas_result,
+                                                                         const PresetCollection& filaments)
+{
+    std::vector<CanvasUnit> units;
+    const Error error = parse_canvas_info(canvas_result, units);
+    if (error != Error::None && error != Error::NoCanvas)
+        return error;
+    apply_snapshot(obj, to_ams_slots(units, filaments));
+    return Error::None;
+}
+
 void ElegooCC2PrinterAgent::apply_snapshot(MachineObject& obj, const std::vector<std::array<FilamentSync::AmsSlot, 4>>& slots)
 {
     DevFilaSystemParser::ParseV1_0(FilamentSync::build_ams_print_json(slots, "CANVAS"), &obj, obj.GetFilaSystem().get(), false);
@@ -492,7 +504,8 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::read_system_info(const Targe
     // The token goes only in the query, never in a header, so libcurl has no credential header of Orca's to forward on a redirect.
     auto http = Http::get("http://" + authority(target) + "/system/info?X-Token=" + Http::url_encode(target.token));
     http.timeout_connect(1)
-        .timeout_max(1)
+        // A slow answer on Wi-Fi may take over a second; the query still has the rest of the 3 s budget.
+        .timeout_max(2)
         .size_limit(64 * 1024)
         .on_complete([&](std::string response, unsigned status) {
             body        = std::move(response);
@@ -888,12 +901,10 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (!obj)
             return;
         // The filament presets are needed only to apply valid slots; a failed read withdraws the readiness without them.
+        // A printer with no CANVAS unit connected answered too, with no slots.
         try {
-            std::vector<CanvasUnit> units;
-            if (target_selected() && app->preset_bundle && parse_canvas_info(result, units) == Error::None) {
-                apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
+            if (target_selected() && app->preset_bundle && apply_canvas_result(*obj, result, app->preset_bundle->filaments) == Error::None)
                 return;
-            }
         } catch (const std::exception& e) {
             BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 CANVAS update failed: " << e.what();
         }
@@ -1829,6 +1840,9 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
         } else {
             try {
                 error = parse_canvas_info(answer.get(), units);
+                // A printer with no CANVAS unit connected answered too, with an empty list.
+                if (error == Error::NoCanvas)
+                    error = Error::None;
             } catch (const ElegooCC2Session::Timeout&) {
                 error = Error::Timeout;
             } catch (const ElegooCC2Session::PrinterError&) {
@@ -1943,12 +1957,7 @@ bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
             if (step != Error::None)
                 return step;
 
-            std::vector<CanvasUnit> units;
-            step = parse_canvas_info(canvas_result, units);
-            if (step != Error::None)
-                return step;
-            apply_snapshot(*obj, to_ams_slots(units, preset_bundle->filaments));
-            return Error::None;
+            return apply_canvas_result(*obj, canvas_result, preset_bundle->filaments);
         }();
     } catch (const std::exception&) {
         error = Error::Exception;
