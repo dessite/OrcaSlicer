@@ -252,7 +252,9 @@ unreachable and the slots of an unplugged CANVAS are cleared.
 short MQTT session that reads the CANVAS slots and closes again within the GUI thread's three-second
 budget; Print and Send go through ElegooLink, and the agent's print entry points return
 `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`. A read that finds the session of a flag just turned off still open closes it and
-fails, as closing may take the whole budget; the next read opens its short session.
+fails, as closing may take the whole budget; the next read opens its short session. Whichever notices the flag off
+first, that read, a connect or the session's ten-second check, withdraws the session printer's slots and empties its
+Ext tray, which the short session does not read.
 
 **Flag on: one persistent session.** `connect_printer()` starts `ElegooCC2Session`, one connection per
 printer under one client id, `client_id_for(slicer_uuid)`: `orca` and the first six hex digits of the
@@ -374,8 +376,9 @@ of the same job, so a manual filament change still ends with a CANVAS read, whil
 failure does not carry over. `tray_now`
 comes from `active_tray_id` (-1 sends 255), and is 255 while the CANVAS info lists no connected unit: the printer
 keeps the trays and the active tray of an unplugged CANVAS in its 2005 answer. Unplugging takes the tray out without
-opening a filament change window and ends one that is open, and a run's own read then gives it no tray. Plugged in again,
-the CANVAS has the tray the printer names, though its delta carries the list alone, so that tray's unload is a change. `tray_now` and `hw_switch_state`, from the toolhead filament sensor,
+opening a filament change window and ends one that is open, and a run's own read then gives it no tray. Plugged in again
+during the run, the CANVAS has the tray the printer names, though its delta carries the list alone, so that tray's
+unload is a change; a delta with the list alone gives a run no tray otherwise. `tray_now` and `hw_switch_state`, from the toolhead filament sensor,
 together let the Device tab draw the path from the active slot. An unload ends in one delta that carries
 both the tray leaving (-1) and the sensor going off, so the agent opts in to clearing the path without a tray
 (see Shared opt-ins). An automatic colour change reports no
@@ -411,7 +414,8 @@ a status, with or without an id, or a CANVAS answer shows a CANVAS plugged in or
 the filament read of the Print dialog and of the sync reads it beside the CANVAS, without failing or waiting past its
 budget for it, and checks the connection's generation once both answered. Of all these reads only the answer to the
 latest one counts, whichever arrives first: a caller gets it in place of its own, and an update queued for the GUI
-that a later answer replaced changes nothing. The
+that a later answer replaced changes nothing. The filament read takes the latest answer once it stops waiting; its own
+read, still unanswered then, ends without data and its late answer counts no more. The
 answer's type, colour and nozzle temperatures (tenths of a degree, unlike the CANVAS trays) fill `vt_slot[0]`, the Ext
 tray of the Device tab and of the mapping, so with no CANVAS plugged in a plate filament of that type maps to Ext
 without the unknown external filament warning. A failed or unanswered read, or one without a type and a colour, empties the tray. The agent sets
