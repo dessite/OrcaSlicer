@@ -66,7 +66,6 @@ constexpr char cc2_mqtt_port[]     = "9001";
 constexpr char cc2_default_token[] = "123456"; // What ElegooLink sends when the access code is empty
 constexpr int canvas_request_id    = 1;
 constexpr int canvas_method        = 2005;
-constexpr int spool_method         = 1061; // GetMonoFilamentInfo: the external spool
 
 std::optional<std::string> read_string(const nlohmann::json& obj, const char* key)
 {
@@ -1901,7 +1900,7 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
     nlohmann::json spool_answer; // null: no data
     if (error == Error::None) {
         // The external spool too, for the Print dialog to map to; it neither fails nor holds up the CANVAS read.
-        auto spool  = live->rpc(spool_method, nlohmann::json::object(), remaining(deadline));
+        auto spool  = live->read_external_spool(remaining(deadline));
         auto answer = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
         if (answer.wait_until(deadline) != std::future_status::ready) {
             error = Error::Timeout;
@@ -1921,12 +1920,10 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
                 error = Error::ConnectFailed;
             }
         }
-        if (error == Error::None && spool.wait_until(deadline) == std::future_status::ready) {
-            try {
-                spool_answer = spool.get(); // the answer to the latest read, this one's or a later one's
-            } catch (const std::exception&) {
-                // No live connection: checked below.
-            }
+        if (error == Error::None) {
+            // Answered, failed or out of time: what counts is the answer to the latest read, this one's or a later one's.
+            static_cast<void>(spool.answer.wait_until(deadline));
+            spool_answer = live->settle_external_spool(spool.read);
         }
         // Slots and a spool of a connection that has ended since are not shown as the printer's.
         if (error == Error::None && !m_shared->current(read.attempt, read.generation))

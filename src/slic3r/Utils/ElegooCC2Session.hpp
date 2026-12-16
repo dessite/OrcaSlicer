@@ -121,6 +121,16 @@ public:
     ElegooCC2Status status_snapshot() const;
     // The answer to the latest read of the external spool (1061) answered on this connection; null for none or a failure.
     nlohmann::json external_spool() const;
+    // A caller's read of the external spool: its number (0 when it was not sent) and its answer, as rpc gives it.
+    struct SpoolRead
+    {
+        std::uint64_t read = 0;
+        std::future<nlohmann::json> answer;
+    };
+    SpoolRead read_external_spool(std::chrono::milliseconds timeout);
+    // external_spool() once the caller's read is over: a read still unanswered ends now as one that failed, unless a
+    // later read was answered, and its answer then changes nothing. A read that was not sent gives no data.
+    nlohmann::json settle_external_spool(std::uint64_t read);
     // The status for a decision: nullopt while the session is not ready or repairs a gap in the deltas with a full
     // status, since the model may then miss a change the printer made.
     std::optional<ElegooCC2Status> synced_status() const;

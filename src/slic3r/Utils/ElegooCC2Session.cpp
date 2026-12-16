@@ -152,18 +152,19 @@ struct Connection
 
     Clock::time_point due() const { return Clock::now() + timings.rpc_default; }
 
-    void request(int method,
-                 const json& params,
-                 Clock::time_point deadline,
-                 Purpose purpose,
-                 std::optional<std::promise<json>> promise = {},
-                 std::string uuid                          = {},
-                 std::optional<JobCommand> command         = {})
+    // The request's id, 0 for one that was not sent.
+    std::uint64_t request(int method,
+                          const json& params,
+                          Clock::time_point deadline,
+                          Purpose purpose,
+                          std::optional<std::promise<json>> promise = {},
+                          std::string uuid                          = {},
+                          std::optional<JobCommand> command         = {})
     {
         if (closed) {
             if (promise)
                 promise->set_exception(std::make_exception_ptr(ElegooCC2Session::NotSent()));
-            return;
+            return 0;
         }
         // Counted across connections: the reply topic stays the same, so an answer the printer still sends for an
         // earlier connection must match no request of this one. 1 is the id of a short session's CANVAS read
@@ -188,9 +189,11 @@ struct Connection
             calls.erase(it);
             if (purpose != Purpose::Caller)
                 fail("request_not_sent");
-        } else if (method == 2005) {
-            canvas_run = status.run_serial(); // only a read that went out is the run's read
+            return 0;
         }
+        if (method == 2005)
+            canvas_run = status.run_serial(); // only a read that went out is the run's read
+        return id;
     }
 
     // The answers to the reads of this method sent before the request `before` no longer count.
@@ -450,8 +453,10 @@ struct Connection
             // Nothing the session received since it asked for this full status changes the job, or it would be overtaken. What
             // the model knows still counts: the printer may name a job that is over until the next one has its own uuid.
             const JobCommand& command = *call.command;
-            if (!error && shows(*result, command) && allows(status, command.method, command.job))
-                return request(command.method, command.params, call.deadline, Purpose::Caller, std::move(call.promise));
+            if (!error && shows(*result, command) && allows(status, command.method, command.job)) {
+                request(command.method, command.params, call.deadline, Purpose::Caller, std::move(call.promise));
+                return;
+            }
             error = Clock::now() < call.deadline ? std::make_exception_ptr(ElegooCC2Session::Stale()) :
                                                    std::make_exception_ptr(ElegooCC2Session::Expired());
         }
@@ -818,6 +823,34 @@ json ElegooCC2Session::external_spool() const
 {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     return m_state->connection && m_state->connection->ready() ? m_state->connection->spool : json();
+}
+
+ElegooCC2Session::SpoolRead ElegooCC2Session::read_external_spool(std::chrono::milliseconds timeout)
+{
+    std::promise<json> promise;
+    SpoolRead read{0, promise.get_future()};
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    const auto& link = m_state->connection;
+    if (!link || !link->ready())
+        promise.set_exception(std::make_exception_ptr(NotSent()));
+    else
+        read.read = link->request(1061, {}, Clock::now() + timeout, Connection::Purpose::Caller, std::move(promise));
+    return read;
+}
+
+json ElegooCC2Session::settle_external_spool(std::uint64_t read)
+{
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    const auto& link = m_state->connection;
+    if (read == 0 || !link || !link->ready())
+        return {};
+    // The caller no longer waits: the read ends as a failure, so an answer it may still get counts no more than one
+    // to an earlier read, and an earlier answer queued for the GUI no longer matches.
+    if (read > link->last_spool) {
+        link->last_spool = read;
+        link->spool      = json();
+    }
+    return link->spool;
 }
 
 std::optional<ElegooCC2Status> ElegooCC2Session::synced_status() const

@@ -105,6 +105,9 @@ struct Options
     json spool_answer = {{"error_code", 0}};
     bool refuse_spool = false, drop_spool = false;
     unsigned late_spool = 0; // as late_full, for the nth external spool read
+    // When set, the answer to the external spool reads from the nth one on.
+    json later_spool_answer;
+    unsigned later_spool_from = 0;
 };
 
 struct Observations
@@ -495,6 +498,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     if (options.drop_spool)
                         continue;
                     result = options.refuse_spool ? json{{"error_code", 1}} : options.spool_answer;
+                    if (!options.later_spool_answer.is_null() && seen->spool_reads >= options.later_spool_from)
+                        result = options.later_spool_answer;
                     break;
                 case 9021: // The printer stops reading, as on a stalled link.
                     until([&] { return seen->release_reads.load(); }, 20s);
@@ -2262,6 +2267,48 @@ TEST_CASE("An external spool answer that comes after the answer to a later read 
     REQUIRE_FALSE(spools.empty());
     CHECK(spools.back() == SPOOL_1061);
     CHECK(std::find(spools.begin(), spools.end(), json()) == spools.end());
+}
+
+TEST_CASE("A caller's external spool read counts the answer to a later read once both are answered", "[ElegooCC2Session]")
+{
+    // The caller's read answers PLA; the session's own read after an unplug, sent later, answers PETG or a refusal.
+    const bool refused = GENERATE(false, true);
+    CAPTURE(refused);
+    const json petg = {{"error_code", 0},
+                       {"mono_filament_info", {{"filament_color", "#202020"}, {"filament_type", "PETG"}}}};
+    Options o;
+    o.spool_answer       = SPOOL_1061;
+    o.later_spool_answer = refused ? json{{"error_code", 1}} : petg;
+    o.later_spool_from   = 3;
+    o.canvas_tray        = 1;
+    o.first_job          = {{"external_device", {{"camera", true}, {"type", "0303"}, {"u_disk", false}}}};
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.spools().size() == 1; }));
+
+    auto read = p.session->read_external_spool(1s);
+    REQUIRE(read.read != 0);
+    REQUIRE(read.answer.wait_for(2s) == std::future_status::ready);
+    CHECK(read.answer.get() == SPOOL_1061);
+    p.session->rpc(9031, UNPLUG_6000, 1s).wait();
+    REQUIRE(until([&] { return p.spools().size() == 3; }));
+    CHECK(p.session->settle_external_spool(read.read) == (refused ? json() : petg));
+}
+
+TEST_CASE("A caller's external spool read that is not answered in time ends without data", "[ElegooCC2Session]")
+{
+    Options o;
+    o.spool_answer = SPOOL_1061;
+    o.late_spool   = 2; // the caller's read: its answer would come only after a later read's
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.spools().size() == 1; }));
+
+    auto read = p.session->read_external_spool(1s);
+    REQUIRE(until([&] { return p.seen->spool_reads == 2; }));
+    // The caller gives up before the session times the read out: an earlier answer no longer counts.
+    CHECK(p.session->settle_external_spool(read.read) == json());
+    CHECK(p.session->external_spool() == json());
 }
 
 TEST_CASE("A resync reads the external spool again", "[ElegooCC2Session]")
