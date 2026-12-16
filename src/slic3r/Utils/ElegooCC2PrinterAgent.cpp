@@ -1114,8 +1114,31 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (read_flag())
             return;
         BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 session closed: use_printer_agents is off";
-        set_session_mode(false);
+        leave_session_mode();
+    }
+
+    // GUI thread, outside every mutex: use_printer_agents is off. Leaves session mode, with no session, timer or command
+    // left running, and withdraws what the session showed of its printer: the slots, and the external spool, which the
+    // read without a session does not show. Whether a session, timer or command still ran.
+    bool leave_session_mode()
+    {
+        std::string device;
+        bool was_on = false, running = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            running      = session || timer.joinable() || !commands.empty();
+            was_on       = session_mode || running;
+            session_mode = false;
+            device       = dev_id;
+        }
+        if (!was_on)
+            return false;
         leave();
+        if (MachineObject* obj = find_machine(running_app(), device)) {
+            mark_snapshot_failed(*obj);
+            apply_external_spool(*obj, nlohmann::json());
+        }
+        return running;
     }
 
     void set_session_mode(bool on)
@@ -1664,8 +1687,11 @@ int ElegooCC2PrinterAgent::send_message(std::string, std::string, int, int) { re
 // Runs on the GUI thread. With use_printer_agents off nothing connects: the filament read opens its own short session.
 int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params)
 {
-    const bool use_session = m_shared->read_flag();
-    m_shared->set_session_mode(use_session);
+    if (!m_shared->read_flag()) {
+        m_shared->leave_session_mode();
+        return BAMBU_NETWORK_SUCCESS;
+    }
+    m_shared->set_session_mode(true);
     std::string confirmed_sn;
     {
         std::lock_guard<std::mutex> lock(m_shared->mutex);
@@ -1673,8 +1699,6 @@ int ElegooCC2PrinterAgent::connect_printer(const PrinterConnectionParams& params
             confirmed_sn = m_shared->session->confirmed_sn();
     }
     m_shared->leave();
-    if (!use_session)
-        return BAMBU_NETWORK_SUCCESS;
 
     // The access code comes from the preset only, never from the connection parameters.
     const auto target = m_shared->resolve(params.dev_id);
@@ -1977,19 +2001,8 @@ bool ElegooCC2PrinterAgent::fetch_filament_info(std::string dev_id, FilamentSync
     // use_printer_agents is off: commands answer as in PR-1 from now on. If it was just turned off, the short session below
     // must not overlap the persistent one with the same client id, and closing that may take the GUI thread's budget, so
     // this read fails and the next one takes the PR-1 path. With nothing open the PR-1 read runs at once.
-    bool open = false;
-    {
-        std::lock_guard<std::mutex> lock(m_shared->mutex);
-        m_shared->session_mode = false;
-        open = m_shared->session || m_shared->timer.joinable() || !m_shared->commands.empty();
-    }
-    if (open) {
-        m_shared->leave();
+    if (m_shared->leave_session_mode()) {
         BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 session closed before the filament read: use_printer_agents is off";
-        if (MachineObject* obj = find_machine(running_app(), dev_id)) {
-            mark_snapshot_failed(*obj);
-            apply_external_spool(*obj, nlohmann::json()); // the read without a session reads no external spool
-        }
         return false;
     }
     // Without the application (unit tests only) the read below has no preset or machine to work with.
