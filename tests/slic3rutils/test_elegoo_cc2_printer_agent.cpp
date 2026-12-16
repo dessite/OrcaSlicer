@@ -23,6 +23,7 @@
 #include "libslic3r/Zipper.hpp"
 #include "libslic3r/Utils.hpp"
 #include "slic3r/GUI/DeviceCore/DevConfigUtil.h"
+#include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include "slic3r/GUI/DeviceCore/DevExtruderSystem.h"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
@@ -659,6 +660,83 @@ struct LocalMachine
 
 } // namespace
 
+// The external spool as the CC2 answers a read of it (method 1061; no-CANVAS check run 2, 2026-12-16, sniff line 132).
+const char* const SPOOL_1061 = R"({"error_code":0,"mono_filament_info":{"brand":"ELEGOO","filament_code":"0x0001",
+"filament_color":"#FFFFFF","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":2300,"min_nozzle_temp":1900,"status":0,
+"tray_id":0}})";
+
+TEST_CASE("The external spool read gives the type, colour and nozzle temperatures of the answer", "[ElegooCC2PrinterAgent]")
+{
+    const auto spool = ElegooCC2PrinterAgent::parse_external_spool(nlohmann::json::parse(SPOOL_1061));
+    REQUIRE(spool);
+    CHECK(spool->type == "PLA");
+    CHECK(spool->color == "FFFFFFFF");
+    // The answer gives the temperatures in tenths of a degree.
+    CHECK(spool->min_nozzle_temp == 190);
+    CHECK(spool->max_nozzle_temp == 230);
+
+    auto answer = nlohmann::json::parse(SPOOL_1061);
+    answer["mono_filament_info"].erase("min_nozzle_temp");
+    answer["mono_filament_info"]["max_nozzle_temp"] = "2300";
+    const auto without_temps = ElegooCC2PrinterAgent::parse_external_spool(answer);
+    REQUIRE(without_temps);
+    CHECK(without_temps->min_nozzle_temp == 0);
+    CHECK(without_temps->max_nozzle_temp == 0);
+}
+
+TEST_CASE("An external spool answer that does not name a filament gives no data", "[ElegooCC2PrinterAgent]")
+{
+    auto answer      = nlohmann::json::parse(SPOOL_1061);
+    const auto field = GENERATE(as<std::string>{}, "error_code", "no error_code", "mono_filament_info", "filament_type", "empty type",
+                                "filament_color", "short color", "not an object");
+    CAPTURE(field);
+    auto& info = answer["mono_filament_info"];
+    if (field == "error_code")
+        answer["error_code"] = 1;
+    else if (field == "no error_code")
+        answer.erase("error_code");
+    else if (field == "mono_filament_info")
+        answer.erase("mono_filament_info");
+    else if (field == "filament_type")
+        info.erase("filament_type");
+    else if (field == "empty type")
+        info["filament_type"] = " ";
+    else if (field == "filament_color")
+        info.erase("filament_color");
+    else if (field == "short color")
+        info["filament_color"] = "#FFF";
+    else
+        answer = nullptr;
+    CHECK_FALSE(ElegooCC2PrinterAgent::parse_external_spool(answer));
+}
+
+TEST_CASE("The external spool fills the Ext tray and a read without one empties it", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-external-spool");
+    REQUIRE(machine.obj != nullptr);
+    REQUIRE(machine.obj->vt_slot.size() == 1);
+    const bool listed = machine.obj->ams_support_virtual_tray;
+
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, nlohmann::json::parse(SPOOL_1061));
+    const Slic3r::DevAmsTray& ext = machine.obj->vt_slot[0];
+    CHECK(ext.id == std::to_string(VIRTUAL_TRAY_MAIN_ID));
+    CHECK(ext.is_tray_info_ready());
+    CHECK(ext.m_fila_type == "PLA");
+    CHECK(ext.color == "FFFFFFFF");
+    CHECK(ext.cols == std::vector<std::string>{"FFFFFFFF"});
+    CHECK(ext.nozzle_temp_min == "190");
+    CHECK(ext.nozzle_temp_max == "230");
+    // Read only, and not one of the slots the sync takes the project's filaments from.
+    CHECK(ext.setting_id.empty());
+    CHECK(machine.obj->ams_support_virtual_tray == listed);
+
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, nlohmann::json{{"error_code", 0}});
+    CHECK(machine.obj->vt_slot[0].id == std::to_string(VIRTUAL_TRAY_MAIN_ID));
+    CHECK_FALSE(machine.obj->vt_slot[0].is_tray_info_ready());
+    CHECK(machine.obj->vt_slot[0].m_fila_type.empty());
+    CHECK(machine.obj->vt_slot[0].nozzle_temp_max.empty());
+}
+
 TEST_CASE("A CC2 preset with a host yields a target bound to its device id", "[ElegooCC2PrinterAgent]")
 {
     const auto config = make_printer_config(printer_ip, "", "abc");
@@ -1101,6 +1179,7 @@ struct FakePrinter
     std::atomic<bool> other_serial{false}; // /system/info reports another CC2
     std::atomic<bool> refuse_token{false}; // /system/info answers 401
     std::atomic<bool> silent_canvas{false}; // CANVAS reads go unanswered
+    std::atomic<bool> silent_spool{false};  // external spool reads (1061) go unanswered
     std::atomic<bool> drop_on_canvas{false}; // the next CANVAS read closes the connection instead of an answer
     // While set, /system/info answers and CANVAS answers wait (held reports that one waits); a start sets
     // hold_canvas when hold_canvas_after_start is set.
@@ -1382,6 +1461,10 @@ std::function<void(Session&)> printer_broker(std::shared_ptr<FakePrinter> printe
                     result = *answer;
                     break;
                 }
+                case 1061:
+                    if (printer->silent_spool)
+                        continue;
+                    break;
                 case 1021:
                 case 1022:
                 case 1023:
@@ -2073,8 +2156,11 @@ TEST_CASE("At flag true the CANVAS read goes through the session", "[ElegooCC2Pr
     const auto reads = rig.printer->count(2005);
 
     // No application here, so there is no machine to apply the slots to: the parsed read is the success.
+    const auto spool_reads = rig.printer->count(1061);
     CHECK(rig.agent->fetch_filament_info_for_print(agent_dev_id));
     CHECK(rig.printer->count(2005) == reads + 1);
+    // The external spool too, for the dialog to map to.
+    CHECK(rig.printer->count(1061) == spool_reads + 1);
     CHECK(rig.printer->connections == 1);
     const auto canvas = rig.agent->dialog_canvas();
     REQUIRE(canvas);
@@ -2100,6 +2186,19 @@ TEST_CASE("A session CANVAS read of a printer without CANVAS succeeds with no un
     CHECK(static_cast<bool>(canvas) == for_print);
     if (canvas)
         CHECK(canvas->empty());
+    rig.finish();
+}
+
+TEST_CASE("An unanswered external spool read does not fail the session's filament read", "[ElegooCC2PrinterAgent]")
+{
+    AgentRig rig;
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.printer->silent_spool = true;
+    const auto start = Clock::now();
+    CHECK(rig.agent->fetch_filament_info(agent_dev_id));
+    // Within the GUI thread's budget.
+    CHECK(Clock::now() - start < 3500ms);
     rig.finish();
 }
 

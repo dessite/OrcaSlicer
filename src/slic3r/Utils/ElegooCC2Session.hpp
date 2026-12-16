@@ -39,6 +39,8 @@ public:
         // A failure with a reason ends the session, except "too_many_clients", which retries after too_many_clients_retry.
         std::function<void(std::uint64_t, bool, std::string)> on_connect;
         std::function<void(std::uint64_t, nlohmann::json)> on_canvas;
+        // A read of the external spool (1061) the session made on its own: its answer, null for one that failed.
+        std::function<void(std::uint64_t, nlohmann::json)> on_spool;
     };
 
     struct PrinterError : std::runtime_error

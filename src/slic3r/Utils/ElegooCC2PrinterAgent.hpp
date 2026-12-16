@@ -70,6 +70,15 @@ public:
 
     using CanvasUnit = std::array<CanvasTray, 4>;
 
+    // The filament on the external spool, as a read of it (method 1061) names it.
+    struct ExternalSpool
+    {
+        std::string type;
+        std::string color; // RRGGBBAA
+        int min_nozzle_temp = 0; // °C, 0 when not reported
+        int max_nozzle_temp = 0;
+    };
+
     // The integer at key of object within T's range; nullopt for anything else, a float or a missing key included.
     template<class T> static std::optional<T> integer(const nlohmann::json& object, const char* key)
     {
@@ -92,6 +101,8 @@ public:
     static Error parse_canvas_info(const nlohmann::json& result, std::vector<CanvasUnit>& out);
     static std::vector<std::array<FilamentSync::AmsSlot, 4>> to_ams_slots(const std::vector<CanvasUnit>& units,
                                                                           const PresetCollection& filaments);
+    // The spool of an answer to 1061 that names its filament type and colour; nullopt for anything else.
+    static std::optional<ExternalSpool> parse_external_spool(const nlohmann::json& result_1061);
 
     struct Target
     {
@@ -126,6 +137,9 @@ public:
     static Error apply_canvas_result(MachineObject& obj, const nlohmann::json& canvas_result, const PresetCollection& filaments);
     // Publishes a complete CANVAS read into the machine.
     static void apply_snapshot(MachineObject& obj, const std::vector<std::array<FilamentSync::AmsSlot, 4>>& slots);
+    // Publishes the external spool of an answer to 1061 as the machine's Ext tray, read only; an answer without one, or
+    // a failed read (null), empties it.
+    static void apply_external_spool(MachineObject& obj, const nlohmann::json& result_1061);
     static void mark_snapshot_ready(MachineObject& obj);
     // Leaves the trays alone; only the readiness of the snapshot is withdrawn.
     static void mark_snapshot_failed(MachineObject& obj);

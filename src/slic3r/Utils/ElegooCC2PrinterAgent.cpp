@@ -19,6 +19,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/format.hpp"
+#include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
 #include "slic3r/GUI/DeviceCore/DevManager.h"
 #include "slic3r/GUI/DeviceManager.hpp"
@@ -65,6 +66,7 @@ constexpr char cc2_mqtt_port[]     = "9001";
 constexpr char cc2_default_token[] = "123456"; // What ElegooLink sends when the access code is empty
 constexpr int canvas_request_id    = 1;
 constexpr int canvas_method        = 2005;
+constexpr int spool_method         = 1061; // GetMonoFilamentInfo: the external spool
 
 std::optional<std::string> read_string(const nlohmann::json& obj, const char* key)
 {
@@ -427,6 +429,46 @@ void ElegooCC2PrinterAgent::apply_snapshot(MachineObject& obj, const std::vector
     mark_snapshot_ready(obj);
 }
 
+std::optional<ElegooCC2PrinterAgent::ExternalSpool> ElegooCC2PrinterAgent::parse_external_spool(const nlohmann::json& result_1061)
+{
+    if (!result_1061.is_object() || integer<int>(result_1061, "error_code") != 0)
+        return std::nullopt;
+    const auto info = result_1061.find("mono_filament_info");
+    if (info == result_1061.end() || !info->is_object())
+        return std::nullopt;
+    ExternalSpool spool;
+    spool.type       = normalize_type(read_string(*info, "filament_type").value_or(""));
+    const auto color = FilamentSync::parse_hex_rgb(read_string(*info, "filament_color").value_or(""));
+    if (spool.type.empty() || !color)
+        return std::nullopt;
+    spool.color = *color;
+    // In tenths of a degree here, unlike the CANVAS trays (2300 for 230 °C).
+    const auto celsius    = [&](const char* key) { return std::max(0, integer<int>(*info, key).value_or(0) / 10); };
+    spool.min_nozzle_temp = celsius("min_nozzle_temp");
+    spool.max_nozzle_temp = celsius("max_nozzle_temp");
+    return spool;
+}
+
+void ElegooCC2PrinterAgent::apply_external_spool(MachineObject& obj, const nlohmann::json& result_1061)
+{
+    if (obj.vt_slot.empty())
+        return;
+    // Set field by field rather than through parse_vt_tray, which would list the Ext tray among the slots the sync takes
+    // the project's filaments from. No preset id: the spool is only shown and mapped by its type and colour.
+    DevAmsTray ext(std::to_string(VIRTUAL_TRAY_MAIN_ID));
+    if (const auto spool = parse_external_spool(result_1061)) {
+        ext.m_fila_type = spool->type;
+        ext.UpdateColorFromStr(spool->color);
+        ext.cols  = {spool->color};
+        ext.ctype = 1;
+        if (spool->min_nozzle_temp > 0)
+            ext.nozzle_temp_min = std::to_string(spool->min_nozzle_temp);
+        if (spool->max_nozzle_temp > 0)
+            ext.nozzle_temp_max = std::to_string(spool->max_nozzle_temp);
+    }
+    obj.vt_slot[0] = std::move(ext);
+}
+
 void ElegooCC2PrinterAgent::mark_snapshot_ready(MachineObject& obj)
 {
     obj.printer_type = cc2_model_id;
@@ -787,6 +829,9 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         callbacks.on_canvas = [to_gui, id](std::uint64_t gen, nlohmann::json result) {
             to_gui([id, gen, result = std::move(result)](Shared& self) { self.canvas(id, gen, result); });
         };
+        callbacks.on_spool = [to_gui, id](std::uint64_t gen, nlohmann::json result) {
+            to_gui([id, gen, result = std::move(result)](Shared& self) { self.spool(id, gen, result); });
+        };
         auto started = ElegooCC2Session::start(target, mqtt_port, client_id, std::move(callbacks), timings, std::move(confirmed_sn));
         std::lock_guard<std::mutex> lock(mutex);
         session = std::move(started);
@@ -909,6 +954,24 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 CANVAS update failed: " << e.what();
         }
         mark_snapshot_failed(*obj);
+    }
+
+    // GUI thread. A read of the external spool the session made on its own (at connect, after a resync, or when a CANVAS
+    // was plugged in or out) shows it on the Ext tray; a failed one (null) empties it.
+    void spool(std::uint64_t id, std::uint64_t gen, const nlohmann::json& result)
+    {
+        if (!current(id, gen))
+            return;
+        GUI::GUI_App* app = running_app();
+        if (!app || app->is_closing() || !target_selected())
+            return;
+        std::string device;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            device = dev_id;
+        }
+        if (MachineObject* obj = find_machine(app, device))
+            apply_external_spool(*obj, result);
     }
 
     // GUI thread.
@@ -1833,7 +1896,10 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
         error = Error::NoTarget;
     if (error == Error::None && !live->ready())
         error = Error::ConnectFailed;
+    std::optional<std::future<nlohmann::json>> spool;
     if (error == Error::None) {
+        // The external spool too, for the Print dialog to map to; it neither fails nor holds up the CANVAS read.
+        spool.emplace(live->rpc(spool_method, nlohmann::json::object(), remaining(deadline)));
         auto answer = live->rpc(canvas_method, nlohmann::json::object(), remaining(deadline));
         if (answer.wait_until(deadline) != std::future_status::ready) {
             error = Error::Timeout;
@@ -1867,6 +1933,15 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
         } else {
             try {
                 apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
+                nlohmann::json spool_answer;
+                if (spool && spool->wait_until(deadline) == std::future_status::ready) {
+                    try {
+                        spool_answer = spool->get();
+                    } catch (const std::exception&) {
+                        // No answer, a refusal or a malformed one: no data.
+                    }
+                }
+                apply_external_spool(*obj, spool_answer);
             } catch (const std::exception&) {
                 error = Error::Exception;
             }

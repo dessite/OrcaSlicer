@@ -41,6 +41,7 @@ struct Events
 {
     bool connected = false;
     std::optional<json> canvas;
+    std::optional<json> spool;
     std::optional<json> status;
 };
 
@@ -78,7 +79,7 @@ bool shows(const json& full, const JobCommand& command)
 // and shutdown. Only the worker drives the transport and delivers callbacks, always outside that mutex.
 struct Connection
 {
-    enum class Purpose { Caller, FullStatus, InitialCanvas, InitialStorage, Canvas, JobCanvas, Layers };
+    enum class Purpose { Caller, FullStatus, InitialCanvas, InitialStorage, InitialSpool, Canvas, JobCanvas, Layers, Spool };
     struct Call
     {
         int method;
@@ -120,6 +121,12 @@ struct Connection
     std::optional<std::uint64_t> canvas_run;        // the status's run when the latest CANVAS read was sent
     std::optional<int> last_delta_id;               // of the latest delta received, taken by the model or not
     std::string layer_uuid;
+    // What the external spool read (1061) depends on, as last reported: whether a CANVAS unit is plugged in, and the
+    // external device type.
+    std::optional<bool> canvas_plugged;
+    json device_type;
+    std::optional<json> spool;  // the answer to the latest external spool read the session made, null for one that failed
+    std::uint64_t last_spool = 0; // that read
     std::string failure_code = "transport_closed";
     Clock::time_point registration_deadline, last_pong, next_ping, next_heartbeat;
 
@@ -232,6 +239,29 @@ struct Connection
         return std::any_of(calls.begin(), calls.end(), [](const auto& entry) { return entry.second.purpose == Purpose::Canvas; });
     }
 
+    // The external spool is read only on request (1061, in no status). Plugging a CANVAS in or out, or another external
+    // device, may change it.
+    void watch_spool(const json& frame)
+    {
+        bool changed = false;
+        if (const auto device = frame.find("external_device"); device != frame.end() && device->is_object() && device->contains("type")) {
+            changed     = !device_type.is_null() && device_type != device->at("type");
+            device_type = device->at("type");
+        }
+        if (const auto canvas = frame.find("canvas_info"); canvas != frame.end() && canvas->is_object()) {
+            if (const auto list = canvas->find("canvas_list"); list != canvas->end() && list->is_array()) {
+                const bool plugged = std::any_of(list->begin(), list->end(), [](const json& unit) {
+                    return unit.is_object() && Agent::integer<int>(unit, "connected") == 1;
+                });
+                changed        = changed || (canvas_plugged && *canvas_plugged != plugged);
+                canvas_plugged = plugged;
+            }
+        }
+        // Before the first full status the read at connect is still to be sent.
+        if (changed && full_received)
+            request(1061, {}, due(), Purpose::Spool);
+    }
+
     // A run that prints without a known tray reads the CANVAS once, unless a read was sent during the run: without it
     // the run's first colour change, from a tray left from the run before, would go unseen.
     void read_job_canvas()
@@ -242,6 +272,7 @@ struct Connection
 
     void status_frame(const json& frame, std::optional<int> delta_id, Events& events)
     {
+        watch_spool(frame);
         if (delta_id) {
             overtake_calls(frame);
             if (!last_delta_id) {
@@ -326,13 +357,15 @@ struct Connection
                     changing_filament.reset();
                 status_frame(*result, {}, events);
                 if (first) {
-                    initial_reads = 2;
+                    initial_reads = 3;
                     request(2005, {}, due(), Purpose::InitialCanvas);
                     request(1048, {{"storage_media", "local"}}, due(), Purpose::InitialStorage);
+                    request(1061, {}, due(), Purpose::InitialSpool);
                 } else if (resync) {
                     // A resync after a gap: a CANVAS change may have been in the deltas it lost, and a full status has
-                    // no CANVAS info.
+                    // no CANVAS info, nor the external spool.
                     request(2005, {}, due(), Purpose::Canvas);
+                    request(1061, {}, due(), Purpose::Spool);
                     reread_for_commands();
                 }
             } else if (call.purpose == Purpose::FullStatus) {
@@ -351,6 +384,7 @@ struct Connection
                     merged["canvas_info"].update(call.canvas); // the deltas since the read are newer
                     result = &merged;
                     canvas = merged;
+                    watch_spool(merged);
                 }
             }
             // A job's read counts only while the run it was sent for still needs its tray; otherwise it changes nothing.
@@ -377,17 +411,28 @@ struct Connection
             }
             if (ready())
                 events.status = status.push_status();
+        } else if (call.purpose == Purpose::InitialSpool || call.purpose == Purpose::Spool) {
+            // The answer to the latest read counts, whichever arrives first. One that fails leaves no data.
+            if (id > last_spool) {
+                last_spool = id;
+                spool      = error ? json() : *result;
+                if (announced)
+                    events.spool = spool;
+            }
         } else if (call.purpose == Purpose::Layers && !error) {
             if (auto layers = Agent::integer<int>(*result, "layer")) {
                 status.set_total_layers(call.uuid, *layers);
                 events.status = status.push_status();
             }
         }
-        if ((call.purpose == Purpose::InitialCanvas || call.purpose == Purpose::InitialStorage) && --initial_reads == 0) {
+        if ((call.purpose == Purpose::InitialCanvas || call.purpose == Purpose::InitialStorage ||
+             call.purpose == Purpose::InitialSpool) &&
+            --initial_reads == 0) {
             announced        = true;
             events.connected = true;
             // The merged CANVAS info: a delta's list that came after the initial read is newer than that read.
             events.canvas    = status.canvas_result();
+            events.spool     = spool;
             events.status    = status.push_status();
             next_heartbeat   = Clock::now() + timings.heartbeat;
         }
@@ -538,6 +583,8 @@ struct ElegooCC2Session::State
             callbacks.on_connect(gen, true, "");
         if (events.canvas && !stopping && callbacks.on_canvas)
             callbacks.on_canvas(gen, std::move(*events.canvas));
+        if (events.spool && !stopping && callbacks.on_spool)
+            callbacks.on_spool(gen, std::move(*events.spool));
         if (events.status && !stopping && callbacks.on_status)
             callbacks.on_status(gen, std::move(*events.status));
     }

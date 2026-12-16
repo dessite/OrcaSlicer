@@ -101,6 +101,9 @@ struct Options
     // The tray in the toolhead each CANVAS read reports: the first read's, then every later one's.
     int canvas_tray       = -1;
     int later_canvas_tray = -1;
+    // The answers to the external spool reads (1061): the result, an error code or none.
+    json spool_answer = {{"error_code", 0}};
+    bool refuse_spool = false, drop_spool = false;
 };
 
 struct Observations
@@ -119,6 +122,8 @@ struct Observations
     std::vector<json> job_commands; // the method and the params of every pause, stop and resume
     std::atomic<unsigned> canvases{0}, null_canvases{0};
     std::vector<json> canvas_results;
+    std::atomic<unsigned> spool_reads{0};
+    std::vector<json> spools; // what on_spool handed over
     std::atomic<unsigned> storage_reads{0}, release_storage{0};
     std::atomic<unsigned> large_requests{0}; // method 9022
     std::atomic<bool> release_reads{false};  // ends the pause in reading that method 9021 begins
@@ -481,6 +486,15 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                 case 9030: // A delta without an id that says the params.
                     delta_without_id(req.at("params"));
                     break;
+                case 9031: // A delta that says the params.
+                    delta(++delta_id, req.at("params"));
+                    break;
+                case 1061:
+                    ++seen->spool_reads;
+                    if (options.drop_spool)
+                        continue;
+                    result = options.refuse_spool ? json{{"error_code", 1}} : options.spool_answer;
+                    break;
                 case 9021: // The printer stops reading, as on a stalled link.
                     until([&] { return seen->release_reads.load(); }, 20s);
                     continue;
@@ -568,6 +582,11 @@ struct Printer
                 s->failures.push_back(std::move(reason));
             }
         };
+        cb.on_spool = [s = seen](std::uint64_t gen, json spool) {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->callbacks[gen].push_back("spool");
+            s->spools.push_back(std::move(spool));
+        };
         cb.on_canvas = [s = seen](std::uint64_t gen, json canvas) {
             std::lock_guard<std::mutex> lock(s->mutex);
             s->callbacks[gen].push_back("canvas");
@@ -590,7 +609,20 @@ struct Printer
         return until([&] { return seen->connects > 0 && session->ready(); });
     }
     std::future<json> call(int method, std::chrono::milliseconds timeout = 1s) { return session->rpc(method, json::object(), timeout); }
+    std::vector<json> spools()
+    {
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        return seen->spools;
+    }
 };
+
+// The external spool as the CC2 answers a read of it (method 1061; no-CANVAS check run 2, 2026-12-16, sniff line 132).
+const json SPOOL_1061 = json::parse(R"({"error_code":0,"mono_filament_info":{"brand":"ELEGOO","filament_code":"0x0001",
+"filament_color":"#FFFFFF","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":2300,"min_nozzle_temp":1900,"status":0,
+"tray_id":0}})");
+// The CANVAS unplugged on a running printer (same check, sniff line 545).
+const json UNPLUG_6000 = json::parse(
+    R"({"canvas_info":{"canvas_list":[{"canvas_id":0,"connected":0,"tray_list":[]}]},"external_device":{"type":"0"}})");
 } // namespace
 
 TEST_CASE("A session connects, registers and exposes the validated printer identity", "[ElegooCC2Session]")
@@ -625,7 +657,7 @@ TEST_CASE("A session connects, registers and exposes the validated printer ident
     p.finish();
 }
 
-TEST_CASE("Each generation announces connection before its initial CANVAS and status callbacks", "[ElegooCC2Session]")
+TEST_CASE("Each generation announces connection before its initial CANVAS, external spool and status callbacks", "[ElegooCC2Session]")
 {
     Options o;
     o.answer_optional          = GENERATE(true, false);
@@ -633,8 +665,8 @@ TEST_CASE("Each generation announces connection before its initial CANVAS and st
     auto t                     = timings();
     t.rpc_default              = 650ms;
     Printer p(o, 2, t);
-    // An unanswered initial CANVAS read is reported too, as null.
-    const std::vector<std::string> expected{"connect", "canvas", "status"};
+    // An unanswered initial CANVAS read is reported too, as null. The external spool read answers either way.
+    const std::vector<std::string> expected{"connect", "canvas", "spool", "status"};
     for (unsigned attempt = 1; attempt <= 2; ++attempt) {
         REQUIRE(until([&] { return p.seen->storage_reads == attempt; }));
         CHECK_FALSE(p.session->ready());
@@ -2136,4 +2168,65 @@ TEST_CASE("A command that timed out behind a stalled write never reaches the pri
     REQUIRE(drained);
     CHECK_FALSE(command_arrived);
     p.finish();
+}
+
+TEST_CASE("A session reads the external spool when it connects and hands the answer over after the connection", "[ElegooCC2Session]")
+{
+    Options o;
+    o.spool_answer = SPOOL_1061;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return !p.spools().empty(); }));
+    CHECK(p.seen->spool_reads == 1);
+    CHECK(p.spools() == std::vector<json>{SPOOL_1061});
+    const auto events = p.seen->events_for(p.session->generation());
+    CHECK(std::find(events.begin(), events.end(), "connect") < std::find(events.begin(), events.end(), "spool"));
+}
+
+TEST_CASE("Unplugging the CANVAS or another external device reads the external spool again", "[ElegooCC2Session]")
+{
+    Options o;
+    o.spool_answer = SPOOL_1061;
+    // At connect the CANVAS is plugged in (type 0303 as recorded with it).
+    o.canvas_tray = 1;
+    o.first_job   = {{"external_device", {{"camera", true}, {"type", "0303"}, {"u_disk", false}}}};
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.spools().size() == 1; }));
+
+    // A delta that changes neither, then the recorded unplug, which changes both.
+    p.session->rpc(9031, {{"heater_bed", {{"temperature", 40}}}}, 1s).wait();
+    p.session->rpc(9031, UNPLUG_6000, 1s).wait();
+    CHECK(until([&] { return p.spools().size() == 2; }));
+    CHECK(p.seen->spool_reads == 2);
+    // The same again changes nothing; another device type alone, or the CANVAS alone, does.
+    p.session->rpc(9031, UNPLUG_6000, 1s).wait();
+    p.session->rpc(9031, {{"external_device", {{"type", "0303"}}}}, 1s).wait();
+    CHECK(until([&] { return p.seen->spool_reads == 3; }));
+    p.session->rpc(9031, {{"canvas_info", {{"canvas_list", connected_canvas(0)}}}}, 1s).wait();
+    CHECK(until([&] { return p.seen->spool_reads == 4; }));
+    std::this_thread::sleep_for(100ms);
+    CHECK(p.seen->spool_reads == 4);
+}
+
+TEST_CASE("A resync reads the external spool again", "[ElegooCC2Session]")
+{
+    Printer p;
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.spools().size() == 1; }));
+    p.call(9017).wait(); // a delta, then a gap
+    CHECK(until([&] { return p.seen->full_reads == 2; }));
+    CHECK(until([&] { return p.seen->spool_reads == 2; }));
+}
+
+TEST_CASE("An external spool read that is refused or not answered hands over no data", "[ElegooCC2Session]")
+{
+    Options o;
+    const bool refuse = GENERATE(false, true);
+    CAPTURE(refuse);
+    (refuse ? o.refuse_spool : o.drop_spool) = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return !p.spools().empty(); }));
+    CHECK(p.spools() == std::vector<json>{json()});
 }
