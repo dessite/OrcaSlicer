@@ -93,15 +93,16 @@ bool canvas_unplugged(const json& j)
            std::none_of(list->begin(), list->end(), [](const json& unit) { return int_at(unit, {"connected"}) == 1; });
 }
 
-// The CANVAS tray in the toolhead (0-3) or none (-1) that a frame reports, with merged the status it is part of: an
-// unplugged CANVAS has none. Any other number is not read.
+// The CANVAS tray in the toolhead (0-3) or none (-1) after a frame with CANVAS info, with merged the status the frame is
+// part of: an unplugged CANVAS has none, and one plugged in again has the tray the printer names, though the frame
+// carries the list alone. Any other number is not read.
 std::optional<int> tray_at(const json& frame, const json& merged)
 {
     if (!find(frame, {"canvas_info"}))
         return std::nullopt;
     if (canvas_unplugged(merged))
         return -1;
-    const std::optional<int> tray = int_at(frame, {"canvas_info", "active_tray_id"});
+    const std::optional<int> tray = int_at(merged, {"canvas_info", "active_tray_id"});
     return tray && *tray >= -1 && *tray <= 3 ? tray : std::nullopt;
 }
 
@@ -522,10 +523,10 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
         }
     }
     // A pause, a failure, the end of the print or an activity outside it wins, and so does a manual load or unload
-    // (1150-1166) in the merged status, whichever frame said it, which shows its own stage; a change the printer never
-    // finishes shows for a limited time (push_status ends it on time).
+    // (1150-1166) in the merged status, whichever frame said it, which shows its own stage, or a CANVAS unplugged, which
+    // loads no tray; a change the printer never finishes shows for a limited time (push_status ends it on time).
     if (m_filament_change && (m_job_state != JobState::Printing || manual_filament_step(sub_status_of(m_status)) ||
-                              now - m_filament_change->opened >= FILAMENT_CHANGE_LIMIT))
+                              canvas_unplugged(m_status) || now - m_filament_change->opened >= FILAMENT_CHANGE_LIMIT))
         m_filament_change.reset();
 }
 

@@ -1614,7 +1614,7 @@ TEST_CASE("Unplugging the CANVAS takes its tray out of the toolhead and plugging
     CHECK(tray_now_of(status) == "1");
 }
 
-// Table row G2.
+// Table rows G2 and G4.
 TEST_CASE("Unplugging the CANVAS during a print opens no filament change", "[ElegooCC2Status]")
 {
     ElegooCC2Status status;
@@ -1626,14 +1626,27 @@ TEST_CASE("Unplugging the CANVAS during a print opens no filament change", "[Ele
     status.apply_delta(2, unplug, at(2));
     CHECK(stage_of(status, at(2)) == 0);
     CHECK(tray_now_of(status) == "255");
-    // A read that still names tray 1, then plugged in again with no tray reported, then a tray that leaves.
+    // A read that still names tray 1, then plugged in again with no tray reported: the tray the printer names is in the
+    // toolhead, and its leaving is a filament change.
     status.apply_canvas(result_of(UNPLUGGED_2005).at("canvas_info"), status.run_serial(), at(3));
     CHECK(stage_of(status, at(3)) == 0);
     status.apply_delta(3, result_of(PLUG_6000), at(4));
     CHECK(stage_of(status, at(4)) == 0);
-    status.apply_delta(4, delta_tray(2), at(5));
-    status.apply_delta(5, delta_tray(-1), at(6));
-    CHECK(stage_of(status, at(6)) == 4);
+    status.apply_delta(4, delta_tray(-1), at(5));
+    CHECK(stage_of(status, at(5)) == 4);
+}
+
+// Table row G5.
+TEST_CASE("Unplugging the CANVAS during a filament change ends it", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002), at(0));
+    status.apply_canvas(canvas_info(1), status.run_serial(), at(0));
+    status.apply_delta(1, delta_sub(2075), at(1));
+    status.apply_delta(2, delta_tray(-1), at(2));
+    REQUIRE(stage_of(status, at(2)) == 4);
+    status.apply_delta(3, result_of(UNPLUG_6000), at(3));
+    CHECK(stage_of(status, at(3)) == 0);
 }
 
 // Table row G3.
