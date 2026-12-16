@@ -374,7 +374,8 @@ of the same job, so a manual filament change still ends with a CANVAS read, whil
 failure does not carry over. `tray_now`
 comes from `active_tray_id` (-1 sends 255), and is 255 while the CANVAS info lists no connected unit: the printer
 keeps the trays and the active tray of an unplugged CANVAS in its 2005 answer. Unplugging takes the tray out without
-opening a filament change window, and a run's own read then gives it no tray. `tray_now` and `hw_switch_state`, from the toolhead filament sensor,
+opening a filament change window and ends one that is open, and a run's own read then gives it no tray. Plugged in again,
+the CANVAS has the tray the printer names, though its delta carries the list alone, so that tray's unload is a change. `tray_now` and `hw_switch_state`, from the toolhead filament sensor,
 together let the Device tab draw the path from the active slot. An unload ends in one delta that carries
 both the tray leaving (-1) and the sensor going off, so the agent opts in to clearing the path without a tray
 (see Shared opt-ins). An automatic colour change reports no
@@ -406,8 +407,11 @@ too, reads the CANVAS once, at its end.
 
 **External spool.** The CC2 names the filament on its external spool only in the answer to 1061
 (`mono_filament_info`), which no status carries. The session reads it with the connect reads, after a resync, and when
-a status or a CANVAS answer shows a CANVAS plugged in or out or another `external_device.type`; the filament read of
-the Print dialog and of the sync reads it beside the CANVAS, without failing or waiting past its budget for it. The
+a status, with or without an id, or a CANVAS answer shows a CANVAS plugged in or out or another `external_device.type`;
+the filament read of the Print dialog and of the sync reads it beside the CANVAS, without failing or waiting past its
+budget for it, and checks the connection's generation once both answered. Of all these reads only the answer to the
+latest one counts, whichever arrives first: a caller gets it in place of its own, and an update queued for the GUI
+that a later answer replaced changes nothing. The
 answer's type, colour and nozzle temperatures (tenths of a degree, unlike the CANVAS trays) fill `vt_slot[0]`, the Ext
 tray of the Device tab and of the mapping, so with no CANVAS plugged in a plate filament of that type maps to Ext
 without the unknown external filament warning. A failed or unanswered read, or one without a type and a colour, empties the tray. The agent sets
