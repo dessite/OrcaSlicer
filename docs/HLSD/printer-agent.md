@@ -258,8 +258,8 @@ fails, as closing may take the whole budget; the next read opens its short sessi
 printer under one client id, `client_id_for(slicer_uuid)`: `orca` and the first six hex digits of the
 installation id, the same across runs (random only when the id has fewer), and the same for the short
 session with the flag off. The printer drops a client whose id connects again, so the CANVAS read for
-the print dialog goes through this session instead of a short one. A connection is announced only after the full status (1002), the CANVAS (2005) and the storage (1048)
-reads settle. Each connection has a generation; the agent's queued GUI callbacks and guarded commands check it when
+the print dialog goes through this session instead of a short one. A connection is announced only after the full status (1002), the CANVAS (2005), the storage (1048) and the
+external spool (1061) reads settle. Each connection has a generation; the agent's queued GUI callbacks and guarded commands check it when
 they run, so work from an earlier connection or a different printer at the same address is dropped. The check ends where
 the agent hands a message to the application: `GUI_App` queues it once more before `MachineObject` parses it, so a status
 handed over just before a reconnect can still show after it, as for every LAN agent. Such a status is only shown: the
@@ -372,7 +372,9 @@ arrives during the connect reads is in the first list the slots show, and a fail
 erase it. The slots show only CANVAS info with a list. A full status without a sub status keeps the last one
 of the same job, so a manual filament change still ends with a CANVAS read, while another job's pause or
 failure does not carry over. `tray_now`
-comes from `active_tray_id` (-1 sends 255) and `hw_switch_state` from the toolhead filament sensor, which
+comes from `active_tray_id` (-1 sends 255), and is 255 while the CANVAS info lists no connected unit: the printer
+keeps the trays and the active tray of an unplugged CANVAS in its 2005 answer. Unplugging takes the tray out without
+opening a filament change window, and a run's own read then gives it no tray. `tray_now` and `hw_switch_state`, from the toolhead filament sensor,
 together let the Device tab draw the path from the active slot. An unload ends in one delta that carries
 both the tray leaving (-1) and the sensor going off, so the agent opts in to clearing the path without a tray
 (see Shared opt-ins). An automatic colour change reports no
@@ -401,6 +403,17 @@ reported tray stays visible while it waits.
 The end of a manual filament change reads the CANVAS only within the run that reported it;
 its nozzle heating (1045, 1066) is one of its steps, so a load or unload, from the printer's panel outside a print
 too, reads the CANVAS once, at its end.
+
+**External spool.** The CC2 names the filament on its external spool only in the answer to 1061
+(`mono_filament_info`), which no status carries. The session reads it with the connect reads, after a resync, and when
+a status or a CANVAS answer shows a CANVAS plugged in or out or another `external_device.type`; the filament read of
+the Print dialog and of the sync reads it beside the CANVAS, without failing or waiting past its budget for it. The
+answer's type, colour and nozzle temperatures (tenths of a degree, unlike the CANVAS trays) fill `vt_slot[0]`, the Ext
+tray of the Device tab and of the mapping, so with no CANVAS plugged in a plate filament of that type maps to Ext
+without the unknown external filament warning. A failed or unanswered read, or one without a type and a colour, empties the tray. The agent sets
+the tray's fields rather than parse a `vt_tray` status key: that would set `ams_support_virtual_tray`, which lists Ext
+among the slots the sync takes the project's filaments from; the sync stays with the CANVAS slots, and the tray is
+read only. It carries no filament preset id for the same reason.
 
 **Commands.** Pause, resume and stop become 1021, 1023 and 1022. Those methods name no job, so the printer
 would apply a late one to whatever it runs by then; the agent therefore opts in to `binds_job_commands()` (see
