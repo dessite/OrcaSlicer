@@ -1565,6 +1565,91 @@ TEST_CASE("A print from the external spool never shows Changing filament", "[Ele
     CHECK(stage_of(status, at(90)) == 4);
 }
 
+// The CANVAS unplugged and plugged in again on a running printer (no-CANVAS check run 2, 2026-12-16, sniff lines 403, 545
+// and 567): the printer keeps the trays and the active tray of an unplugged CANVAS in its CANVAS read.
+const char* const PLUG_6000 = R"({"id":341157,"method":6000,"result":{"canvas_info":{"canvas_list":[{"canvas_id":0,"connected":1,"tray_list":[
+{"brand":"ELEGOO","filament_code":"0x000A","filament_color":"#000000","filament_name":"RAPID PLA+","filament_type":"PLA","max_nozzle_temp":230,"min_nozzle_temp":190,"status":1,"tray_id":0},
+{"brand":"ELEGOO","filament_code":"0x0002","filament_color":"#F72221","filament_name":"PLA PRO","filament_type":"PLA","max_nozzle_temp":230,"min_nozzle_temp":190,"status":2,"tray_id":1},
+{"brand":"ELEGOO","filament_code":"0x0000","filament_color":"#FFFFFF","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":230,"min_nozzle_temp":190,"status":1,"tray_id":2},
+{"brand":"ELEGOO","filament_code":"0x0000","filament_color":"#09C299","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":230,"min_nozzle_temp":190,"status":1,"tray_id":3}]}]},
+"external_device":{"type":"0303"}}})";
+const char* const UNPLUG_6000 =
+    R"({"id":341209,"method":6000,"result":{"canvas_info":{"canvas_list":[{"canvas_id":0,"connected":0,"tray_list":[]}]},"external_device":{"type":"0"}}})";
+const char* const UNPLUGGED_2005 = R"({"id":9,"method":2005,"result":{"canvas_info":{"active_canvas_id":0,"active_tray_id":1,"auto_refill":false,
+"canvas_list":[{"canvas_id":0,"connected":0,"tray_list":[
+{"brand":"ELEGOO","filament_code":"0x000A","filament_color":"#000000","filament_name":"RAPID PLA+","filament_type":"PLA","max_nozzle_temp":230,"min_nozzle_temp":190,"status":1,"tray_id":0},
+{"brand":"ELEGOO","filament_code":"0x0002","filament_color":"#F72221","filament_name":"PLA PRO","filament_type":"PLA","max_nozzle_temp":230,"min_nozzle_temp":190,"status":2,"tray_id":1},
+{"brand":"ELEGOO","filament_code":"0x0000","filament_color":"#FFFFFF","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":230,"min_nozzle_temp":190,"status":1,"tray_id":2},
+{"brand":"ELEGOO","filament_code":"0x0000","filament_color":"#09C299","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":230,"min_nozzle_temp":190,"status":1,"tray_id":3}]}]},
+"error_code":0}})";
+
+std::string tray_now_of(const ElegooCC2Status& status) { return status.push_status().at("print").at("ams").at("tray_now"); }
+
+// Table row G1.
+TEST_CASE("An unplugged CANVAS puts no tray in the toolhead, whatever tray its read still names", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_canvas(result_of(UNPLUGGED_2005).at("canvas_info"), status.run_serial());
+    CHECK(tray_now_of(status) == "255");
+    // A full status keeps the CANVAS info, and so the tray stays out.
+    status.apply_full(result_of(IDLE_1002));
+    CHECK(tray_now_of(status) == "255");
+}
+
+// Table rows G2 and G4.
+TEST_CASE("Unplugging the CANVAS takes its tray out of the toolhead and plugging it in brings the printer's back", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_canvas(canvas_info(1), status.run_serial());
+    REQUIRE(tray_now_of(status) == "1");
+    status.apply_delta(1, result_of(UNPLUG_6000));
+    CHECK(tray_now_of(status) == "255");
+    // The next read of the CANVAS still names tray 1.
+    status.apply_canvas(result_of(UNPLUGGED_2005).at("canvas_info"), status.run_serial());
+    CHECK(tray_now_of(status) == "255");
+    // Plugged in again: the delta carries the list alone, and the tray is the one the printer names.
+    status.apply_delta(2, result_of(PLUG_6000));
+    CHECK(tray_now_of(status) == "1");
+}
+
+// Table row G2.
+TEST_CASE("Unplugging the CANVAS during a print opens no filament change", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(PRINT_1002), at(0));
+    status.apply_canvas(canvas_info(1), status.run_serial(), at(0));
+    status.apply_delta(1, delta_sub(2075), at(1));
+    REQUIRE(stage_of(status, at(1)) == 0);
+    const json unplug = result_of(UNPLUG_6000);
+    status.apply_delta(2, unplug, at(2));
+    CHECK(stage_of(status, at(2)) == 0);
+    CHECK(tray_now_of(status) == "255");
+    // A read that still names tray 1, then plugged in again with no tray reported, then a tray that leaves.
+    status.apply_canvas(result_of(UNPLUGGED_2005).at("canvas_info"), status.run_serial(), at(3));
+    CHECK(stage_of(status, at(3)) == 0);
+    status.apply_delta(3, result_of(PLUG_6000), at(4));
+    CHECK(stage_of(status, at(4)) == 0);
+    status.apply_delta(4, delta_tray(2), at(5));
+    status.apply_delta(5, delta_tray(-1), at(6));
+    CHECK(stage_of(status, at(6)) == 4);
+}
+
+// Table row G3.
+TEST_CASE("A print from the external spool with the CANVAS unplugged takes no tray from the job's CANVAS read", "[ElegooCC2Status]")
+{
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002), at(0));
+    status.apply_canvas(result_of(UNPLUGGED_2005).at("canvas_info"), status.run_serial(), at(0));
+    status.apply_delta(1, job_status(2, 2075, "job1"), at(1));
+    REQUIRE(status.needs_job_tray());
+    CHECK(status.apply_job_canvas(result_of(UNPLUGGED_2005).at("canvas_info"), status.run_serial(), at(2)));
+    CHECK_FALSE(status.needs_job_tray());
+    CHECK(tray_now_of(status) == "255");
+    CHECK(stage_of(status, at(2)) == 0);
+}
+
 TEST_CASE("The version answer needs a firmware version", "[ElegooCC2Status]")
 {
     const json info = ElegooCC2Status::version_info("02.01.01.13", "Centauri Carbon 2").at("info");

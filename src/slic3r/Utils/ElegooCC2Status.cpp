@@ -84,10 +84,24 @@ std::optional<double> finite_at(const json& j, std::initializer_list<const char*
 // The longest a filament change shows when the printer never reports its end.
 constexpr std::chrono::seconds FILAMENT_CHANGE_LIMIT{120};
 
-// A CANVAS tray in the toolhead (0-3) or none (-1); any other number is not read.
-std::optional<int> tray_at(const json& j)
+// The CANVAS info lists no connected unit. The printer keeps the trays and the active tray of an unplugged CANVAS in its
+// CANVAS read (no-CANVAS check, 2026-12-16).
+bool canvas_unplugged(const json& j)
 {
-    const std::optional<int> tray = int_at(j, {"canvas_info", "active_tray_id"});
+    const json* list = find(j, {"canvas_info", "canvas_list"});
+    return list && list->is_array() &&
+           std::none_of(list->begin(), list->end(), [](const json& unit) { return int_at(unit, {"connected"}) == 1; });
+}
+
+// The CANVAS tray in the toolhead (0-3) or none (-1) that a frame reports, with merged the status it is part of: an
+// unplugged CANVAS has none. Any other number is not read.
+std::optional<int> tray_at(const json& frame, const json& merged)
+{
+    if (!find(frame, {"canvas_info"}))
+        return std::nullopt;
+    if (canvas_unplugged(merged))
+        return -1;
+    const std::optional<int> tray = int_at(frame, {"canvas_info", "active_tray_id"});
     return tray && *tray >= -1 && *tray <= 3 ? tray : std::nullopt;
 }
 
@@ -481,8 +495,9 @@ void ElegooCC2Status::track_filament_change(const json& frame, Clock::time_point
     // Only a run that prints changes colour, and only from a tray reported during the run: the tray a preparation
     // loads or unloads opens no window, and one reported between runs is not the next run's.
     const bool in_run = job_running();
-    if (const std::optional<int> tray = tray_at(frame); tray && in_run) {
-        if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && m_job_state == JobState::Printing)
+    // Unplugging the CANVAS takes its tray out without a change of colour.
+    if (const std::optional<int> tray = tray_at(frame, m_status); tray && in_run) {
+        if (*tray == -1 && m_last_tray && *m_last_tray >= 0 && m_job_state == JobState::Printing && !canvas_unplugged(m_status))
             m_filament_change = FilamentChange{now};
         else if (*tray >= 0 && m_filament_change)
             m_filament_change->loaded = true;
@@ -520,7 +535,7 @@ void ElegooCC2Status::apply_canvas(const json& canvas_info, std::uint64_t run, C
     const bool reading_run = run == m_run_serial;
     if (!canvas_info.is_object()) {
         // Withdraw stale slots. Keep the last displayed tray of an active run until its own read answers.
-        const auto tray = tray_at(m_status);
+        const auto tray = tray_at(m_status, m_status);
         m_status.erase("canvas_info");
         if (reading_run && job_running() && tray)
             m_status["canvas_info"] = {{"active_tray_id", *tray}};
@@ -762,9 +777,9 @@ json ElegooCC2Status::push_status(Clock::time_point now) const
     // said, so a new connection's first full status replaces an earlier one's.
     const int mode = int_at(m_status, {"gcode_move", "speed_mode"}).value_or(-1);
     p["spd_lvl"]   = mode >= 0 && mode <= 3 ? mode + 1 : 0;
-    // The CANVAS tray in the toolhead, 255 for none; with the filament sensor in the toolhead as the extruder
-    // switch, the Device tab draws the path from that tray.
-    if (const std::optional<int> tray = tray_at(m_status))
+    // The CANVAS tray in the toolhead, 255 for none, an unplugged CANVAS included; with the filament sensor in the toolhead
+    // as the extruder switch, the Device tab draws the path from that tray.
+    if (const std::optional<int> tray = tray_at(m_status, m_status))
         p["ams"]["tray_now"] = *tray >= 0 ? std::to_string(*tray) : std::string("255");
     if (const std::optional<int> detected = int_at(m_status, {"extruder", "filament_detected"}); detected == 0 || detected == 1)
         p["hw_switch_state"] = *detected;

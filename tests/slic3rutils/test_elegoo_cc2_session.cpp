@@ -351,7 +351,10 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                         int tray         = later ? options.later_canvas_tray : options.canvas_tray;
                         if (options.new_job_before_canvas && seen->canvas_reads > options.new_job_before_canvas)
                             tray = -1;
-                        result["canvas_info"] = {{"active_tray_id", tray}, {"canvas_list", json::array({{{"connected", 0}}})}};
+                        // A tray in the toolhead is one of a plugged CANVAS; the printer keeps the tray of an unplugged one,
+                        // which counts for none.
+                        result["canvas_info"] = {{"active_tray_id", tray},
+                                                 {"canvas_list", tray >= 0 ? connected_canvas(tray) : json::array({{{"connected", 0}}})}};
                     }
                     break;
                 case 1046: {
