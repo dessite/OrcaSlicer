@@ -414,8 +414,12 @@ a status, with or without an id, or a CANVAS answer shows a CANVAS plugged in or
 the filament read of the Print dialog and of the sync reads it beside the CANVAS, without failing or waiting past its
 budget for it, and checks the connection's generation once both answered. Of all these reads only the answer to the
 latest one counts, whichever arrives first: a caller gets it in place of its own, and an update queued for the GUI
-that a later answer replaced changes nothing. The filament read takes the latest answer once it stops waiting; its own
-read, still unanswered then, ends without data and its late answer counts no more. One rule
+that a later answer replaced changes nothing. A CANVAS plugged in or out, or another external device, also ends every
+read sent before it: the answer may describe the state before, so only the read the change makes, or a later one, counts,
+and until one is answered no spool is known. The filament read takes the latest answer once it stops waiting, together
+with the CANVAS state at that moment, which its own CANVAS answer is merged into, so a change while it waited does not
+pair an old CANVAS state with a newer spool; its own read, still unanswered then, ends without data and its late
+answer counts no more. One rule
 publishes the answer as `vt_slot[0]`, the Ext tray of the Device tab, the mapping and the sync, whether the short
 session of the flag off or the persistent one read it: only while no CANVAS unit is connected, as the CANVAS answer or,
 for the session, its merged CANVAS state shows it, since the printer names the set filament with a CANVAS plugged in too.
@@ -423,7 +427,9 @@ The tray then gets the type, the colour, the nozzle temperature (tenths of a deg
 answered 2300, TPU 240) and the matching filament preset's id, so the sync takes the project's filament from Ext and,
 with no CANVAS plugged in, a plate filament of that type maps to Ext without the unknown external filament warning. A
 spool no preset matches keeps its type and colour without a preset id. A CANVAS connected or not yet known, a failed or
-unanswered read, or one without a type and a colour, leaves the tray empty. A CANVAS update shows the latest spool
+unanswered read, or one without a type and a colour, leaves the tray empty. In session mode a failed CANVAS read, a
+failed filament read and leaving session mode empty it too, with the readiness withdrawn, so no spool of an older
+state stays on it; the flag-off read keeps the tray as it is when it fails. A CANVAS update shows the latest spool
 answer with it, so plugging the CANVAS in or out changes Ext at once, before the new 1061 answer comes. The agent sets
 the tray's fields rather than parse a `vt_tray` status key, which looks the type up through the running application.
 
