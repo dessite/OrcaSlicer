@@ -144,6 +144,9 @@ public:
     static void mark_snapshot_ready(MachineObject& obj);
     // Leaves the trays alone; only the readiness of the snapshot is withdrawn.
     static void mark_snapshot_failed(MachineObject& obj);
+    // The session no longer knows the CANVAS state: a failed read, or leaving session mode. Withdraws the readiness and
+    // empties the Ext tray, which shows the external spool only while no CANVAS is known to be connected.
+    static void mark_canvas_unknown(MachineObject& obj);
 
     // The address as the user may write it, for comparing: lower case, without the http scheme, a trailing slash or
     // port 80. No name is resolved.

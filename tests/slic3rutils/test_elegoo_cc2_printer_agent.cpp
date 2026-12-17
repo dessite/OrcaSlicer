@@ -819,6 +819,27 @@ TEST_CASE("The session's external spool leaves the Ext tray empty while a CANVAS
     CHECK(ext.ctype == 0);
 }
 
+TEST_CASE("A failed session CANVAS read empties a filled Ext tray and withdraws the readiness", "[ElegooCC2PrinterAgent]")
+{
+    // Ext filled without a CANVAS, then a CANVAS read of the session fails, with no external spool answer after it.
+    LocalMachine machine("cc2-session-ext-unknown");
+    REQUIRE(machine.obj != nullptr);
+    FilamentTestCollection filaments;
+    populate(filaments, ecc2_filaments);
+    REQUIRE(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas_result, nlohmann::json::parse(cc2_spool_result_fixture),
+                                                       filaments) == Error::None);
+    REQUIRE(machine.obj->vt_slot.at(0).setting_id == "OFvgE0Zh");
+
+    ElegooCC2PrinterAgent::mark_canvas_unknown(*machine.obj);
+    CHECK_FALSE(machine.obj->is_filament_snapshot_ready());
+    const auto& ext = machine.obj->vt_slot.at(0);
+    CHECK(ext.id == "255");
+    CHECK(ext.setting_id.empty());
+    CHECK(ext.m_fila_type.empty());
+    CHECK(ext.color.empty());
+    CHECK(ext.nozzle_temp_max.empty());
+}
+
 TEST_CASE("Without a CANVAS a plate filament of the external spool's type maps to the Ext tray", "[ElegooCC2PrinterAgent]")
 {
     LocalMachine machine("cc2-external-spool-mapping");

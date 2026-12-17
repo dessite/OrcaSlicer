@@ -100,6 +100,9 @@ std::string read_config_string(const DynamicPrintConfig& cfg, const char* key)
     return option ? option->value : std::string();
 }
 
+// The machine's Ext tray with nothing on it, as a CC2 shows it while it knows no spool to show.
+DevAmsTray empty_ext_tray() { return DevAmsTray(std::to_string(VIRTUAL_TRAY_MAIN_ID)); }
+
 // ASCII only: the <cctype> functions follow the C locale and would rewrite bytes of UTF-8 text in a single-byte one.
 std::string normalize_type(const std::string& raw)
 {
@@ -479,7 +482,7 @@ void ElegooCC2PrinterAgent::apply_external_spool(MachineObject& obj,
     // The external spool counts only without a CANVAS; with one, or with no CANVAS state known, the Ext tray goes back to
     // the machine's empty default.
     std::vector<CanvasUnit> units;
-    DevAmsTray ext(std::to_string(VIRTUAL_TRAY_MAIN_ID));
+    DevAmsTray ext = empty_ext_tray();
     if (const auto spool = parse_canvas_info(canvas_result, units) == Error::NoCanvas ? parse_external_spool(spool_result) : std::nullopt) {
         CanvasUnit unit{};
         unit[0]                          = *spool;
@@ -504,6 +507,13 @@ void ElegooCC2PrinterAgent::mark_snapshot_ready(MachineObject& obj)
 }
 
 void ElegooCC2PrinterAgent::mark_snapshot_failed(MachineObject& obj) { obj.set_filament_snapshot_ready(false); }
+
+void ElegooCC2PrinterAgent::mark_canvas_unknown(MachineObject& obj)
+{
+    mark_snapshot_failed(obj);
+    if (!obj.vt_slot.empty())
+        obj.vt_slot[0] = empty_ext_tray();
+}
 
 namespace {
 
@@ -984,7 +994,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         } catch (const std::exception& e) {
             BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 CANVAS update failed: " << e.what();
         }
-        mark_snapshot_failed(*obj);
+        mark_canvas_unknown(*obj);
     }
 
     // GUI thread. A read of the external spool (at connect, after a resync, when a CANVAS was plugged in or out, or for
@@ -1168,12 +1178,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (!was_on)
             return false;
         leave();
-        GUI::GUI_App* app = running_app();
-        if (MachineObject* obj = find_machine(app, device)) {
-            mark_snapshot_failed(*obj);
-            if (app->preset_bundle)
-                apply_external_spool(*obj, nullptr, nullptr, app->preset_bundle->filaments);
-        }
+        if (MachineObject* obj = find_machine(running_app(), device))
+            mark_canvas_unknown(*obj);
         return running;
     }
 
@@ -2023,7 +2029,7 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
     }
     BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 filament sync through the session failed: " << error_name(error);
     if (obj)
-        mark_snapshot_failed(*obj);
+        mark_canvas_unknown(*obj);
     return false;
 }
 
