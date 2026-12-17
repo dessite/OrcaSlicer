@@ -70,15 +70,6 @@ public:
 
     using CanvasUnit = std::array<CanvasTray, 4>;
 
-    // The filament on the external spool, as a read of it (method 1061) names it.
-    struct ExternalSpool
-    {
-        std::string type;
-        std::string color; // RRGGBBAA
-        int min_nozzle_temp = 0; // °C, 0 when not reported
-        int max_nozzle_temp = 0;
-    };
-
     // The integer at key of object within T's range; nullopt for anything else, a float or a missing key included.
     template<class T> static std::optional<T> integer(const nlohmann::json& object, const char* key)
     {
@@ -101,8 +92,6 @@ public:
     static Error parse_canvas_info(const nlohmann::json& result, std::vector<CanvasUnit>& out);
     static std::vector<std::array<FilamentSync::AmsSlot, 4>> to_ams_slots(const std::vector<CanvasUnit>& units,
                                                                           const PresetCollection& filaments);
-    // The spool of an answer to 1061 that names its filament type and colour; nullopt for anything else.
-    static std::optional<ExternalSpool> parse_external_spool(const nlohmann::json& result_1061);
 
     struct Target
     {
@@ -125,16 +114,24 @@ public:
     static std::optional<Target> resolve_target(const DynamicPrintConfig& printer_cfg,
                                                 const std::string& model_id,
                                                 const std::string& dev_id);
-    // Registers client_id with the printer and reads its CANVAS state (method 2005) before the deadline.
+    // Registers client_id with the printer and reads its CANVAS state (method 2005) before the deadline. Without a
+    // connected CANVAS it also reads the external spool (method 1061); spool_result stays null when that read fails.
     static Error query_canvas(const std::string& host,
                               const std::string& mqtt_port,
                               const std::string& sn,
                               const std::string& token,
                               const std::string& client_id,
                               std::chrono::steady_clock::time_point deadline,
-                              nlohmann::json& canvas_result);
-    // Publishes the CANVAS answer into the machine. A printer with no CANVAS unit connected answered too, with an empty list.
-    static Error apply_canvas_result(MachineObject& obj, const nlohmann::json& canvas_result, const PresetCollection& filaments);
+                              nlohmann::json& canvas_result,
+                              nlohmann::json& spool_result);
+    // The filament set on the external spool in an answer to 1061; nullopt when it names no type and colour.
+    static std::optional<CanvasTray> parse_external_spool(const nlohmann::json& result);
+    // Publishes the CANVAS answer into the machine. A printer with no CANVAS unit connected answered too, with an empty
+    // list, and then its external spool fills the Ext tray.
+    static Error apply_canvas_result(MachineObject& obj,
+                                     const nlohmann::json& canvas_result,
+                                     const nlohmann::json& spool_result,
+                                     const PresetCollection& filaments);
     // Publishes a complete CANVAS read into the machine.
     static void apply_snapshot(MachineObject& obj, const std::vector<std::array<FilamentSync::AmsSlot, 4>>& slots);
     // Publishes the external spool of an answer to 1061 as the machine's Ext tray, read only; an answer without one, or

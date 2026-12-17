@@ -39,6 +39,7 @@
 #include "slic3r/Utils/bambu_networking.hpp"
 #include "test_utils.hpp"
 
+#include <boost/asio/error.hpp>
 #include <boost/beast/http/status.hpp>
 #include <boost/beast/http/verb.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -166,6 +167,19 @@ constexpr const char* cc2_canvas_result_fixture = R"json({
   },
   "error_code": 0
 })json";
+
+// Captured "result" of method 1061 (external spool) from an Elegoo Centauri Carbon 2.
+constexpr const char* cc2_spool_result_fixture =
+    R"json({"error_code":0,"mono_filament_info":{"brand":"ELEGOO","filament_code":"0x0001","filament_color":"#FFFFFF","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":2300,"min_nozzle_temp":1900,"status":0,"tray_id":0}})json";
+
+// The same read after TPU was set on the printer's screen: these temperatures are in °C.
+constexpr const char* cc2_tpu_spool_result_fixture =
+    R"json({"error_code":0,"mono_filament_info":{"brand":"ELEGOO","filament_code":"0x0301","filament_color":"#DBF47A","filament_name":"TPU 95A","filament_type":"TPU","max_nozzle_temp":240,"min_nozzle_temp":220,"status":0,"tray_id":0}})json";
+
+const nlohmann::json no_canvas_result = {
+    {"error_code", 0},
+    {"canvas_info", {{"canvas_list", nlohmann::json::array()}}},
+};
 
 nlohmann::json make_tray(const nlohmann::json& tray_id, const nlohmann::json& status = 0, const std::string& name = "")
 {
@@ -539,6 +553,59 @@ TEST_CASE("The fixture maps slot zero to the Rapid PLA+ preset", "[ElegooCC2Prin
     CHECK_FALSE(slots[0][3].present);
 }
 
+TEST_CASE("The external spool answer gives the filament set on the printer", "[ElegooCC2PrinterAgent]")
+{
+    const auto spool = ElegooCC2PrinterAgent::parse_external_spool(nlohmann::json::parse(cc2_spool_result_fixture));
+    REQUIRE(spool.has_value());
+    CHECK(spool->brand == "ELEGOO");
+    CHECK(spool->name == "PLA");
+    CHECK(spool->type == "PLA");
+    CHECK(spool->color == "#FFFFFF");
+    // The printer reports tenths of a degree here.
+    CHECK(spool->max_nozzle_temp == 230);
+}
+
+TEST_CASE("The external spool answer for TPU gives its filament in degrees", "[ElegooCC2PrinterAgent]")
+{
+    const auto spool = ElegooCC2PrinterAgent::parse_external_spool(nlohmann::json::parse(cc2_tpu_spool_result_fixture));
+    REQUIRE(spool.has_value());
+    CHECK(spool->brand == "ELEGOO");
+    CHECK(spool->name == "TPU 95A");
+    CHECK(spool->type == "TPU");
+    CHECK(spool->color == "#DBF47A");
+    CHECK(spool->max_nozzle_temp == 240);
+}
+
+TEST_CASE("An external spool temperature above 500 is in tenths of a degree and one not above 0 is none", "[ElegooCC2PrinterAgent]")
+{
+    const auto [reported, expected] = GENERATE(table<int, int>({{2300, 230}, {501, 50}, {500, 500}, {240, 240}, {0, 0}, {-10, 0}}));
+    CAPTURE(reported);
+    nlohmann::json result                           = nlohmann::json::parse(cc2_spool_result_fixture);
+    result["mono_filament_info"]["max_nozzle_temp"] = reported;
+    const auto spool                                = ElegooCC2PrinterAgent::parse_external_spool(result);
+    REQUIRE(spool.has_value());
+    CHECK(spool->max_nozzle_temp == expected);
+}
+
+TEST_CASE("An external spool answer that names no filament gives none", "[ElegooCC2PrinterAgent]")
+{
+    const nlohmann::json valid = nlohmann::json::parse(cc2_spool_result_fixture);
+    nlohmann::json result      = valid;
+    const int variant          = GENERATE(0, 1, 2, 3, 4, 5, 6, 7);
+    CAPTURE(variant);
+    switch (variant) {
+    case 0: result["error_code"] = 1; break;
+    case 1: result.erase("error_code"); break;
+    case 2: result.erase("mono_filament_info"); break;
+    case 3: result["mono_filament_info"] = "PLA"; break;
+    case 4: result["mono_filament_info"]["filament_type"] = ""; break;
+    case 5: result["mono_filament_info"]["filament_type"] = " \t "; break;
+    case 6: result["mono_filament_info"]["filament_color"] = "white"; break;
+    case 7: result = nlohmann::json::array({valid}); break;
+    }
+    CHECK_FALSE(ElegooCC2PrinterAgent::parse_external_spool(result).has_value());
+}
+
 namespace {
 
 using mqtt_test::FakeMqttBroker;
@@ -562,7 +629,7 @@ struct BrokerScript
 {
     std::uint8_t connack_code  = 0;
     std::string register_error = "ok";
-    std::vector<nlohmann::json> responses;
+    std::map<int, std::vector<nlohmann::json>> responses; // By request method; a method with none is left unanswered
 };
 
 // What the broker saw, written by its thread and read after join().
@@ -617,23 +684,35 @@ std::function<void(Session&)> cc2_broker(const BrokerScript& script, BrokerLog& 
             {0x90, 4, static_cast<std::uint8_t>(log.subscribe_packet_id >> 8), static_cast<std::uint8_t>(log.subscribe_packet_id), 1, 1});
 
         const std::string prefix = "elegoo/TESTSN01/" + log.client_id + "/";
-        for (;;) {
-            const auto packet = session.read_packet();
-            if (packet.type == 14) {
-                log.disconnected = true;
-                return;
+        try {
+            for (;;) {
+                const auto packet = session.read_packet();
+                if (packet.type == 14) {
+                    log.disconnected = true;
+                    return;
+                }
+                const auto publish = Slic3r::Mqtt::parse_publish(packet);
+                if (!publish)
+                    continue;
+                log.payloads.push_back(publish->payload);
+                if (ends_with(publish->topic, "/api_register") && !script.register_error.empty()) {
+                    const nlohmann::json answer = {{"client_id", log.client_id}, {"error", script.register_error}};
+                    session.send(Slic3r::Mqtt::encode_publish(prefix + "register_response", answer.dump()));
+                } else if (ends_with(publish->topic, "/api_request")) {
+                    const auto method = nlohmann::json::parse(publish->payload, nullptr, false).value("method", 0);
+                    if (const auto it = script.responses.find(method); it != script.responses.end())
+                        for (const auto& response : it->second)
+                            session.send(Slic3r::Mqtt::encode_publish(prefix + "api_response", response.dump()));
+                }
             }
-            const auto publish = Slic3r::Mqtt::parse_publish(packet);
-            if (!publish)
-                continue;
-            log.payloads.push_back(publish->payload);
-            if (ends_with(publish->topic, "/api_register") && !script.register_error.empty()) {
-                const nlohmann::json answer = {{"client_id", log.client_id}, {"error", script.register_error}};
-                session.send(Slic3r::Mqtt::encode_publish(prefix + "register_response", answer.dump()));
-            } else if (ends_with(publish->topic, "/api_request")) {
-                for (const auto& response : script.responses)
-                    session.send(Slic3r::Mqtt::encode_publish(prefix + "api_response", response.dump()));
-            }
+        } catch (const boost::system::system_error& error) {
+            // A client past its deadline closes the connection without DISCONNECT. The platform reports that as an end of
+            // file or a reset (Windows), or as a broken pipe when a write hits it. Any other error still fails the test.
+            namespace asio_error = boost::asio::error;
+            const auto code      = error.code();
+            if (code != asio_error::eof && code != asio_error::connection_reset && code != asio_error::connection_aborted &&
+                code != asio_error::broken_pipe)
+                throw;
         }
     };
 }
@@ -641,8 +720,15 @@ std::function<void(Session&)> cc2_broker(const BrokerScript& script, BrokerLog& 
 nlohmann::json canvas_response(int id, int method)
 { return {{"id", id}, {"method", method}, {"result", nlohmann::json::parse(cc2_canvas_result_fixture)}}; }
 
-Error query(const FakeMqttBroker& broker, const std::string& client_id, nlohmann::json& result, Clock::duration budget = 3s)
-{ return ElegooCC2PrinterAgent::query_canvas("127.0.0.1", broker.port(), "TESTSN01", "tok", client_id, Clock::now() + budget, result); }
+Error query(const FakeMqttBroker& broker,
+            const std::string& client_id,
+            nlohmann::json& result,
+            nlohmann::json& spool_result,
+            Clock::duration budget = 3s)
+{
+    return ElegooCC2PrinterAgent::query_canvas("127.0.0.1", broker.port(), "TESTSN01", "tok", client_id, Clock::now() + budget, result,
+                                               spool_result);
+}
 
 struct LocalMachine
 {
@@ -666,51 +752,6 @@ const char* const SPOOL_1061 = R"({"error_code":0,"mono_filament_info":{"brand":
 "filament_color":"#FFFFFF","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":2300,"min_nozzle_temp":1900,"status":0,
 "tray_id":0}})";
 
-TEST_CASE("The external spool read gives the type, colour and nozzle temperatures of the answer", "[ElegooCC2PrinterAgent]")
-{
-    const auto spool = ElegooCC2PrinterAgent::parse_external_spool(nlohmann::json::parse(SPOOL_1061));
-    REQUIRE(spool);
-    CHECK(spool->type == "PLA");
-    CHECK(spool->color == "FFFFFFFF");
-    // The answer gives the temperatures in tenths of a degree.
-    CHECK(spool->min_nozzle_temp == 190);
-    CHECK(spool->max_nozzle_temp == 230);
-
-    auto answer = nlohmann::json::parse(SPOOL_1061);
-    answer["mono_filament_info"].erase("min_nozzle_temp");
-    answer["mono_filament_info"]["max_nozzle_temp"] = "2300";
-    const auto without_temps = ElegooCC2PrinterAgent::parse_external_spool(answer);
-    REQUIRE(without_temps);
-    CHECK(without_temps->min_nozzle_temp == 0);
-    CHECK(without_temps->max_nozzle_temp == 0);
-}
-
-TEST_CASE("An external spool answer that does not name a filament gives no data", "[ElegooCC2PrinterAgent]")
-{
-    auto answer      = nlohmann::json::parse(SPOOL_1061);
-    const auto field = GENERATE(as<std::string>{}, "error_code", "no error_code", "mono_filament_info", "filament_type", "empty type",
-                                "filament_color", "short color", "not an object");
-    CAPTURE(field);
-    auto& info = answer["mono_filament_info"];
-    if (field == "error_code")
-        answer["error_code"] = 1;
-    else if (field == "no error_code")
-        answer.erase("error_code");
-    else if (field == "mono_filament_info")
-        answer.erase("mono_filament_info");
-    else if (field == "filament_type")
-        info.erase("filament_type");
-    else if (field == "empty type")
-        info["filament_type"] = " ";
-    else if (field == "filament_color")
-        info.erase("filament_color");
-    else if (field == "short color")
-        info["filament_color"] = "#FFF";
-    else
-        answer = nullptr;
-    CHECK_FALSE(ElegooCC2PrinterAgent::parse_external_spool(answer));
-}
-
 TEST_CASE("The external spool fills the Ext tray and a read without one empties it", "[ElegooCC2PrinterAgent]")
 {
     LocalMachine machine("cc2-external-spool");
@@ -725,7 +766,6 @@ TEST_CASE("The external spool fills the Ext tray and a read without one empties 
     CHECK(ext.m_fila_type == "PLA");
     CHECK(ext.color == "FFFFFFFF");
     CHECK(ext.cols == std::vector<std::string>{"FFFFFFFF"});
-    CHECK(ext.nozzle_temp_min == "190");
     CHECK(ext.nozzle_temp_max == "230");
     // Read only, and not one of the slots the sync takes the project's filaments from.
     CHECK(ext.setting_id.empty());
@@ -875,14 +915,17 @@ TEST_CASE("The query registers, reads CANVAS, then disconnects", "[ElegooCC2Prin
 {
     BrokerLog log;
     BrokerScript script;
-    script.responses = {canvas_response(1, 2005)};
+    script.responses[2005] = {canvas_response(1, 2005)};
     FakeMqttBroker broker(cc2_broker(script, log));
 
     nlohmann::json result;
-    CHECK(query(broker, "orcaabc123", result) == Error::None);
+    nlohmann::json spool;
+    CHECK(query(broker, "orcaabc123", result, spool) == Error::None);
     broker.join();
 
     CHECK(result.contains("canvas_info"));
+    // A connected CANVAS needs no external spool read.
+    CHECK(spool.is_null());
     CHECK(broker.published_topics() == std::vector<std::string>{"elegoo/TESTSN01/api_register", "elegoo/TESTSN01/orcaabc123/api_request"});
     CHECK(log.client_id == "orcaabc123");
     CHECK(log.user == "elegoo");
@@ -907,11 +950,12 @@ TEST_CASE("Already registered is accepted", "[ElegooCC2PrinterAgent]")
     BrokerLog log;
     BrokerScript script;
     script.register_error = "already registered";
-    script.responses      = {canvas_response(1, 2005)};
+    script.responses[2005] = {canvas_response(1, 2005)};
     FakeMqttBroker broker(cc2_broker(script, log));
 
     nlohmann::json result;
-    CHECK(query(broker, "orcaabc123", result) == Error::None);
+    nlohmann::json spool;
+    CHECK(query(broker, "orcaabc123", result, spool) == Error::None);
     broker.join();
     CHECK(result.contains("canvas_info"));
 }
@@ -921,11 +965,12 @@ TEST_CASE("A too-many-clients answer fails without retrying", "[ElegooCC2Printer
     BrokerLog log;
     BrokerScript script;
     script.register_error = "too many clients";
-    script.responses      = {canvas_response(1, 2005)};
+    script.responses[2005] = {canvas_response(1, 2005)};
     FakeMqttBroker broker(cc2_broker(script, log));
 
     nlohmann::json result;
-    CHECK(query(broker, "orcaabc123", result) == Error::TooManyClients);
+    nlohmann::json spool;
+    CHECK(query(broker, "orcaabc123", result, spool) == Error::TooManyClients);
     broker.join();
     CHECK(broker.published_topics() == std::vector<std::string>{"elegoo/TESTSN01/api_register"});
 }
@@ -936,11 +981,12 @@ TEST_CASE("A response with another id or method is ignored until the right one a
     BrokerScript script;
     auto expected                = canvas_response(1, 2005);
     expected["result"]["marker"] = "expected";
-    script.responses             = {canvas_response(7, 2005), canvas_response(1, 2004), expected};
+    script.responses[2005]       = {canvas_response(7, 2005), canvas_response(1, 2004), expected};
     FakeMqttBroker broker(cc2_broker(script, log));
 
     nlohmann::json result;
-    CHECK(query(broker, "orcaabc123", result) == Error::None);
+    nlohmann::json spool;
+    CHECK(query(broker, "orcaabc123", result, spool) == Error::None);
     broker.join();
     CHECK(result.value("marker", "") == "expected");
 }
@@ -954,8 +1000,10 @@ TEST_CASE("A wrong password is an MQTT rejection", "[ElegooCC2PrinterAgent]")
 
     // A result left from an earlier query must not survive a failed one.
     nlohmann::json result = {{"stale", true}};
-    CHECK(query(broker, "orcaabc123", result) == Error::MqttRejected);
+    nlohmann::json spool  = {{"stale", true}};
+    CHECK(query(broker, "orcaabc123", result, spool) == Error::MqttRejected);
     CHECK(result.is_null());
+    CHECK(spool.is_null());
 }
 
 TEST_CASE("A silent printer makes the query time out within the budget", "[ElegooCC2PrinterAgent]")
@@ -966,9 +1014,74 @@ TEST_CASE("A silent printer makes the query time out within the budget", "[Elego
     FakeMqttBroker broker(cc2_broker(script, log));
 
     nlohmann::json result;
+    nlohmann::json spool;
     const auto start = Clock::now();
-    CHECK(query(broker, "orcaabc123", result, 500ms) == Error::Timeout);
+    CHECK(query(broker, "orcaabc123", result, spool, 500ms) == Error::Timeout);
     CHECK(Clock::now() - start < 1500ms);
+}
+
+TEST_CASE("Without a CANVAS the query also reads the external spool in the same session", "[ElegooCC2PrinterAgent]")
+{
+    BrokerLog log;
+    BrokerScript script;
+    script.responses[2005] = {{{"id", 1}, {"method", 2005}, {"result", no_canvas_result}}};
+    script.responses[1061] = {{{"id", 2}, {"method", 1061}, {"result", nlohmann::json::parse(cc2_spool_result_fixture)}}};
+    FakeMqttBroker broker(cc2_broker(script, log));
+
+    nlohmann::json result;
+    nlohmann::json spool;
+    CHECK(query(broker, "orcaabc123", result, spool) == Error::None);
+    broker.join();
+
+    CHECK(result == no_canvas_result);
+    CHECK(spool.contains("mono_filament_info"));
+    REQUIRE(log.payloads.size() == 3);
+    CHECK(nlohmann::json::parse(log.payloads[0]).at("client_id") == "orcaabc123");
+    CHECK(nlohmann::json::parse(log.payloads[1]) == nlohmann::json{{"id", 1}, {"method", 2005}});
+    CHECK(nlohmann::json::parse(log.payloads[2]) == nlohmann::json{{"id", 2}, {"method", 1061}});
+    CHECK(log.disconnected);
+}
+
+TEST_CASE("An unanswered external spool read leaves the spool unknown and the query successful", "[ElegooCC2PrinterAgent]")
+{
+    BrokerLog log;
+    BrokerScript script;
+    script.responses[2005] = {{{"id", 1}, {"method", 2005}, {"result", no_canvas_result}}};
+    FakeMqttBroker broker(cc2_broker(script, log));
+
+    nlohmann::json result;
+    nlohmann::json spool = {{"stale", true}};
+    const auto start     = Clock::now();
+    CHECK(query(broker, "orcaabc123", result, spool, 500ms) == Error::None);
+    CHECK(Clock::now() - start < 1500ms);
+    broker.join();
+
+    CHECK(result == no_canvas_result);
+    CHECK(spool.is_null());
+    REQUIRE(log.payloads.size() == 3);
+    CHECK(nlohmann::json::parse(log.payloads[2]) == nlohmann::json{{"id", 2}, {"method", 1061}});
+}
+
+TEST_CASE("A refused external spool read leaves the spool unknown and the CANVAS answer intact", "[ElegooCC2PrinterAgent]")
+{
+    const nlohmann::json refusal = GENERATE(nlohmann::json{{"error_code", 1}},
+                                            nlohmann::json{{"mono_filament_info",
+                                                            nlohmann::json::parse(cc2_spool_result_fixture).at("mono_filament_info")}});
+    CAPTURE(refusal);
+    BrokerLog log;
+    BrokerScript script;
+    script.responses[2005] = {{{"id", 1}, {"method", 2005}, {"result", no_canvas_result}}};
+    script.responses[1061] = {{{"id", 2}, {"method", 1061}, {"result", refusal}}};
+    FakeMqttBroker broker(cc2_broker(script, log));
+
+    nlohmann::json result;
+    nlohmann::json spool;
+    CHECK(query(broker, "orcaabc123", result, spool) == Error::None);
+    broker.join();
+
+    CHECK(result == no_canvas_result);
+    CHECK(spool.is_null());
+    CHECK(log.payloads.size() == 3);
 }
 
 TEST_CASE("A snapshot makes the machine ready for filament sync without status data", "[ElegooCC2PrinterAgent]")
@@ -1031,14 +1144,10 @@ TEST_CASE("A printer without a connected CANVAS unit gives a ready, empty filame
     Slic3r::DevFilaSystemParser::ParseV1_0(doc, machine.obj, system.get(), false);
     REQUIRE(system->GetAmsById("0") != nullptr);
 
-    const nlohmann::json no_canvas = {
-        {"error_code", 0},
-        {"canvas_info", {{"canvas_list", nlohmann::json::array()}}},
-    };
     FilamentTestCollection filaments;
-    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas, filaments) == Error::None);
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas_result, nullptr, filaments) == Error::None);
 
-    // The printer answered, so the sync says it has no filament system rather than that it is unreachable.
+    // The empty CANVAS snapshot is ready without any status push, so the sync treats the printer as reachable, not as unconnected.
     CHECK(machine.obj->is_filament_snapshot_ready());
     CHECK(machine.obj->m_push_count == 0);
     CHECK(system->GetAmsById("0") == nullptr);
@@ -1049,9 +1158,144 @@ TEST_CASE("A malformed CANVAS answer publishes nothing", "[ElegooCC2PrinterAgent
     LocalMachine machine("cc2-bad-canvas");
     REQUIRE(machine.obj != nullptr);
 
+    // A unit from an earlier read, which a malformed answer must leave alone.
+    auto doc = Slic3r::FilamentSync::build_ams_print_json(
+        {{Slic3r::FilamentSync::AmsSlot{true, "PLA", "000000FF", "OFkhhUS0", 230}, {}, {}, {}}});
+    // ParseV1_0 resolves these fields through wxGetApp().preset_bundle, even for empty trays.
+    for (auto& tray : doc.at("ams").at("ams").at(0).at("tray")) {
+        tray.erase("tray_info_idx");
+        tray.erase("tray_type");
+    }
+    const auto system = machine.obj->GetFilaSystem();
+    Slic3r::DevFilaSystemParser::ParseV1_0(doc, machine.obj, system.get(), false);
+    REQUIRE(system->GetAmsById("0") != nullptr);
+
     FilamentTestCollection filaments;
-    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, {{"error_code", 0}}, filaments) == Error::BadResponse);
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, {{"error_code", 0}}, nullptr, filaments) == Error::BadResponse);
     CHECK_FALSE(machine.obj->is_filament_snapshot_ready());
+    CHECK(system->GetAmsById("0") != nullptr);
+}
+
+TEST_CASE("Without a CANVAS the external spool fills the Ext tray with its matching preset", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-ext-spool");
+    REQUIRE(machine.obj != nullptr);
+    FilamentTestCollection filaments;
+    populate(filaments, ecc2_filaments);
+
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas_result, nlohmann::json::parse(cc2_spool_result_fixture),
+                                                     filaments) == Error::None);
+
+    REQUIRE(machine.obj->vt_slot.size() == 1);
+    const auto& ext = machine.obj->vt_slot[0];
+    CHECK(ext.id == "255");
+    CHECK(ext.setting_id == "OFvgE0Zh");
+    CHECK(ext.m_fila_type == "PLA");
+    CHECK(ext.color == "FFFFFFFF");
+    CHECK(ext.cols == std::vector<std::string>{"FFFFFFFF"});
+    CHECK(ext.ctype == 1);
+    CHECK_FALSE(ext.is_slot_placeholder);
+    CHECK(ext.nozzle_temp_max == "230");
+    CHECK(machine.obj->is_filament_snapshot_ready());
+    CHECK(machine.obj->m_push_count == 0);
+}
+
+TEST_CASE("Without a CANVAS a TPU set for the external spool fills the Ext tray with its preset", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-ext-tpu");
+    REQUIRE(machine.obj != nullptr);
+    auto specs = ecc2_filaments;
+    specs.push_back({"Elegoo TPU 95A @ECC2", "OFqHQNoZ", "TPU", "Elegoo", true});
+    FilamentTestCollection filaments;
+    populate(filaments, specs);
+
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas_result, nlohmann::json::parse(cc2_tpu_spool_result_fixture),
+                                                     filaments) == Error::None);
+
+    const auto& ext = machine.obj->vt_slot.at(0);
+    CHECK(ext.setting_id == "OFqHQNoZ");
+    CHECK(ext.m_fila_type == "TPU");
+    CHECK(ext.color == "DBF47AFF");
+    CHECK(ext.nozzle_temp_max == "240");
+    CHECK_FALSE(ext.is_slot_placeholder);
+}
+
+TEST_CASE("An external spool no preset matches keeps its type and colour without a preset or a placeholder", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-ext-unknown");
+    REQUIRE(machine.obj != nullptr);
+    FilamentTestCollection filaments;
+    populate(filaments, ecc2_filaments);
+
+    nlohmann::json spool                          = nlohmann::json::parse(cc2_spool_result_fixture);
+    spool["mono_filament_info"]["filament_type"]  = "TPU";
+    spool["mono_filament_info"]["filament_color"] = "#FF0000";
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas_result, spool, filaments) == Error::None);
+
+    const auto& ext = machine.obj->vt_slot.at(0);
+    CHECK(ext.setting_id.empty());
+    CHECK(ext.m_fila_type == "TPU");
+    CHECK(ext.color == "FF0000FF");
+    CHECK_FALSE(ext.is_slot_placeholder);
+}
+
+TEST_CASE("Without a CANVAS or a spool set on the printer the Ext tray stays empty", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-ext-none");
+    REQUIRE(machine.obj != nullptr);
+    FilamentTestCollection filaments;
+    populate(filaments, ecc2_filaments);
+
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas_result, nullptr, filaments) == Error::None);
+
+    REQUIRE(machine.obj->vt_slot.size() == 1);
+    CHECK(machine.obj->vt_slot[0].id == "255");
+    CHECK(machine.obj->vt_slot[0].setting_id.empty());
+    CHECK(machine.obj->vt_slot[0].m_fila_type.empty());
+    CHECK(machine.obj->vt_slot[0].color.empty());
+    CHECK(machine.obj->is_filament_snapshot_ready());
+}
+
+TEST_CASE("A filled Ext tray is emptied again once a CANVAS is back, whatever the spool answer", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-ext-replug");
+    REQUIRE(machine.obj != nullptr);
+    FilamentTestCollection filaments;
+    populate(filaments, ecc2_filaments);
+    const nlohmann::json spool = nlohmann::json::parse(cc2_spool_result_fixture);
+    REQUIRE(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, no_canvas_result, spool, filaments) == Error::None);
+    REQUIRE(machine.obj->vt_slot.at(0).setting_id == "OFvgE0Zh");
+
+    // The CANVAS unit that comes back. ParseV1_0 reaches wxGetApp() for every tray it updates, so its trays are held: the
+    // test covers the Ext tray, not the CANVAS slots.
+    auto doc = Slic3r::FilamentSync::build_ams_print_json(
+        {{Slic3r::FilamentSync::AmsSlot{true, "PLA", "000000FF", "OFkhhUS0", 230}, {}, {}, {}}});
+    for (auto& tray : doc.at("ams").at("ams").at(0).at("tray")) {
+        tray.erase("tray_info_idx");
+        tray.erase("tray_type");
+    }
+    const auto system = machine.obj->GetFilaSystem();
+    Slic3r::DevFilaSystemParser::ParseV1_0(doc, machine.obj, system.get(), false);
+    const auto* unit = system->GetAmsById("0");
+    REQUIRE(unit != nullptr);
+    REQUIRE(unit->GetTrays().size() == 4);
+    for (const auto& tray : unit->GetTrays())
+        tray.second->set_hold_count();
+
+    // A valid spool answer, as a stale one would be, must not count with a CANVAS connected.
+    CHECK(ElegooCC2PrinterAgent::apply_canvas_result(*machine.obj, nlohmann::json::parse(cc2_canvas_result_fixture), spool, filaments) ==
+          Error::None);
+
+    REQUIRE(machine.obj->vt_slot.size() == 1);
+    const auto& ext = machine.obj->vt_slot[0];
+    CHECK(ext.id == "255");
+    CHECK(ext.setting_id.empty());
+    CHECK(ext.m_fila_type.empty());
+    CHECK(ext.color.empty());
+    CHECK(ext.cols.empty());
+    CHECK(ext.ctype == 0);
+    CHECK_FALSE(ext.is_slot_placeholder);
+    CHECK(ext.nozzle_temp_max.empty());
 }
 
 TEST_CASE("A snapshot satisfies the checks Sidebar::sync_ams_list runs after the fetch", "[ElegooCC2PrinterAgent]")
