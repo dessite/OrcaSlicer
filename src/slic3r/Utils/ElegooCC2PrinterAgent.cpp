@@ -967,11 +967,15 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     }
 
     // GUI thread. A CANVAS read the session made on its own (after a reconnect or a filament change) updates the slots;
-    // a failed one (null), or one of a printer the preset no longer points at, withdraws their readiness.
+    // a failed one (null), a caller's failed one too, or one of a printer the preset no longer points at, withdraws their
+    // readiness and empties the Ext tray.
     void canvas(std::uint64_t id, std::uint64_t gen, const nlohmann::json& result)
     {
         const auto live = current(id, gen);
         if (!live)
+            return;
+        // A failed read that a later successful one replaced while this waited in the queue changes nothing.
+        if (result.is_null() && !live->status_snapshot().canvas_result().is_null())
             return;
         GUI::GUI_App* app = running_app();
         if (!app || app->is_closing())

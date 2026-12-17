@@ -412,9 +412,10 @@ struct Connection
                 if (canvas.is_null() && (call.purpose == Purpose::Caller || call.purpose == Purpose::Canvas) &&
                     call.run == status.run_serial())
                     canvas_run.reset();
-                // Only the reads the session makes on its own; a caller's read answers through its future. The initial
-                // read shows once the connection is announced.
-                if (call.purpose == Purpose::Canvas)
+                // Only the reads the session makes on its own; a caller's read answers through its future, except one
+                // that failed: the session no longer knows the CANVAS, and the GUI shows nothing of it any more. The
+                // initial read shows once the connection is announced.
+                if (call.purpose == Purpose::Canvas || (call.purpose == Purpose::Caller && canvas.is_null()))
                     events.canvas = std::move(canvas);
             }
             if (ready())

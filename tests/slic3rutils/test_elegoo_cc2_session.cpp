@@ -1301,6 +1301,24 @@ TEST_CASE("A refused CANVAS read after a filament change is reported as null", "
     p.finish();
 }
 
+TEST_CASE("A caller's refused CANVAS read reports the CANVAS state as unknown", "[ElegooCC2Session]")
+{
+    // The check before a start reads the CANVAS as a caller; the printer refuses. The session no longer knows the CANVAS,
+    // so the GUI hears of it without another external spool read.
+    Options o;
+    o.spool_answer        = SPOOL_1061;
+    o.refuse_later_canvas = true;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.seen->canvases == 1; }));
+    REQUIRE(until([&] { return p.spools().size() == 1; }));
+    CHECK_THROWS_AS(p.call(2005).get(), Session::PrinterError);
+    CHECK(p.session->status_snapshot().canvas_result().is_null());
+    CHECK(until([&] { return p.seen->null_canvases == 1; }));
+    CHECK(p.seen->spool_reads == 1);
+    p.finish();
+}
+
 TEST_CASE("A printer rejection preserves its numeric error code", "[ElegooCC2Session]")
 {
     Printer p;

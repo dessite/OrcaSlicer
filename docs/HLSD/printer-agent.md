@@ -427,8 +427,9 @@ The tray then gets the type, the colour, the nozzle temperature (tenths of a deg
 answered 2300, TPU 240) and the matching filament preset's id, so the sync takes the project's filament from Ext and,
 with no CANVAS plugged in, a plate filament of that type maps to Ext without the unknown external filament warning. A
 spool no preset matches keeps its type and colour without a preset id. A CANVAS connected or not yet known, a failed or
-unanswered read, or one without a type and a colour, leaves the tray empty. In session mode a failed CANVAS read, a
-failed filament read and leaving session mode empty it too, with the readiness withdrawn, so no spool of an older
+unanswered read, or one without a type and a colour, leaves the tray empty. In session mode a failed CANVAS read, the
+session's own or a caller's such as the check before a start, a failed filament read and leaving session mode empty it
+too, unless a later read has succeeded by then, with the readiness withdrawn, so no spool of an older
 state stays on it; the flag-off read keeps the tray as it is when it fails. A CANVAS update shows the latest spool
 answer with it, so plugging the CANVAS in or out changes Ext at once, before the new 1061 answer comes. The agent sets
 the tray's fields rather than parse a `vt_tray` status key, which looks the type up through the running application.
