@@ -435,25 +435,7 @@ ElegooCC2PrinterAgent::Error ElegooCC2PrinterAgent::apply_canvas_result(MachineO
     const Error error = parse_canvas_info(canvas_result, units);
     if (error != Error::None && error != Error::NoCanvas)
         return error;
-    // The external spool counts only without a CANVAS; with one the Ext tray goes back to the machine's empty default.
-    if (!obj.vt_slot.empty()) {
-        DevAmsTray ext(std::to_string(VIRTUAL_TRAY_MAIN_ID));
-        if (const auto spool = error == Error::NoCanvas ? parse_external_spool(spool_result) : std::nullopt) {
-            CanvasUnit unit{};
-            unit[0]                          = *spool;
-            const FilamentSync::AmsSlot slot = to_ams_slots({unit}, filaments)[0][0];
-            // Field by field: MachineObject::parse_vt_tray looks the type up through the running application. An unmatched
-            // spool keeps its type and colour without a placeholder, like an unrecognised CANVAS slot.
-            ext.setting_id  = slot.filament_id;
-            ext.m_fila_type = slot.type;
-            ext.UpdateColorFromStr(slot.color_rgba);
-            ext.cols  = {slot.color_rgba};
-            ext.ctype = 1;
-            if (slot.nozzle_temp_max > 0)
-                ext.nozzle_temp_max = std::to_string(slot.nozzle_temp_max);
-        }
-        obj.vt_slot[0] = std::move(ext);
-    }
+    apply_external_spool(obj, canvas_result, spool_result, filaments);
     apply_snapshot(obj, to_ams_slots(units, filaments));
     return Error::None;
 }
@@ -487,21 +469,30 @@ void ElegooCC2PrinterAgent::apply_snapshot(MachineObject& obj, const std::vector
     mark_snapshot_ready(obj);
 }
 
-void ElegooCC2PrinterAgent::apply_external_spool(MachineObject& obj, const nlohmann::json& result_1061)
+void ElegooCC2PrinterAgent::apply_external_spool(MachineObject& obj,
+                                                 const nlohmann::json& canvas_result,
+                                                 const nlohmann::json& spool_result,
+                                                 const PresetCollection& filaments)
 {
     if (obj.vt_slot.empty())
         return;
-    // Set field by field rather than through parse_vt_tray, which would list the Ext tray among the slots the sync takes
-    // the project's filaments from. No preset id: the spool is only shown and mapped by its type and colour.
+    // The external spool counts only without a CANVAS; with one, or with no CANVAS state known, the Ext tray goes back to
+    // the machine's empty default.
+    std::vector<CanvasUnit> units;
     DevAmsTray ext(std::to_string(VIRTUAL_TRAY_MAIN_ID));
-    if (const auto spool = parse_external_spool(result_1061)) {
-        const std::string color = FilamentSync::parse_hex_rgb(spool->color).value_or("");
-        ext.m_fila_type         = normalize_type(spool->type);
-        ext.UpdateColorFromStr(color);
-        ext.cols  = {color};
+    if (const auto spool = parse_canvas_info(canvas_result, units) == Error::NoCanvas ? parse_external_spool(spool_result) : std::nullopt) {
+        CanvasUnit unit{};
+        unit[0]                          = *spool;
+        const FilamentSync::AmsSlot slot = to_ams_slots({unit}, filaments)[0][0];
+        // Field by field: MachineObject::parse_vt_tray looks the type up through the running application. An unmatched
+        // spool keeps its type and colour without a placeholder, like an unrecognised CANVAS slot.
+        ext.setting_id  = slot.filament_id;
+        ext.m_fila_type = slot.type;
+        ext.UpdateColorFromStr(slot.color_rgba);
+        ext.cols  = {slot.color_rgba};
         ext.ctype = 1;
-        if (spool->max_nozzle_temp > 0)
-            ext.nozzle_temp_max = std::to_string(spool->max_nozzle_temp);
+        if (slot.nozzle_temp_max > 0)
+            ext.nozzle_temp_max = std::to_string(slot.nozzle_temp_max);
     }
     obj.vt_slot[0] = std::move(ext);
 }
@@ -969,7 +960,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     // a failed one (null), or one of a printer the preset no longer points at, withdraws their readiness.
     void canvas(std::uint64_t id, std::uint64_t gen, const nlohmann::json& result)
     {
-        if (!current(id, gen))
+        const auto live = current(id, gen);
+        if (!live)
             return;
         GUI::GUI_App* app = running_app();
         if (!app || app->is_closing())
@@ -983,9 +975,11 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (!obj)
             return;
         // The filament presets are needed only to apply valid slots; a failed read withdraws the readiness without them.
-        // A printer with no CANVAS unit connected answered too, with no slots.
+        // A printer with no CANVAS unit connected answered too, with no slots, and its Ext tray shows the latest spool
+        // answer.
         try {
-            if (target_selected() && app->preset_bundle && apply_canvas_result(*obj, result, nullptr, app->preset_bundle->filaments) == Error::None)
+            if (target_selected() && app->preset_bundle &&
+                apply_canvas_result(*obj, result, live->external_spool(), app->preset_bundle->filaments) == Error::None)
                 return;
         } catch (const std::exception& e) {
             BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 CANVAS update failed: " << e.what();
@@ -994,23 +988,25 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     }
 
     // GUI thread. A read of the external spool (at connect, after a resync, when a CANVAS was plugged in or out, or for
-    // the Print dialog or the sync) shows it on the Ext tray; a failed one (null) empties it. One that a later answer
-    // replaced while this waited in the queue changes nothing: the later one is shown already or is on its way.
+    // the Print dialog or the sync) shows it on the Ext tray while no CANVAS is connected; a failed one (null) empties it.
+    // One that a later answer replaced while this waited in the queue changes nothing: the later one is shown already or
+    // is on its way.
     void spool(std::uint64_t id, std::uint64_t gen, const nlohmann::json& result)
     {
         const auto live = current(id, gen);
         if (!live || live->external_spool() != result)
             return;
         GUI::GUI_App* app = running_app();
-        if (!app || app->is_closing() || !target_selected())
+        if (!app || app->is_closing() || !target_selected() || !app->preset_bundle)
             return;
         std::string device;
         {
             std::lock_guard<std::mutex> lock(mutex);
             device = dev_id;
         }
+        // The session's merged CANVAS state decides, as a CANVAS answer would.
         if (MachineObject* obj = find_machine(app, device))
-            apply_external_spool(*obj, result);
+            apply_external_spool(*obj, live->status_snapshot().canvas_result(), result, app->preset_bundle->filaments);
     }
 
     // GUI thread.
@@ -1156,8 +1152,8 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
     }
 
     // GUI thread, outside every mutex: use_printer_agents is off. Leaves session mode, with no session, timer or command
-    // left running, and withdraws what the session showed of its printer: the slots, and the external spool, which the
-    // read without a session does not show. Whether a session, timer or command still ran.
+    // left running, and withdraws what the session showed of its printer: the slots and the Ext tray, until the read
+    // without a session takes them again. Whether a session, timer or command still ran.
     bool leave_session_mode()
     {
         std::string device;
@@ -1172,9 +1168,11 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         if (!was_on)
             return false;
         leave();
-        if (MachineObject* obj = find_machine(running_app(), device)) {
+        GUI::GUI_App* app = running_app();
+        if (MachineObject* obj = find_machine(app, device)) {
             mark_snapshot_failed(*obj);
-            apply_external_spool(*obj, nlohmann::json());
+            if (app->preset_bundle)
+                apply_external_spool(*obj, nullptr, nullptr, app->preset_bundle->filaments);
         }
         return running;
     }
@@ -1959,6 +1957,7 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
         error = Error::NoTarget;
     if (error == Error::None && !live->ready())
         error = Error::ConnectFailed;
+    nlohmann::json canvas_answer;
     nlohmann::json spool_answer; // null: no data
     if (error == Error::None) {
         // The external spool too, for the Print dialog to map to; it neither fails nor holds up the CANVAS read.
@@ -1968,7 +1967,8 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
             error = Error::Timeout;
         } else {
             try {
-                error = parse_canvas_info(answer.get(), units);
+                canvas_answer = answer.get();
+                error         = parse_canvas_info(canvas_answer, units);
                 // A printer with no CANVAS unit connected answered too, with an empty list.
                 if (error == Error::NoCanvas)
                     error = Error::None;
@@ -2000,8 +2000,7 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
             error = Error::NoTarget;
         } else {
             try {
-                apply_snapshot(*obj, to_ams_slots(units, app->preset_bundle->filaments));
-                apply_external_spool(*obj, spool_answer);
+                error = apply_canvas_result(*obj, canvas_answer, spool_answer, app->preset_bundle->filaments);
             } catch (const std::exception&) {
                 error = Error::Exception;
             }

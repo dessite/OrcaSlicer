@@ -747,42 +747,85 @@ struct LocalMachine
 
 } // namespace
 
-// The external spool as the CC2 answers a read of it (method 1061; no-CANVAS check run 2, 2026-12-16, sniff line 132).
-const char* const SPOOL_1061 = R"({"error_code":0,"mono_filament_info":{"brand":"ELEGOO","filament_code":"0x0001",
-"filament_color":"#FFFFFF","filament_name":"PLA","filament_type":"PLA","max_nozzle_temp":2300,"min_nozzle_temp":1900,"status":0,
-"tray_id":0}})";
-
-TEST_CASE("The external spool fills the Ext tray and a read without one empties it", "[ElegooCC2PrinterAgent]")
+// The session's reads of the external spool (at connect, after a resync, on a CANVAS plugged in or out, for the Print
+// dialog) publish through the same rule as the sync's CANVAS read.
+TEST_CASE("Without a CANVAS the session's external spool fills the Ext tray with its matching preset", "[ElegooCC2PrinterAgent]")
 {
-    LocalMachine machine("cc2-external-spool");
+    LocalMachine machine("cc2-session-ext-spool");
     REQUIRE(machine.obj != nullptr);
     REQUIRE(machine.obj->vt_slot.size() == 1);
-    const bool listed = machine.obj->ams_support_virtual_tray;
+    FilamentTestCollection filaments;
+    populate(filaments, ecc2_filaments);
 
-    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, nlohmann::json::parse(SPOOL_1061));
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, no_canvas_result, nlohmann::json::parse(cc2_spool_result_fixture), filaments);
     const Slic3r::DevAmsTray& ext = machine.obj->vt_slot[0];
     CHECK(ext.id == std::to_string(VIRTUAL_TRAY_MAIN_ID));
-    CHECK(ext.is_tray_info_ready());
+    CHECK(ext.setting_id == "OFvgE0Zh");
     CHECK(ext.m_fila_type == "PLA");
     CHECK(ext.color == "FFFFFFFF");
     CHECK(ext.cols == std::vector<std::string>{"FFFFFFFF"});
+    CHECK(ext.ctype == 1);
+    CHECK_FALSE(ext.is_slot_placeholder);
     CHECK(ext.nozzle_temp_max == "230");
-    // Read only, and not one of the slots the sync takes the project's filaments from.
-    CHECK(ext.setting_id.empty());
-    CHECK(machine.obj->ams_support_virtual_tray == listed);
 
-    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, nlohmann::json{{"error_code", 0}});
+    // A failed or unanswered read (null) empties it.
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, no_canvas_result, nullptr, filaments);
     CHECK(machine.obj->vt_slot[0].id == std::to_string(VIRTUAL_TRAY_MAIN_ID));
-    CHECK_FALSE(machine.obj->vt_slot[0].is_tray_info_ready());
+    CHECK(machine.obj->vt_slot[0].setting_id.empty());
     CHECK(machine.obj->vt_slot[0].m_fila_type.empty());
     CHECK(machine.obj->vt_slot[0].nozzle_temp_max.empty());
+}
+
+TEST_CASE("The session's TPU external spool answered in degrees fills the Ext tray with its preset", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-session-ext-tpu");
+    REQUIRE(machine.obj != nullptr);
+    auto specs = ecc2_filaments;
+    specs.push_back({"Elegoo TPU 95A @ECC2", "OFqHQNoZ", "TPU", "Elegoo", true});
+    FilamentTestCollection filaments;
+    populate(filaments, specs);
+
+    // The live TPU 95A answered max_nozzle_temp 240, in degrees, where PLA answered 2300.
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, no_canvas_result, nlohmann::json::parse(cc2_tpu_spool_result_fixture),
+                                                filaments);
+    const auto& ext = machine.obj->vt_slot.at(0);
+    CHECK(ext.setting_id == "OFqHQNoZ");
+    CHECK(ext.m_fila_type == "TPU");
+    CHECK(ext.color == "DBF47AFF");
+    CHECK(ext.nozzle_temp_max == "240");
+}
+
+TEST_CASE("The session's external spool leaves the Ext tray empty while a CANVAS is connected or not known", "[ElegooCC2PrinterAgent]")
+{
+    LocalMachine machine("cc2-session-ext-canvas");
+    REQUIRE(machine.obj != nullptr);
+    FilamentTestCollection filaments;
+    populate(filaments, ecc2_filaments);
+    const nlohmann::json spool = nlohmann::json::parse(cc2_spool_result_fixture);
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, no_canvas_result, spool, filaments);
+    REQUIRE(machine.obj->vt_slot.at(0).setting_id == "OFvgE0Zh");
+
+    // The printer answers 1061 with the set filament whether a CANVAS is connected or not; a null CANVAS state is a
+    // session that has no CANVAS list yet.
+    const bool connected = GENERATE(true, false);
+    CAPTURE(connected);
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, connected ? nlohmann::json::parse(cc2_canvas_result_fixture) : nlohmann::json(),
+                                                spool, filaments);
+    const auto& ext = machine.obj->vt_slot.at(0);
+    CHECK(ext.id == "255");
+    CHECK(ext.setting_id.empty());
+    CHECK(ext.m_fila_type.empty());
+    CHECK(ext.color.empty());
+    CHECK(ext.ctype == 0);
 }
 
 TEST_CASE("Without a CANVAS a plate filament of the external spool's type maps to the Ext tray", "[ElegooCC2PrinterAgent]")
 {
     LocalMachine machine("cc2-external-spool-mapping");
     REQUIRE(machine.obj != nullptr);
-    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, nlohmann::json::parse(SPOOL_1061));
+    FilamentTestCollection filaments;
+    populate(filaments, ecc2_filaments);
+    ElegooCC2PrinterAgent::apply_external_spool(*machine.obj, no_canvas_result, nlohmann::json::parse(cc2_spool_result_fixture), filaments);
     Slic3r::FilamentInfo pla;
     pla.type  = "PLA";
     pla.color = "#FFFFFFFF";

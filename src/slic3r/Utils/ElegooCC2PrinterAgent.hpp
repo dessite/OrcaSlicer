@@ -134,9 +134,13 @@ public:
                                      const PresetCollection& filaments);
     // Publishes a complete CANVAS read into the machine.
     static void apply_snapshot(MachineObject& obj, const std::vector<std::array<FilamentSync::AmsSlot, 4>>& slots);
-    // Publishes the external spool of an answer to 1061 as the machine's Ext tray, read only; an answer without one, or
-    // a failed read (null), empties it.
-    static void apply_external_spool(MachineObject& obj, const nlohmann::json& result_1061);
+    // Publishes the Ext tray (vt_slot[0]), for the sync and the Print dialog alike: while canvas_result, a CANVAS answer
+    // (2005), shows no CANVAS unit connected, the spool of spool_result, an answer to 1061, field by field with its matching
+    // filament preset; otherwise, or for a spool that names no filament, the machine's empty Ext tray.
+    static void apply_external_spool(MachineObject& obj,
+                                     const nlohmann::json& canvas_result,
+                                     const nlohmann::json& spool_result,
+                                     const PresetCollection& filaments);
     static void mark_snapshot_ready(MachineObject& obj);
     // Leaves the trays alone; only the readiness of the snapshot is withdrawn.
     static void mark_snapshot_failed(MachineObject& obj);

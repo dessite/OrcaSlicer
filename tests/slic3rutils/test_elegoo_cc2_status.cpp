@@ -1,4 +1,5 @@
 #include "slic3r/Utils/ElegooCC2Status.hpp"
+#include "slic3r/Utils/ElegooCC2PrinterAgent.hpp"
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include "slic3r/GUI/DeviceCore/DevFan.h"
 
@@ -1595,6 +1596,21 @@ TEST_CASE("An unplugged CANVAS puts no tray in the toolhead, whatever tray its r
     // A full status keeps the CANVAS info, and so the tray stays out.
     status.apply_full(result_of(IDLE_1002));
     CHECK(tray_now_of(status) == "255");
+}
+
+// The agent publishes the session's external spool against this state: Ext shows it only without a CANVAS connected.
+TEST_CASE("The merged CANVAS state reads as no CANVAS once it is unplugged and as one once it is plugged in again", "[ElegooCC2Status]")
+{
+    using Agent = ElegooCC2PrinterAgent;
+    ElegooCC2Status status;
+    status.apply_full(result_of(IDLE_1002));
+    status.apply_canvas(canvas_info(1), status.run_serial());
+    std::vector<Agent::CanvasUnit> units;
+    CHECK(Agent::parse_canvas_info(status.canvas_result(), units) == Agent::Error::None);
+    status.apply_delta(1, result_of(UNPLUG_6000));
+    CHECK(Agent::parse_canvas_info(status.canvas_result(), units) == Agent::Error::NoCanvas);
+    status.apply_delta(2, result_of(PLUG_6000));
+    CHECK(Agent::parse_canvas_info(status.canvas_result(), units) == Agent::Error::None);
 }
 
 // Table rows G2 and G4.
