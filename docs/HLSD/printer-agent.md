@@ -249,12 +249,12 @@ no connected CANVAS unit succeeds with no slots, so a printer feeding from its e
 unreachable and the slots of an unplugged CANVAS are cleared.
 
 **Flag off.** With `use_printer_agents` off the agent keeps no connection. `fetch_filament_info()` opens a
-short MQTT session that reads the CANVAS slots and closes again within the GUI thread's three-second
-budget; Print and Send go through ElegooLink, and the agent's print entry points return
+short MQTT session that reads the CANVAS slots, and without a connected CANVAS the external spool (1061), and
+closes again within the GUI thread's three-second budget; Print and Send go through ElegooLink, and the agent's print entry points return
 `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`. A read that finds the session of a flag just turned off still open closes it and
 fails, as closing may take the whole budget; the next read opens its short session. Whichever notices the flag off
 first, that read, a connect or the session's ten-second check, withdraws the session printer's slots and empties its
-Ext tray, which the short session does not read.
+Ext tray until a short session reads them again.
 
 **Flag on: one persistent session.** `connect_printer()` starts `ElegooCC2Session`, one connection per
 printer under one client id, `client_id_for(slicer_uuid)`: `orca` and the first six hex digits of the
@@ -415,13 +415,17 @@ the filament read of the Print dialog and of the sync reads it beside the CANVAS
 budget for it, and checks the connection's generation once both answered. Of all these reads only the answer to the
 latest one counts, whichever arrives first: a caller gets it in place of its own, and an update queued for the GUI
 that a later answer replaced changes nothing. The filament read takes the latest answer once it stops waiting; its own
-read, still unanswered then, ends without data and its late answer counts no more. The
-answer's type, colour and nozzle temperatures (tenths of a degree, unlike the CANVAS trays) fill `vt_slot[0]`, the Ext
-tray of the Device tab and of the mapping, so with no CANVAS plugged in a plate filament of that type maps to Ext
-without the unknown external filament warning. A failed or unanswered read, or one without a type and a colour, empties the tray. The agent sets
-the tray's fields rather than parse a `vt_tray` status key: that would set `ams_support_virtual_tray`, which lists Ext
-among the slots the sync takes the project's filaments from; the sync stays with the CANVAS slots, and the tray is
-read only. It carries no filament preset id for the same reason.
+read, still unanswered then, ends without data and its late answer counts no more. One rule
+publishes the answer as `vt_slot[0]`, the Ext tray of the Device tab, the mapping and the sync, whether the short
+session of the flag off or the persistent one read it: only while no CANVAS unit is connected, as the CANVAS answer or,
+for the session, its merged CANVAS state shows it, since the printer names the set filament with a CANVAS plugged in too.
+The tray then gets the type, the colour, the nozzle temperature (tenths of a degree above 500, degrees otherwise: PLA
+answered 2300, TPU 240) and the matching filament preset's id, so the sync takes the project's filament from Ext and,
+with no CANVAS plugged in, a plate filament of that type maps to Ext without the unknown external filament warning. A
+spool no preset matches keeps its type and colour without a preset id. A CANVAS connected or not yet known, a failed or
+unanswered read, or one without a type and a colour, leaves the tray empty. A CANVAS update shows the latest spool
+answer with it, so plugging the CANVAS in or out changes Ext at once, before the new 1061 answer comes. The agent sets
+the tray's fields rather than parse a `vt_tray` status key, which looks the type up through the running application.
 
 **Commands.** Pause, resume and stop become 1021, 1023 and 1022. Those methods name no job, so the printer
 would apply a late one to whatever it runs by then; the agent therefore opts in to `binds_job_commands()` (see
