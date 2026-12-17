@@ -108,6 +108,9 @@ struct Options
     // When set, the answer to the external spool reads from the nth one on.
     json later_spool_answer;
     unsigned later_spool_from = 0;
+    // When set, a delta that says this just before the reply to the nth external spool read.
+    json delta_before_spool;
+    unsigned delta_before_spool_read = 0;
 };
 
 struct Observations
@@ -500,6 +503,8 @@ auto broker_script(Options options, std::shared_ptr<Observations> seen)
                     result = options.refuse_spool ? json{{"error_code", 1}} : options.spool_answer;
                     if (!options.later_spool_answer.is_null() && seen->spool_reads >= options.later_spool_from)
                         result = options.later_spool_answer;
+                    if (!options.delta_before_spool.is_null() && seen->spool_reads == options.delta_before_spool_read)
+                        delta(++delta_id, options.delta_before_spool);
                     break;
                 case 9021: // The printer stops reading, as on a stalled link.
                     until([&] { return seen->release_reads.load(); }, 20s);
@@ -2293,6 +2298,37 @@ TEST_CASE("A caller's external spool read counts the answer to a later read once
     p.session->rpc(9031, UNPLUG_6000, 1s).wait();
     REQUIRE(until([&] { return p.spools().size() == 3; }));
     CHECK(p.session->settle_external_spool(read.read) == (refused ? json() : petg));
+}
+
+TEST_CASE("An external spool answer to a read sent before the CANVAS changed does not count", "[ElegooCC2Session]")
+{
+    // The caller's read answers PLA, but the CANVAS is unplugged (or another external device reported) just before that
+    // answer, so it may describe the state before; the read the change makes answers PETG.
+    const bool device_only = GENERATE(false, true);
+    CAPTURE(device_only);
+    const json petg = {{"error_code", 0},
+                       {"mono_filament_info", {{"filament_color", "#202020"}, {"filament_type", "PETG"}}}};
+    Options o;
+    o.spool_answer            = SPOOL_1061;
+    o.later_spool_answer      = petg;
+    o.later_spool_from        = 3;
+    o.canvas_tray             = 1;
+    o.first_job               = {{"external_device", {{"camera", true}, {"type", "0303"}, {"u_disk", false}}}};
+    o.delta_before_spool      = device_only ? json{{"external_device", {{"type", "0"}}}} : UNPLUG_6000;
+    o.delta_before_spool_read = 2;
+    Printer p(o);
+    REQUIRE(p.connected());
+    REQUIRE(until([&] { return p.spools().size() == 1; }));
+
+    auto read = p.session->read_external_spool(1s);
+    REQUIRE(read.read != 0);
+    REQUIRE(until([&] { return p.seen->spool_reads == 3; }));
+    REQUIRE(until([&] { return p.session->external_spool() == petg; }));
+    // The GUI never got the answer of the read sent before the change, and neither does the caller.
+    CHECK(p.spools() == std::vector<json>{SPOOL_1061, petg});
+    REQUIRE(read.answer.wait_for(2s) == std::future_status::ready);
+    CHECK(read.answer.get() != SPOOL_1061);
+    CHECK(p.session->settle_external_spool(read.read) == petg);
 }
 
 TEST_CASE("A caller's external spool read that is not answered in time ends without data", "[ElegooCC2Session]")

@@ -260,9 +260,14 @@ struct Connection
                 canvas_plugged = plugged;
             }
         }
-        // Before the first full status the read at connect is still to be sent.
+        // Before the first full status the read at connect is still to be sent. An answer to a read sent before the
+        // change may describe the spool of the state before it: only the read sent now, or a later one, counts, and until
+        // one is answered the session knows no spool.
         if (changed && full_received)
-            request(1061, {}, due(), Purpose::Spool);
+            if (const auto read = request(1061, {}, due(), Purpose::Spool)) {
+                last_spool = std::max(last_spool, read - 1);
+                spool      = json();
+            }
     }
 
     // A run that prints without a known tray reads the CANVAS once, unless a read was sent during the run: without it
