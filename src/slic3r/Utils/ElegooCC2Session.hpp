@@ -129,8 +129,10 @@ public:
     };
     SpoolRead read_external_spool(std::chrono::milliseconds timeout);
     // external_spool() once the caller's read is over: a read still unanswered ends now as one that failed, unless a
-    // later read was answered, and its answer then changes nothing. A read that was not sent gives no data.
-    nlohmann::json settle_external_spool(std::uint64_t read);
+    // later read was answered, and its answer then changes nothing. A read that was not sent gives no data. A read sent
+    // before the CANVAS or the external device last changed gives no answer of its own. canvas_result, when given,
+    // receives the merged CANVAS state (status_snapshot().canvas_result()) at the same moment.
+    nlohmann::json settle_external_spool(std::uint64_t read, nlohmann::json* canvas_result = nullptr);
     // The status for a decision: nullopt while the session is not ready or repairs a gap in the deltas with a full
     // status, since the model may then miss a change the printer made.
     std::optional<ElegooCC2Status> synced_status() const;

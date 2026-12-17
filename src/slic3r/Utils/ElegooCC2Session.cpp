@@ -843,11 +843,14 @@ ElegooCC2Session::SpoolRead ElegooCC2Session::read_external_spool(std::chrono::m
     return read;
 }
 
-json ElegooCC2Session::settle_external_spool(std::uint64_t read)
+json ElegooCC2Session::settle_external_spool(std::uint64_t read, json* canvas_result)
 {
     std::lock_guard<std::mutex> lock(m_state->mutex);
     const auto& link = m_state->connection;
-    if (read == 0 || !link || !link->ready())
+    const bool live  = link && link->ready();
+    if (canvas_result)
+        *canvas_result = live ? link->status.canvas_result() : json();
+    if (read == 0 || !live)
         return {};
     // The caller no longer waits: the read ends as a failure, so an answer it may still get counts no more than one
     // to an earlier read, and an earlier answer queued for the GUI no longer matches.

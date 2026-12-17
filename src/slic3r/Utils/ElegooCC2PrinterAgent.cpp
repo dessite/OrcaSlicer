@@ -1985,7 +1985,14 @@ bool ElegooCC2PrinterAgent::fetch_from_session(const std::string& dev_id, bool f
         if (error == Error::None) {
             // Answered, failed or out of time: what counts is the answer to the latest read, this one's or a later one's.
             static_cast<void>(spool.answer.wait_until(deadline));
-            spool_answer = live->settle_external_spool(spool.read);
+            // The CANVAS may have changed while the spool read waited, and a spool answer counts only when it was asked
+            // after the last change. The read gives the CANVAS as the session knows it at that moment, its own answer
+            // merged in, so the slots, the Ext tray and the dialog's units agree with that answer.
+            spool_answer = live->settle_external_spool(spool.read, &canvas_answer);
+            units.clear();
+            error = parse_canvas_info(canvas_answer, units);
+            if (error == Error::NoCanvas)
+                error = Error::None;
         }
         // Slots and a spool of a connection that has ended since are not shown as the printer's.
         if (error == Error::None && !m_shared->current(read.attempt, read.generation))

@@ -2496,6 +2496,32 @@ TEST_CASE("A session CANVAS read of a printer without CANVAS succeeds with no un
     rig.finish();
 }
 
+TEST_CASE("A CANVAS plugged in while the filament read waits for the external spool counts in that read", "[ElegooCC2PrinterAgent]")
+{
+    // The read's CANVAS answer finds none connected; the CANVAS is plugged in right after it, while the external spool
+    // read is still unanswered. The read then gives the CANVAS as it stands, not the answer from before.
+    AgentRig rig;
+    rig.printer->locked([](FakePrinter& p) {
+        p.canvas = {{"error_code", 0}, {"canvas_info", {{"canvas_list", nlohmann::json::array({{{"connected", 0}}})}}}};
+    });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    rig.printer->silent_spool = true;
+    rig.printer->locked([](FakePrinter& p) {
+        p.delta_after_canvas = nlohmann::json{{"canvas_info", nlohmann::json::parse(cc2_canvas_result_fixture).at("canvas_info")}};
+    });
+
+    const auto spool_reads = rig.printer->count(1061);
+    CHECK(rig.agent->fetch_filament_info_for_print(agent_dev_id));
+    // The plug-in made the session read the spool again.
+    CHECK(rig.printer->count(1061) == spool_reads + 2);
+    const auto canvas = rig.agent->dialog_canvas();
+    REQUIRE(canvas);
+    REQUIRE(canvas->size() == 1);
+    CHECK((*canvas)[0][0].type == "PLA");
+    rig.finish();
+}
+
 TEST_CASE("An unanswered external spool read does not fail the session's filament read", "[ElegooCC2PrinterAgent]")
 {
     AgentRig rig;
