@@ -1604,8 +1604,14 @@ TEST_CASE("The merged CANVAS state reads as no CANVAS once it is unplugged and a
     using Agent = ElegooCC2PrinterAgent;
     ElegooCC2Status status;
     status.apply_full(result_of(IDLE_1002));
-    status.apply_canvas(canvas_info(1), status.run_serial());
+    // Before a CANVAS list the state is not known, which is not "no CANVAS".
     std::vector<Agent::CanvasUnit> units;
+    CHECK(status.canvas_result().is_null());
+    CHECK(Agent::parse_canvas_info(status.canvas_result(), units) != Agent::Error::NoCanvas);
+    // A connection that begins with the CANVAS unplugged: the read still lists its trays.
+    status.apply_canvas(result_of(UNPLUGGED_2005).at("canvas_info"), status.run_serial());
+    CHECK(Agent::parse_canvas_info(status.canvas_result(), units) == Agent::Error::NoCanvas);
+    status.apply_canvas(canvas_info(1), status.run_serial());
     CHECK(Agent::parse_canvas_info(status.canvas_result(), units) == Agent::Error::None);
     status.apply_delta(1, result_of(UNPLUG_6000));
     CHECK(Agent::parse_canvas_info(status.canvas_result(), units) == Agent::Error::NoCanvas);
