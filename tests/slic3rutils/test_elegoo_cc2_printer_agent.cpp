@@ -2121,6 +2121,25 @@ TEST_CASE("Resume and stop send 1023 and 1022", "[ElegooCC2PrinterAgent]")
     rig.finish();
 }
 
+TEST_CASE("Clearing the job during a stop gives no failure notification", "[ElegooCC2PrinterAgent]")
+{
+    auto printer = std::make_shared<FakePrinter>();
+    printer->job_command_result = std::nullopt;
+    AgentRig rig(printer, 1, 10s, [](Slic3r::ElegooCC2Timings& t) {
+        t.rpc_default       = 750ms;
+        t.job_command_limit = 1s;
+    });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    REQUIRE(rig.send(rig.job_command("stop")) == BAMBU_NETWORK_SUCCESS);
+    REQUIRE(until([&] { return printer->count(1022) == 1; }));
+    printer->push_delta({{"machine_status", {{"sub_status", 2503}}}});
+    printer->push_delta({{"print_status", {{"uuid", ""}}}});
+    printer->push_delta({{"machine_status", {{"status", 1}}}});
+    CHECK_FALSE(rig.pump([&] { return !rig.notes.empty(); }, 1250ms));
+    rig.finish();
+}
+
 TEST_CASE("An unanswered pause reports that the printer did not answer in time", "[ElegooCC2PrinterAgent]")
 {
     auto printer                    = std::make_shared<FakePrinter>();

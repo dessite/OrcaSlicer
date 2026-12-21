@@ -575,6 +575,15 @@ Slic3r::ElegooCC2Timings timings()
     return t;
 }
 
+// Allow the broker time to exchange the preflight, command and first transition even on a busy runner.
+Slic3r::ElegooCC2Timings command_timings()
+{
+    auto t = timings();
+    t.rpc_default  = 750ms;
+    t.pong_timeout = 2s;
+    return t;
+}
+
 struct Printer
 {
     std::shared_ptr<Observations> seen = std::make_shared<Observations>();
@@ -1038,15 +1047,22 @@ TEST_CASE("A job command is sent only when a full status read for it shows its j
     p.finish();
 }
 
+TEST_CASE("A CC2 session rejects a job command limit shorter than the default deadline", "[ElegooCC2Session]")
+{
+    auto t = timings();
+    t.job_command_limit = GENERATE(0ms, 1ms);
+    CHECK_THROWS_AS(Session::start({"device", "127.0.0.1", "0", token}, "0", client_id, {}, t), std::invalid_argument);
+}
+
 TEST_CASE("A sent job command follows its own transition until the answer or the target", "[ElegooCC2Session]")
 {
-    // CC2, 2026-12-21. Scale the 10 s deadline to 250 ms. Only changes of phase carry sub_status.
+    // CC2, 2026-12-21. Scale the 10 s deadline to 750 ms. Only changes of phase carry sub_status.
     const auto [method, transition, target] = GENERATE(table<int, int, int>({{1021, 2501, 2502}, {1023, 2401, 2075}, {1022, 2503, 2504}}));
     CAPTURE(method);
     Options o;
     o.first_job = o.later_job = method == 1023 ? job_report(2, 2502, "jobA", "paused") : job_report(2, 2075, "jobA", "printing");
     o.hold_job_answer = true;
-    const auto t = timings();
+    const auto t = command_timings();
     Printer p(o, 1, t);
     REQUIRE(p.connected());
     const auto deadline = Clock::now() + t.rpc_default;
@@ -1059,11 +1075,32 @@ TEST_CASE("A sent job command follows its own transition until the answer or the
     SECTION("The printer answers only when it has finished")
     {
         // Resume stayed at 2401 with state paused until 2402 and the answer at 18.2 s, before 2075.
-        REQUIRE(command.wait_until(deadline + 205ms) == std::future_status::timeout);
+        REQUIRE(command.wait_until(deadline + 615ms) == std::future_status::timeout);
         if (method == 1023)
             phase(2402);
         answer(0);
         CHECK(command.get().at("error_code") == 0);
+    }
+    if (method == 1023) {
+        SECTION("Reheating after the initial deadline keeps the command alive through printing")
+        {
+            REQUIRE(command.wait_until(deadline + 100ms) == std::future_status::timeout);
+            phase(1045);
+            phase(1066);
+            phase(2402);
+            REQUIRE(command.wait_for(0ms) == std::future_status::timeout);
+            phase(2075);
+            REQUIRE(command.wait_for(0ms) == std::future_status::ready);
+            answer(0);
+            CHECK(command.get().at("error_code") == 0);
+        }
+        SECTION("Disconnect ends the extended wait")
+        {
+            REQUIRE(command.wait_until(deadline + 100ms) == std::future_status::timeout);
+            CHECK_THROWS_AS(p.call(9003).get(), std::runtime_error);
+            REQUIRE(command.wait_for(1s) == std::future_status::ready);
+            CHECK_THROWS_AS(command.get(), std::runtime_error);
+        }
     }
     SECTION("The target wins over a later answer")
     {
@@ -1092,9 +1129,9 @@ TEST_CASE("A sent job command without its transition keeps the original deadline
     Options o;
     o.first_job = o.later_job = job_report(2, 2075, "jobA", "printing");
     o.hold_job_answer = true;
-    Printer p(o);
+    Printer p(o, 1, command_timings());
     REQUIRE(p.connected());
-    const auto deadline = Clock::now() + timings().rpc_default;
+    const auto deadline = Clock::now() + command_timings().rpc_default;
     auto command = p.send_job_command(1021, deadline);
     if (GENERATE(true, false))
         (void) p.session->rpc(9031, {{"machine_status", {{"sub_status", 2401}}}}, 1s).get(); // not pausing
@@ -1109,15 +1146,15 @@ TEST_CASE("A sent job command has a fixed limit even if the transition repeats",
     Options o;
     o.first_job = o.later_job = job_report(2, 2502, "jobA", "paused");
     o.hold_job_answer = true;
-    auto t = timings();
-    t.job_command_limit = 650ms;
+    auto t = command_timings();
+    t.job_command_limit = 1500ms;
     Printer p(o, 1, t);
     REQUIRE(p.connected());
     const auto start = Clock::now();
     auto command = p.send_job_command(1023, start + t.rpc_default);
     const auto sent = Clock::now();
     (void) p.session->rpc(9031, {{"machine_status", {{"sub_status", 2401}}}}, 1s).get();
-    REQUIRE(command.wait_until(start + 350ms) == std::future_status::timeout);
+    REQUIRE(command.wait_until(start + t.rpc_default + 100ms) == std::future_status::timeout);
     if (GENERATE(true, false))
         (void) p.session->rpc(9031, {{"machine_status", {{"sub_status", 2402}}}}, 1s).get();
     REQUIRE(command.wait_until(sent + t.job_command_limit + 150ms) == std::future_status::ready);
@@ -1133,12 +1170,57 @@ TEST_CASE("A sent job command to stop also accepts finish and idle for its run",
     Options o;
     o.first_job = o.later_job = job_report(2, 2075, "jobA", "printing");
     o.hold_job_answer = true;
-    Printer p(o);
+    Printer p(o, 1, command_timings());
     REQUIRE(p.connected());
     auto command = p.send_job_command(1022, Clock::now() + 1s);
     (void) p.session->rpc(9031, ended, 1s).get();
     REQUIRE(command.wait_for(0ms) == std::future_status::ready);
     CHECK(command.get().at("error_code") == 0);
+    p.finish();
+}
+
+TEST_CASE("A sent job command to stop succeeds when the printer clears the uuid before reporting the end", "[ElegooCC2Session]")
+{
+    Options o;
+    o.first_job = o.later_job = job_report(2, 2075, "jobA", "printing");
+    o.hold_job_answer = true;
+    Printer p(o, 1, command_timings());
+    REQUIRE(p.connected());
+    auto command = p.send_job_command(1022, Clock::now() + 1s);
+    const auto delta = [&](const json& frame) { (void) p.session->rpc(9031, frame, 1s).get(); };
+    const auto frames = GENERATE(as<std::vector<json>>{},
+                                 std::vector<json>{{{"machine_status", {{"sub_status", 2503}}}}, {{"print_status", {{"uuid", ""}}}}},
+                                 std::vector<json>{job_report(1, 2503, "", "")},
+                                 std::vector<json>{{{"print_status", {{"uuid", ""}}}}},
+                                 std::vector<json>{{{"print_status", {{"state", "cancelled"}}}},
+                                                   {{"machine_status", {{"sub_status", 2503}}}},
+                                                   {{"print_status", {{"uuid", ""}}}}});
+    for (const auto& frame : frames) {
+        CAPTURE(frame.dump());
+        REQUIRE(command.wait_for(0ms) == std::future_status::timeout);
+        delta(frame);
+    }
+    REQUIRE(command.wait_for(0ms) == std::future_status::ready);
+    CHECK(command.get().at("error_code") == 0);
+    delta({{"machine_status", {{"status", 1}, {"sub_status", 2504}}}});
+    (void) p.session->rpc(9032, {{"error_code", 0}}, 1s).get();
+    p.finish();
+}
+
+TEST_CASE("A sent job command to stop cannot infer success from a uuid cleared across a gap", "[ElegooCC2Session]")
+{
+    Options o;
+    o.first_job = job_report(2, 2075, "jobA", "printing");
+    o.first_job_replies = 2;
+    o.later_job = job_report(1, 2504, "", "");
+    o.hold_job_answer = true;
+    Printer p(o, 1, command_timings());
+    REQUIRE(p.connected());
+    auto command = p.send_job_command(1022, Clock::now() + 1s);
+    (void) p.session->rpc(9031, {{"machine_status", {{"sub_status", 2503}}}}, 1s).get();
+    (void) p.session->rpc(9029, {{"print_status", {{"uuid", ""}}}}, 1s).get();
+    REQUIRE(command.wait_for(1s) == std::future_status::ready);
+    CHECK_THROWS_AS(command.get(), Session::Stale);
     p.finish();
 }
 
@@ -1149,7 +1231,7 @@ TEST_CASE("A sent job command needs the same run after a gap", "[ElegooCC2Sessio
     o.first_job_replies = 2;
     o.later_job = job_report(2, 2075, "jobA", "printing");
     o.hold_job_answer = true;
-    Printer p(o);
+    Printer p(o, 1, command_timings());
     REQUIRE(p.connected());
     auto command = p.send_job_command(1023, Clock::now() + 1s);
     (void) p.session->rpc(9031, {{"machine_status", {{"sub_status", 2401}}}}, 1s).get();
@@ -1160,25 +1242,28 @@ TEST_CASE("A sent job command needs the same run after a gap", "[ElegooCC2Sessio
     p.finish();
 }
 
-TEST_CASE("A sent job command answered during a gap waits for confirmation of its job", "[ElegooCC2Session]")
+TEST_CASE("A sent job command answered during a gap succeeds before the repair", "[ElegooCC2Session]")
 {
-    const bool same = GENERATE(true, false);
+    const bool hold_repair = GENERATE(true, false);
     Options o;
     o.first_job = job_report(2, 2502, "jobA", "paused");
     o.first_job_replies = 2;
-    o.later_job = job_report(2, 2401, same ? "jobA" : "jobB", "paused");
+    o.later_job = job_report(2, 2401, "jobB", "paused");
+    if (hold_repair)
+        o.late_full = 3;
     o.hold_job_answer = true;
-    Printer p(o);
+    Printer p(o, 1, command_timings());
     REQUIRE(p.connected());
     auto command = p.send_job_command(1023, Clock::now() + 1s);
     (void) p.session->rpc(9031, {{"machine_status", {{"sub_status", 2401}}}}, 1s).get();
     (void) p.session->rpc(9033, {{"error_code", 0}}, 1s).get();
-    REQUIRE(command.wait_for(1s) == std::future_status::ready);
-    if (same)
-        CHECK(command.get().at("error_code") == 0);
+    REQUIRE(command.wait_for(0ms) == std::future_status::ready);
+    CHECK(command.get().at("error_code") == 0);
+    REQUIRE(until([&] { return p.seen->full_reads == 3; }));
+    if (hold_repair)
+        CHECK_FALSE(p.session->synced_status());
     else
-        CHECK_THROWS_AS(command.get(), Session::Stale);
-    CHECK(p.seen->full_reads == 3);
+        CHECK(until([&] { return p.session->status_snapshot().job_uuid() == "jobB"; }));
     p.finish();
 }
 

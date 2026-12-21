@@ -80,11 +80,6 @@ bool shows(const json& full, const JobCommand& command)
 struct Connection
 {
     enum class Purpose { Caller, FullStatus, InitialCanvas, InitialStorage, InitialSpool, Canvas, JobCanvas, Layers, Spool };
-    struct SentCommand
-    {
-        Clock::time_point original_deadline, limit;
-        json answer; // a success received while repairing a gap, pending confirmation of the run
-    };
     struct Call
     {
         int method;
@@ -98,7 +93,7 @@ struct Connection
         bool overtaken = false;
         json canvas    = json::object(); // 2005: the CANVAS info of the deltas received since it was sent
         std::optional<JobCommand> command; // 1002: the job command its answer decides; the promise is the command's
-        std::optional<SentCommand> sent;   // 1021, 1022 or 1023 after that read
+        std::optional<Clock::time_point> job_limit; // fixed at dispatch for 1021, 1022 and 1023
     };
 
     Connection(Agent::SystemInfo system_info, const std::string& client_id, ElegooCC2Timings t)
@@ -293,38 +288,37 @@ struct Connection
         const auto now = Clock::now();
         for (auto it = calls.begin(); it != calls.end();) {
             Call& call = it->second;
-            if (!call.sent) {
+            if (!call.job_limit) {
                 ++it;
                 continue;
             }
 
             // The model ends the run at 2503 (stopping), but its serial still identifies it until the next
-            // run begins. Idle can clear the uuid before "printing" clears, only trustworthy without a gap.
+            // run begins. Stop can clear the uuid before 2504 or Idle. Only a continuous delta can prove that
+            // change: a full status repairing a gap must still name the job.
             const int code      = status.raw_status();
             const auto state    = status.gcode_state();
             const bool stop     = call.method == 1022 && (code == 1 || code == 2);
-            const bool stopping = stop && (sub == 2503 || (!sub && state == ElegooCC2Status::GcodeState::Failed));
-            const bool stopped  = stop && (sub == 2504 || state == ElegooCC2Status::GcodeState::Finish ||
-                                           (code == 1 && state == ElegooCC2Status::GcodeState::Idle));
             const auto print    = frame.find("print_status");
-            const bool cleared  = delta && stopped && print != frame.end() && print->contains("uuid") && print->at("uuid") == "";
-            const bool active   = code == 2 && status.job_confirmed() && status.consistent();
+            const bool cleared  = delta && stop && print != frame.end() && print->contains("uuid") && print->at("uuid") == "";
+            const bool stopping = stop && (sub == 2503 || (!sub && state == ElegooCC2Status::GcodeState::Failed));
+            const bool stopped  = stop && (cleared || sub == 2504 || state == ElegooCC2Status::GcodeState::Finish ||
+                                           (code == 1 && state == ElegooCC2Status::GcodeState::Idle));
+            // The printer's state string during Stop is unknown. A delta can report it before the stopping phase.
+            const bool active   = code == 2 && status.job_confirmed() && ((stop && delta) || status.consistent());
             const bool same_job = call.run == status.run_serial() && (call.uuid == status.job_uuid() || cleared);
             const bool target   = stopped || (call.method == 1021 && sub == 2502) || (call.method == 1023 && sub == 2075);
             if (now >= call.deadline) {
                 call.promise->set_exception(timed_out());
             } else if (!same_job || !(active || stopping || stopped)) {
                 call.promise->set_exception(std::make_exception_ptr(ElegooCC2Session::Stale()));
-            } else if (!call.sent->answer.is_null()) {
-                call.promise->set_value(std::move(call.sent->answer));
             } else if (target) {
                 call.promise->set_value(json{{"error_code", 0}});
             } else {
-                if (sub) {
-                    const bool moving = stopping || (call.method == 1021 && sub == 2501) ||
-                                        (call.method == 1023 && (sub == 2401 || sub == 2402));
-                    call.deadline = moving ? call.sent->limit : call.sent->original_deadline;
-                }
+                // Once the transition begins, intermediate steps such as reheating cannot shorten or restart its limit.
+                if ((stop && sub == 2503) || (call.method == 1021 && sub == 2501) ||
+                    (call.method == 1023 && (sub == 2401 || sub == 2402)))
+                    call.deadline = *call.job_limit;
                 ++it;
                 continue;
             }
@@ -516,7 +510,7 @@ struct Connection
             if (!error && shows(*result, command) && allows(status, command.method, command.job)) {
                 const auto sent = request(command.method, command.params, call.deadline, Purpose::Caller, std::move(call.promise), command.job);
                 if (sent && (command.method == 1021 || command.method == 1022 || command.method == 1023))
-                    calls.at(sent).sent = SentCommand{call.deadline, Clock::now() + timings.job_command_limit, {}};
+                    calls.at(sent).job_limit = Clock::now() + timings.job_command_limit;
                 return;
             }
             error = Clock::now() < call.deadline ? std::make_exception_ptr(ElegooCC2Session::Stale()) :
@@ -549,11 +543,6 @@ struct Connection
             error = std::make_exception_ptr(ElegooCC2Session::BadReply());
         else if (*code != 0)
             error = std::make_exception_ptr(ElegooCC2Session::PrinterError(*code));
-        if (!error && call.sent && awaiting_full) {
-            call.sent->answer = *result;
-            calls.insert(std::move(node));
-            return;
-        }
         complete(node.key(), std::move(call), result == message.end() ? nullptr : &*result, error, events);
     }
 
@@ -788,7 +777,8 @@ std::shared_ptr<ElegooCC2Session> ElegooCC2Session::start(
     Agent::Target target, std::string mqtt_port, std::string client_id, Callbacks cb, ElegooCC2Timings t, std::string confirmed_sn)
 {
     if (t.tick <= 0ms || t.app_ping <= 0ms || t.pong_timeout <= 0ms || t.heartbeat <= 0ms || t.rpc_default <= 0ms || t.rpc_start <= 0ms ||
-        t.reconnect_min <= 0ms || t.reconnect_max < t.reconnect_min || t.keepalive <= 0s || t.too_many_clients_retry <= 0ms)
+        t.job_command_limit < t.rpc_default || t.reconnect_min <= 0ms || t.reconnect_max < t.reconnect_min || t.keepalive <= 0s ||
+        t.too_many_clients_retry <= 0ms)
         throw std::invalid_argument("Invalid CC2 session timings");
     auto session      = std::shared_ptr<ElegooCC2Session>(new ElegooCC2Session);
     session->m_state  = std::make_shared<State>(std::move(target), std::move(mqtt_port), std::move(client_id), std::move(cb), t);
