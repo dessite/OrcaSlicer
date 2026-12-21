@@ -91,6 +91,7 @@ struct Connection
         // For a read of the full status (1002) or the CANVAS (2005): whether its answer may be older than something the
         // session has learned since it was sent.
         bool overtaken = false;
+        bool transition_seen = false;
         json canvas    = json::object(); // 2005: the CANVAS info of the deltas received since it was sent
         std::optional<JobCommand> command; // 1002: the job command its answer decides; the promise is the command's
         std::optional<Clock::time_point> job_limit; // fixed at dispatch for 1021, 1022 and 1023
@@ -308,17 +309,22 @@ struct Connection
             const bool active   = code == 2 && status.job_confirmed() && ((stop && delta) || status.consistent());
             const bool same_job = call.run == status.run_serial() && (call.uuid == status.job_uuid() || cleared);
             const bool target   = stopped || (call.method == 1021 && sub == 2502) || (call.method == 1023 && sub == 2075);
+            // Only a return after the transition is a refusal. Before it the printer can repeat the initial state.
+            const bool returned = call.transition_seen &&
+                                  ((call.method == 1023 && (sub == 2502 || sub == 2505)) || (call.method == 1021 && sub == 2075));
             if (now >= call.deadline) {
                 call.promise->set_exception(timed_out());
-            } else if (!same_job || !(active || stopping || stopped)) {
+            } else if (!same_job || !(active || stopping || stopped) || returned) {
                 call.promise->set_exception(std::make_exception_ptr(ElegooCC2Session::Stale()));
             } else if (target) {
                 call.promise->set_value(json{{"error_code", 0}});
             } else {
                 // Once the transition begins, intermediate steps such as reheating cannot shorten or restart its limit.
                 if ((stop && sub == 2503) || (call.method == 1021 && sub == 2501) ||
-                    (call.method == 1023 && (sub == 2401 || sub == 2402)))
-                    call.deadline = *call.job_limit;
+                    (call.method == 1023 && (sub == 2401 || sub == 2402))) {
+                    call.transition_seen = true;
+                    call.deadline        = *call.job_limit;
+                }
                 ++it;
                 continue;
             }

@@ -2121,6 +2121,29 @@ TEST_CASE("Resume and stop send 1023 and 1022", "[ElegooCC2PrinterAgent]")
     rig.finish();
 }
 
+TEST_CASE("A failed transition lets the user retry the same job command immediately", "[ElegooCC2PrinterAgent]")
+{
+    const bool resume = GENERATE(true, false);
+    const int method = resume ? 1023 : 1021;
+    auto printer = std::make_shared<FakePrinter>();
+    printer->full["machine_status"]["sub_status"] = resume ? 2502 : 2075;
+    printer->job_command_result = std::nullopt;
+    AgentRig rig(printer, 1, 10s, [](Slic3r::ElegooCC2Timings& t) { t.rpc_default = 1s; });
+    REQUIRE(rig.connect());
+    REQUIRE(rig.connected());
+    const auto command = rig.job_command(resume ? "resume" : "pause");
+    REQUIRE(rig.send(command) == BAMBU_NETWORK_SUCCESS);
+    REQUIRE(until([&] { return printer->count(method) == 1; }));
+    printer->push_delta({{"machine_status", {{"sub_status", resume ? 2401 : 2501}}}});
+    printer->push_delta({{"machine_status", {{"sub_status", resume ? 2502 : 2075}}}});
+    REQUIRE(rig.pump([&] { return !rig.notes.empty(); }));
+    REQUIRE(rig.notes.size() == 1);
+    CHECK(rig.notes.front().second == (resume ? "The printer did not resume the print." : pause_failed));
+    REQUIRE(rig.send(command) == BAMBU_NETWORK_SUCCESS);
+    CHECK(until([&] { return printer->count(method) == 2; }));
+    rig.finish();
+}
+
 TEST_CASE("Clearing the job during a stop gives no failure notification", "[ElegooCC2PrinterAgent]")
 {
     auto printer = std::make_shared<FakePrinter>();

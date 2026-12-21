@@ -1072,17 +1072,16 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
         std::shared_ptr<InFlight> in_flight(new InFlight{weak_from_this(), CommandKey{command, job, gen}});
         const auto deadline = Clock::now() + timings.rpc_default;
         auto run = [weak = weak_from_this(), live, id, gen, command, method, job, deadline, timings_rpc = timings.rpc_default,
-                    in_flight]() mutable {
-            const auto keep_key = std::move(in_flight);
+                    in_flight = std::move(in_flight)]() mutable {
             enum class Notice { None, Refused, Late } notice = Notice::None;
             try {
                 // The session checks the job and the generation and reads the full status before it queues the request, all
                 // within the deadline. Only a transition reported after dispatch can extend the wait for the answer.
                 const ElegooCC2Session::Guard guard{gen, job, deadline};
                 static_cast<void>(live->rpc(method, nlohmann::json::object(), timings_rpc, guard).get());
-            } catch (const ElegooCC2Session::Stale&) {
+            } catch (const ElegooCC2Session::Stale& e) {
                 // Also a new generation; the GUI drops the notice then.
-                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused: the printer no longer confirms the job shown";
+                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused: " << e.what();
                 notice = Notice::Refused;
             } catch (const ElegooCC2Session::PrinterError& e) {
                 BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused, error code " << e.error_code;
@@ -1096,6 +1095,7 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
                 // Shutdown, disconnect or a new generation: nobody waits for this command any more.
                 BOOST_LOG_TRIVIAL(info) << "Elegoo CC2 " << command << " ended: " << e.what();
             }
+            in_flight.reset(); // the user can retry as soon as the refusal is shown
             if (notice == Notice::None)
                 return;
             if (auto self = weak.lock())

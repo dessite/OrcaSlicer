@@ -69,7 +69,8 @@ public:
     // Nothing was sent: the deadline passed before the request was queued.
     struct Expired : Timeout
     {};
-    // The guard failed before dispatch, or the job changed while a pause, resume or stop awaited its answer.
+    // The guard failed before dispatch, the job changed while awaiting the answer, or a pause or resume
+    // began and then returned to its starting state.
     struct Stale : std::runtime_error
     {
         Stale() : std::runtime_error("The printer or its job changed") {}

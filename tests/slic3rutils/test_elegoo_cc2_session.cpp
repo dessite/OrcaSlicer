@@ -1124,6 +1124,30 @@ TEST_CASE("A sent job command follows its own transition until the answer or the
     p.finish();
 }
 
+TEST_CASE("A sent job command that returns to its starting state after a transition is refused", "[ElegooCC2Session]")
+{
+    const auto [method, transition, returned] = GENERATE(table<int, int, int>({{1023, 2401, 2502}, {1023, 2402, 2505}, {1021, 2501, 2075}}));
+    CAPTURE(method, transition, returned);
+    Options o;
+    o.first_job = o.later_job = method == 1023 ? job_report(2, 2502, "jobA", "paused") : job_report(2, 2075, "jobA", "printing");
+    o.hold_job_answer = true;
+    Printer p(o, 1, command_timings());
+    REQUIRE(p.connected());
+    auto command = p.send_job_command(method, Clock::now() + 1s);
+    const auto phase = [&](int sub) { (void) p.session->rpc(9031, {{"machine_status", {{"sub_status", sub}}}}, 1s).get(); };
+    phase(method == 1023 ? 2502 : 2075); // a repeated initial state alone is not a refusal
+    REQUIRE(command.wait_for(0ms) == std::future_status::timeout);
+    phase(transition);
+    if (returned == 2502)
+        phase(2501); // pausing again, still in progress
+    REQUIRE(command.wait_for(0ms) == std::future_status::timeout);
+    phase(returned);
+    REQUIRE(command.wait_for(0ms) == std::future_status::ready);
+    (void) p.session->rpc(9032, {{"error_code", 0}}, 1s).get(); // a late success cannot change the result
+    CHECK_THROWS_AS(command.get(), Session::Stale);
+    p.finish();
+}
+
 TEST_CASE("A sent job command without its transition keeps the original deadline", "[ElegooCC2Session]")
 {
     Options o;

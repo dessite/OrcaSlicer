@@ -465,7 +465,8 @@ steps such as nozzle reheating. A matching reply settles the command immediately
 A status can also confirm the command first and retire its request id on pause (2502), printing (2075) or
 stop (2504, finish or idle). For Stop, clearing the job UUID in a continuous stream of deltas also confirms
 success. After a gap, status can confirm success only if the full read identifies the same run. A change of
-job or connection ends the wait.
+job or connection ends the wait. If a resume returns to paused (2502 or 2505) or a pause returns to printing
+(2075) after its transition began, the agent reports refusal and allows an immediate retry.
 
 Four more envelopes are answered from the session without a request to the printer: `pushing.pushall` with the merged
 status, `info.get_version` with the firmware version of `GET /system/info`, and `pushing.start` and `pushing.stop`, which
