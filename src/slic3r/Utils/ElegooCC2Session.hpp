@@ -22,6 +22,9 @@ struct ElegooCC2Timings
     std::chrono::milliseconds tick{250}, app_ping{10000}, pong_timeout{65000}, heartbeat{10000}, rpc_default{10000}, rpc_start{60000},
         reconnect_min{2000}, reconnect_max{60000};
     std::chrono::seconds keepalive{30};
+    // A resume can reheat a cold nozzle for minutes. Allow ten minutes from dispatch, even if the printer
+    // stays in the same transition indefinitely and continues to answer pings.
+    std::chrono::milliseconds job_command_limit{600000};
     // After "too many clients": the printer frees a registration about a minute after its client's last request.
     std::chrono::milliseconds too_many_clients_retry{30000};
     // A print start polls the full status while the printer still files the upload (status 11), and again when the
@@ -66,16 +69,16 @@ public:
     // Nothing was sent: the deadline passed before the request was queued.
     struct Expired : Timeout
     {};
-    // The guard no longer held when the request was about to be queued, so nothing was sent.
+    // The guard failed before dispatch, or the job changed while a pause, resume or stop awaited its answer.
     struct Stale : std::runtime_error
     {
-        Stale() : std::runtime_error("The printer changed before the request was sent") {}
+        Stale() : std::runtime_error("The printer or its job changed") {}
     };
     struct SlotsChanged : Stale {};
 
     // What must still hold when a request is queued: the generation, the printer's current job, confirmed and running
-    // (preparing, printing or paused; for a resume paused only), and the command's deadline, which then also ends the
-    // call. Except for a start, the session first reads a full status (1002) within that deadline, and queues the request
+    // (preparing, printing or paused; for a resume paused only), and the deadline for sending the request.
+    // Except for a start, the session first reads a full status (1002) within that deadline, and queues the request
     // only if the answer by itself shows the printer printing that job too.
     struct Guard
     {
@@ -107,11 +110,12 @@ public:
     // BadReply, no answer before the deadline with Timeout, a guard whose job or generation no longer holds with Stale,
     // and shutdown or disconnect with a plain std::runtime_error. A guarded call is also Stale while the session repairs a
     // gap in the deltas, and a start fails with SlotsChanged while it reads the CANVAS after one. With a guard its
-    // deadline replaces the timeout. A CANVAS answer (2005) has the CANVAS info of later deltas merged in.
+    // deadline replaces the timeout. A sent pause, resume or stop may wait longer during its transition and
+    // succeed on its target status before the answer. A CANVAS answer (2005) has the CANVAS info of later deltas merged in.
     // A full status (1002) or CANVAS answer that may be older than what the session knows is read again before the
     // deadline, so an answer returned is one status_snapshot() has taken. A
     // request that was never handed to the connection fails with Stale, Expired (a Timeout) or NotSent (a
-    // std::runtime_error); every other failure may follow a request the printer received. The connection writes no
+    // std::runtime_error). Only a pause, resume or stop can also be Stale after dispatch. The connection writes no
     // request whose deadline has passed, so one that timed out behind a stalled write is not sent later. A read of the
     // external spool (1061) returns the answer to the latest read answered by then, null for one that failed.
     std::future<nlohmann::json> rpc(int method,

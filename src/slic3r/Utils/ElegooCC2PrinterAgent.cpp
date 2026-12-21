@@ -1077,12 +1077,12 @@ struct ElegooCC2PrinterAgent::Shared : std::enable_shared_from_this<Shared>
             enum class Notice { None, Refused, Late } notice = Notice::None;
             try {
                 // The session checks the job and the generation and reads the full status before it queues the request, all
-                // within the deadline, which also ends the call, so the timeout argument is not used.
+                // within the deadline. Only a transition reported after dispatch can extend the wait for the answer.
                 const ElegooCC2Session::Guard guard{gen, job, deadline};
                 static_cast<void>(live->rpc(method, nlohmann::json::object(), timings_rpc, guard).get());
             } catch (const ElegooCC2Session::Stale&) {
                 // Also a new generation; the GUI drops the notice then.
-                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " not sent: the printer is not running the job shown";
+                BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused: the printer no longer confirms the job shown";
                 notice = Notice::Refused;
             } catch (const ElegooCC2Session::PrinterError& e) {
                 BOOST_LOG_TRIVIAL(warning) << "Elegoo CC2 " << command << " refused, error code " << e.error_code;

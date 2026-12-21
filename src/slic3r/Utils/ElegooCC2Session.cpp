@@ -80,6 +80,11 @@ bool shows(const json& full, const JobCommand& command)
 struct Connection
 {
     enum class Purpose { Caller, FullStatus, InitialCanvas, InitialStorage, InitialSpool, Canvas, JobCanvas, Layers, Spool };
+    struct SentCommand
+    {
+        Clock::time_point original_deadline, limit;
+        json answer; // a success received while repairing a gap, pending confirmation of the run
+    };
     struct Call
     {
         int method;
@@ -93,6 +98,7 @@ struct Connection
         bool overtaken = false;
         json canvas    = json::object(); // 2005: the CANVAS info of the deltas received since it was sent
         std::optional<JobCommand> command; // 1002: the job command its answer decides; the promise is the command's
+        std::optional<SentCommand> sent;   // 1021, 1022 or 1023 after that read
     };
 
     Connection(Agent::SystemInfo system_info, const std::string& client_id, ElegooCC2Timings t)
@@ -278,6 +284,54 @@ struct Connection
             request(2005, {}, due(), Purpose::JobCanvas);
     }
 
+    // Only an applied frame can extend or finish a command. Heartbeats replay the cached status, and a
+    // sub status left from before dispatch says nothing about the command. Deltas omit unchanged fields.
+    void follow_commands(const json& frame, bool delta, std::optional<int> sub)
+    {
+        if (awaiting_full || (delta && !changes_job(frame)))
+            return;
+        const auto now = Clock::now();
+        for (auto it = calls.begin(); it != calls.end();) {
+            Call& call = it->second;
+            if (!call.sent) {
+                ++it;
+                continue;
+            }
+
+            // The model ends the run at 2503 (stopping), but its serial still identifies it until the next
+            // run begins. Idle can clear the uuid before "printing" clears, only trustworthy without a gap.
+            const int code      = status.raw_status();
+            const auto state    = status.gcode_state();
+            const bool stop     = call.method == 1022 && (code == 1 || code == 2);
+            const bool stopping = stop && (sub == 2503 || (!sub && state == ElegooCC2Status::GcodeState::Failed));
+            const bool stopped  = stop && (sub == 2504 || state == ElegooCC2Status::GcodeState::Finish ||
+                                           (code == 1 && state == ElegooCC2Status::GcodeState::Idle));
+            const auto print    = frame.find("print_status");
+            const bool cleared  = delta && stopped && print != frame.end() && print->contains("uuid") && print->at("uuid") == "";
+            const bool active   = code == 2 && status.job_confirmed() && status.consistent();
+            const bool same_job = call.run == status.run_serial() && (call.uuid == status.job_uuid() || cleared);
+            const bool target   = stopped || (call.method == 1021 && sub == 2502) || (call.method == 1023 && sub == 2075);
+            if (now >= call.deadline) {
+                call.promise->set_exception(timed_out());
+            } else if (!same_job || !(active || stopping || stopped)) {
+                call.promise->set_exception(std::make_exception_ptr(ElegooCC2Session::Stale()));
+            } else if (!call.sent->answer.is_null()) {
+                call.promise->set_value(std::move(call.sent->answer));
+            } else if (target) {
+                call.promise->set_value(json{{"error_code", 0}});
+            } else {
+                if (sub) {
+                    const bool moving = stopping || (call.method == 1021 && sub == 2501) ||
+                                        (call.method == 1023 && (sub == 2401 || sub == 2402));
+                    call.deadline = moving ? call.sent->limit : call.sent->original_deadline;
+                }
+                ++it;
+                continue;
+            }
+            it = calls.erase(it); // any later reply has no matching id
+        }
+    }
+
     void status_frame(const json& frame, std::optional<int> delta_id, Events& events)
     {
         watch_spool(frame);
@@ -318,15 +372,15 @@ struct Connection
             full_received = true;
         }
         const auto machine = frame.find("machine_status");
-        if (machine != frame.end()) {
-            // The nozzle heating (1045, 1066) within a manual load or unload is one of its steps, not its end.
-            if (const auto sub = Agent::integer<int>(*machine, "sub_status"); sub && *sub != 1045 && *sub != 1066) {
-                const bool changing = *sub >= 1150 && *sub <= 1166;
-                // Its end refreshes the slots within its own run: a later job's frame ends nothing of it.
-                if (!changing && changing_filament == status.run_serial())
-                    request(2005, {}, due(), Purpose::Canvas);
-                changing_filament = changing ? std::optional<std::uint64_t>(status.run_serial()) : std::nullopt;
-            }
+        const auto sub     = machine == frame.end() ? std::nullopt : Agent::integer<int>(*machine, "sub_status");
+        follow_commands(frame, delta_id.has_value(), sub);
+        // The nozzle heating (1045, 1066) within a manual load or unload is one of its steps, not its end.
+        if (sub && *sub != 1045 && *sub != 1066) {
+            const bool changing = *sub >= 1150 && *sub <= 1166;
+            // Its end refreshes the slots within its own run: a later job's frame ends nothing of it.
+            if (!changing && changing_filament == status.run_serial())
+                request(2005, {}, due(), Purpose::Canvas);
+            changing_filament = changing ? std::optional<std::uint64_t>(status.run_serial()) : std::nullopt;
         }
 
         events.status   = status.push_status();
@@ -460,7 +514,9 @@ struct Connection
             // the model knows still counts: the printer may name a job that is over until the next one has its own uuid.
             const JobCommand& command = *call.command;
             if (!error && shows(*result, command) && allows(status, command.method, command.job)) {
-                request(command.method, command.params, call.deadline, Purpose::Caller, std::move(call.promise));
+                const auto sent = request(command.method, command.params, call.deadline, Purpose::Caller, std::move(call.promise), command.job);
+                if (sent && (command.method == 1021 || command.method == 1022 || command.method == 1023))
+                    calls.at(sent).sent = SentCommand{call.deadline, Clock::now() + timings.job_command_limit, {}};
                 return;
             }
             error = Clock::now() < call.deadline ? std::make_exception_ptr(ElegooCC2Session::Stale()) :
@@ -493,6 +549,11 @@ struct Connection
             error = std::make_exception_ptr(ElegooCC2Session::BadReply());
         else if (*code != 0)
             error = std::make_exception_ptr(ElegooCC2Session::PrinterError(*code));
+        if (!error && call.sent && awaiting_full) {
+            call.sent->answer = *result;
+            calls.insert(std::move(node));
+            return;
+        }
         complete(node.key(), std::move(call), result == message.end() ? nullptr : &*result, error, events);
     }
 
