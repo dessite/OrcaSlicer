@@ -458,6 +458,14 @@ The command is not awaited on the GUI thread; a refusal, a malformed answer or n
 notification the agent raises itself through `GUI_App::push_notification`, since the Bambu command path
 has no channel back for a command that was accepted and then failed. "No answer" says nothing of what the printer did.
 
+The CC2 can wait for the action to finish before answering. The ten-second deadline covers the full status read,
+dispatch and the reply unless a fresh status for the same run reports pausing (2501), resuming (2401 or 2402)
+or stopping (2503) after dispatch. The session then waits through that transition for up to ten minutes from
+dispatch to allow for nozzle reheating. A confirmed pause (2502), return to printing (2075), or stop (2504,
+finish or idle) completes the corresponding command and retires its request id. An error reply that arrives first
+still fails the command. A change of job or connection ends the wait, and a gap in the deltas requires the full
+status to confirm the same run before the session accepts success.
+
 Four more envelopes are answered from the session without a request to the printer: `pushing.pushall` with the merged
 status, `info.get_version` with the firmware version of `GET /system/info`, and `pushing.start` and `pushing.stop`, which
 turn the delivery of statuses on and off. Every other command envelope returns `ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED`.
