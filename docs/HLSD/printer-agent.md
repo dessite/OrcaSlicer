@@ -459,12 +459,13 @@ notification the agent raises itself through `GUI_App::push_notification`, since
 has no channel back for a command that was accepted and then failed. "No answer" says nothing of what the printer did.
 
 The CC2 can wait for the action to finish before answering. The ten-second deadline covers the full status read,
-dispatch and the reply unless a fresh status for the same run reports pausing (2501), resuming (2401 or 2402)
-or stopping (2503) after dispatch. The session then waits through that transition for up to ten minutes from
-dispatch to allow for nozzle reheating. A confirmed pause (2502), return to printing (2075), or stop (2504,
-finish or idle) completes the corresponding command and retires its request id. An error reply that arrives first
-still fails the command. A change of job or connection ends the wait, and a gap in the deltas requires the full
-status to confirm the same run before the session accepts success.
+dispatch and the reply. Once a fresh status for the same run reports pausing (2501), resuming (2401 or 2402)
+or stopping (2503) after dispatch, the session allows up to ten minutes from dispatch, including intermediate
+steps such as nozzle reheating. A matching reply settles the command immediately, even during gap repair.
+A status can also confirm the command first and retire its request id on pause (2502), printing (2075) or
+stop (2504, finish or idle). For Stop, clearing the job UUID in a continuous stream of deltas also confirms
+success. After a gap, status can confirm success only if the full read identifies the same run. A change of
+job or connection ends the wait.
 
 Four more envelopes are answered from the session without a request to the printer: `pushing.pushall` with the merged
 status, `info.get_version` with the firmware version of `GET /system/info`, and `pushing.start` and `pushing.stop`, which
