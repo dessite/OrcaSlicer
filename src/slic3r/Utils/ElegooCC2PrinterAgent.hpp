@@ -216,6 +216,8 @@ public:
     std::optional<std::string> display_serial(const std::string& dev_id) const override;
     bool supports_firmware_update() const override { return false; }
     bool supports_fan_control() const override { return false; }
+    // The CANVAS reads a spool's RFID only during a load started on the printer: no request re-reads a slot.
+    bool supports_ams_slot_refresh() const override { return false; }
     // The printer reports its speed mode alone; the percent each mode stands for is not in its status.
     bool reports_speed_percent() const override { return false; }
     // An unload reports the tray leaving and the filament sensor going off in one status delta.

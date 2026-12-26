@@ -4441,6 +4441,14 @@ TEST_CASE("The CC2 agent offers no firmware update", "[ElegooCC2PrinterAgent]")
     CHECK_FALSE(agent.supports_firmware_update());
 }
 
+TEST_CASE("The CC2 agent offers no slot refresh, which it cannot send", "[ElegooCC2PrinterAgent]")
+{
+    // The CANVAS reads a spool's RFID only during a load started on the printer [OWNER 2026-12-26]
+    ElegooCC2PrinterAgent agent("");
+    CHECK_FALSE(agent.supports_ams_slot_refresh());
+    CHECK(agent.command_ams_refresh_rfid("dev", 0, 0, 0, true) == ORCA_NETWORK_ERR_CMD_NOT_SUPPORTED);
+}
+
 TEST_CASE("The CC2 agent offers no fan control", "[ElegooCC2PrinterAgent]")
 {
     ElegooCC2PrinterAgent agent("");
