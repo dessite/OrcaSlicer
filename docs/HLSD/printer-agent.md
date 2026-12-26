@@ -623,14 +623,16 @@ in its status messages: those of [Device panel capabilities](#device-panel-capab
   when it shows and the agent has a camera URL, and a click on the picture stops and restarts it; a
   stop by click lasts until the view is left. Leaving the view, the printer coming back online and the
   camera coming back each let the preview start at once instead of after an earlier failure's wait.
-  Failed starts are retried with a growing wait only for the `http`, `https` and `http_snapshot`
-  stream modes, the ones `MediaPlayCtrl::Stop()` handles locally; an agent that opts in with `rtsp`
-  needs that mode added there. The opt-in is remembered for the camera that played, since an agent may
+  Failed starts are retried with a growing wait for the stream modes that play the agent's URL
+  (`plays_agent_camera_url()`: `http`, `https`, `http_snapshot` and `rtsp`), which `MediaPlayCtrl::Stop()`
+  handles locally. The opt-in is remembered for the camera that played, since an agent may
   turn it off together with its URL: when the stream mode leaves the local URL, that URL and a stop by
   click are forgotten, so the camera coming back plays by itself. After three failed starts in a row the preview waits
   for a click, or for one of the events above; with `liveview/auto_retry` off it waits after the first. Every refresh of the Device tab, before
   it stops at a printer that connects or is offline, compares the camera's printer with the selected one,
   so selecting another printer, from the Device tab or anywhere else, stops the camera at once.
+- `supports_ams_slot_refresh()`, default `true`, shared with the other agents. The CC2 agent returns `false`: the
+  CANVAS reads a spool's RFID only during a load started on the printer, and no request re-reads a slot.
 - `clears_filament_path_without_tray()`, default `false`. The AMS view clears a filament path only for the
   AMS a status names, so a printer that reports no tray (`tray_now` 255) and no filament in the same
   status would leave the path of the unloaded slot drawn. `true` clears the path drawn last in that case.
